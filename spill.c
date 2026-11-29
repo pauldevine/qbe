@@ -121,14 +121,24 @@ asmclobmask(Fn *fn, Ins *i)
 	return fn->asmclob[idx];
 }
 
+/* Highest cost first.  Ties are broken on the temporary's index so
+ * the result is a total order: qsort() is not stable, and the order
+ * it leaves equal elements in differs between C libraries (glibc vs
+ * macOS), which made the spill choice, and so the emitted code, depend
+ * on the host qbe was built on. */
 static int
 tcmp0(const void *pa, const void *pb)
 {
 	uint ca, cb;
+	int ta, tb;
 
-	ca = tmp[*(int *)pa].cost;
-	cb = tmp[*(int *)pb].cost;
-	return (cb < ca) ? -1 : (cb > ca);
+	ta = *(int *)pa;
+	tb = *(int *)pb;
+	ca = tmp[ta].cost;
+	cb = tmp[tb].cost;
+	if (ca != cb)
+		return (cb < ca) ? -1 : +1;
+	return (ta > tb) - (ta < tb);
 }
 
 static int

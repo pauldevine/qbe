@@ -138,6 +138,22 @@ RUNTIME_TESTS=(
 	# green probe is necessary-not-sufficient, the audit is the real guard.
 	"minic/dos/examples/div_live_clobber_probe.c:minic/dos/tests/div_live_clobber_probe.golden.txt:medium"
 	"minic/dos/examples/div_live_clobber_probe.c:minic/dos/tests/div_live_clobber_probe.golden.txt:compact"
+	# A temp live across a void call that rega's backward allocation had to
+	# put in a caller-save register (the callee-saves BX/SI/DI already held
+	# the later uses): the Ocall case freed AX/CX/DX with no move, so the
+	# code after the call read the callee's leftovers (f=5320).  rega.c's
+	# evict() now moves it to a preserved register across the call.  Found
+	# by rustc_codegen_qbe (GVN shares `add %p, 2` across a call).
+	"minic/dos/examples/call_live_clobber_probe.c:minic/dos/tests/call_live_clobber_probe.golden.txt:medium"
+	"minic/dos/examples/call_live_clobber_probe.c:minic/dos/tests/call_live_clobber_probe.golden.txt:compact"
+	"minic/dos/examples/call_live_clobber_probe.c:minic/dos/tests/call_live_clobber_probe.golden.txt:small"
+	# fold.c folded an i8086 `w` op at 32 bits (amd64's word): a constant with
+	# bit 15 set stayed positive through extsw, a signed compare or sar
+	# (ext 64512, lt 0, sar 16383).  foldw16() folds `w` at 16 bits.  Found by
+	# rustc_codegen_qbe (grisu cached_power's folded divisor -63410, not 2126).
+	"minic/dos/examples/fold_w16_probe.c:minic/dos/tests/fold_w16_probe.golden.txt:medium"
+	"minic/dos/examples/fold_w16_probe.c:minic/dos/tests/fold_w16_probe.golden.txt:compact"
+	"minic/dos/examples/fold_w16_probe.c:minic/dos/tests/fold_w16_probe.golden.txt:small"
 	# Extern/multi-decl sized-array declarators (§4z): a BARE-NUM dimension
 	# (extern char a[65024];) reduces through ext_decllist as an op-B node
 	# the EXTERN walkers treated as a SCALAR — references then LOADED the
