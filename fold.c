@@ -84,8 +84,16 @@ foldint(Con *res, int op, int w, Con *cl, Con *cr)
 	case Oextub: x = (uint8_t)l.u;  break;
 	case Oextsh: x = (int16_t)l.u;  break;
 	case Oextuh: x = (uint16_t)l.u; break;
+	/* On i8086 (T.wordsz==2) `w` is 16 bits and extuw widens the
+	 * 16-bit word (xor dx, dx).  extsw of a constant keeps the 32-bit
+	 * fold on purpose: minic types a hex literal up to 0xFFFF as `int`
+	 * (C says unsigned) and widens it by extsw, so `(U32)0xCCCD` and
+	 * `(char *)0x9000` rely on `extsw 52429` folding to 52429, not to
+	 * the machine's 0xFFFFCCCD (kl_ternary_mul_probe, ptr_relational_
+	 * probe, phase_bprime_probe).  A folded `w` result is sign-extended
+	 * from 16 bits (foldw16), so extsw of one is the machine's value. */
 	case Oextsw: x = (int32_t)l.u;  break;
-	case Oextuw: x = (uint32_t)l.u; break;
+	case Oextuw: x = T.wordsz == 2 ? (uint16_t)l.u : (uint32_t)l.u; break;
 	case Ostosi: x = w ? (int64_t)cl->bits.s : (int32_t)cl->bits.s; break;
 	case Ostoui: x = w ? (uint64_t)cl->bits.s : (uint32_t)cl->bits.s; break;
 	case Odtosi: x = w ? (int64_t)cl->bits.d : (int32_t)cl->bits.d; break;
@@ -99,11 +107,24 @@ foldint(Con *res, int op, int w, Con *cl, Con *cr)
 		break;
 	default:
 		if (Ocmpw <= op && op <= Ocmpl1) {
+			/* Compare at the operands' width: sign-extending
+			 * both from it keeps the unsigned order too.  On
+			 * i8086 `w` is 16 bits and `l` 32. */
 			if (op <= Ocmpw1) {
-				l.u = (int32_t)l.u;
-				r.u = (int32_t)r.u;
-			} else
+				if (T.wordsz == 2) {
+					l.u = (int16_t)l.u;
+					r.u = (int16_t)r.u;
+				} else {
+					l.u = (int32_t)l.u;
+					r.u = (int32_t)r.u;
+				}
+			} else {
+				if (T.wordsz == 2) {
+					l.u = (int32_t)l.u;
+					r.u = (int32_t)r.u;
+				}
 				op -= Ocmpl - Ocmpw;
+			}
 			switch (op - Ocmpw) {
 			case Ciule: x = l.u <= r.u; break;
 			case Ciult: x = l.u < r.u;  break;
@@ -202,13 +223,53 @@ foldflt(Con *res, int op, int w, Con *cl, Con *cr)
 	}
 }
 
+/* i8086 (T.wordsz==2): a `w` op is 16 bits wide.  Fold it at that
+ * width: each integer operand narrowed to 16 bits (zero-extended for
+ * the unsigned ops, sign-extended otherwise), the 32-bit fold run on
+ * those, and the result narrowed again, sign-extended.  Folding `w` at
+ * 32 bits kept the high bits a 16-bit register never has, so a folded
+ * `sub 1039, 64449` was -63410 where the machine computes 2126, and an
+ * `extsw` of it, a div by it or a compare with it went wrong.  An
+ * address operand keeps the 32-bit fold (its offset is the linker's).
+ * Returns 1 when the op is not folded. */
+static int
+foldw16(Con *res, int op, Con *cl, Con *cr)
+{
+	Con a, b;
+	int uns;
+
+	if (cl->type != CBits || cr->type != CBits)
+		return foldint(res, op, 0, cl, cr);
+	a = *cl;
+	b = *cr;
+	uns = op == Oudiv || op == Ourem || op == Oshr;
+	a.bits.i = uns ? (int64_t)(uint16_t)a.bits.i : (int64_t)(int16_t)a.bits.i;
+	b.bits.i = uns ? (int64_t)(uint16_t)b.bits.i : (int64_t)(int16_t)b.bits.i;
+	if (op == Osar || op == Oshr || op == Oshl)
+		b.bits.i &= 15;
+	if ((op == Odiv || op == Orem) && a.bits.i == INT16_MIN && b.bits.i == -1)
+		return 1;
+	if (foldint(res, op, 0, &a, &b))
+		return 1;
+	if (res->type == CBits && !res->flt)
+		res->bits.i = (int16_t)res->bits.i;
+	return 0;
+}
+
 static Ref
 opfold(int op, int cls, Con *cl, Con *cr, Fn *fn)
 {
 	Ref r;
 	Con c;
 
-	if (cls == Kw || cls == Kl) {
+	if (cls == Kw && T.wordsz == 2
+	&& !(Ocmpw <= op && op <= Ocmpl1)
+	&& !(Ocmps <= op && op <= Ocmpd1)
+	&& op != Ocast && op != Ostosi && op != Ostoui
+	&& op != Odtosi && op != Odtoui) {
+		if (foldw16(&c, op, cl, cr))
+			return R;
+	} else if (cls == Kw || cls == Kl) {
 		/* `w` means "fold as a 64-bit op".  On i8086 (T.wordsz==2) Kl is
 		 * 32-bit (`long` / far ptr = 4 bytes), so Kl must fold with 32-bit
 		 * semantics — otherwise e.g. (int32_t)0x80000000 >> 1 folds as the
