@@ -8956,6 +8956,10 @@ typed_decl_rest: ansi_func_proto '{' dcls stmts '}'
 	fprintf(of, "}\n\n");
 }
                | ansi_proto_register ';'
+{
+	/* ANSI function prototype: type name(args);  Registers the type
+	 * without emitting any IR for a stub function. */
+}
                | ansi_proto_register ATTRIBUTE '(' '(' attrlist ')' ')' ';'
 {
 	/* Postfix attribute on a prototype:
@@ -8963,10 +8967,6 @@ typed_decl_rest: ansi_func_proto '{' dcls stmts '}'
 	 * The attribute flags attrlist set are reset by the next
 	 * definition's type_and_ident / init markers, so a prototype-only
 	 * weak/interrupt marker is recorded-and-dropped. */
-}
-{
-	/* ANSI function prototype: type name(args);  Registers the type
-	 * without emitting any IR for a stub function. */
 }
                | ';'
 {

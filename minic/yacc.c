@@ -799,15 +799,56 @@ istok(int c)
 	return isalnum(c) || c=='_' || c=='%';
 }
 
+/* Skip whitespace and C comments between grammar tokens, and return
+ * the first character after them.  Comments are legal anywhere in the
+ * declarations and rules sections (between rules, between the symbols
+ * of a production), as in POSIX yacc and bison.  A lone '/' is not a
+ * comment and is handed back unchanged. */
+int
+skipblank()
+{
+	int c, c1;
+
+	for (;;) {
+		c = fgetc(fin);
+		if (c == '\n')
+			lineno++;
+		if (isspace(c))
+			continue;
+		if (c != '/')
+			return c;
+		c1 = fgetc(fin);
+		if (c1 == '*') {
+			c1 = 0;
+			for (;;) {
+				c = fgetc(fin);
+				if (c == EOF)
+					die("syntax error, unclosed comment");
+				if (c == '\n')
+					lineno++;
+				if (c1 == '*' && c == '/')
+					break;
+				c1 = c;
+			}
+		} else if (c1 == '/') {
+			while ((c=fgetc(fin)) != '\n' && c != EOF)
+				;
+			if (c == '\n')
+				lineno++;
+		} else {
+			ungetc(c1, fin);
+			return '/';
+		}
+	}
+}
+
 int
 nexttk()
 {
 	int n;
 	char c, *p;
 
-	while (isspace(c=fgetc(fin)))
-		if (c == '\n')
-			lineno++;
+	c = skipblank();
 	switch (c) {
 	case '<':
 		return TLangle;
