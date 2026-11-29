@@ -402,6 +402,7 @@ def(Slice sl, bits msk, Blk *b, Ins *i, Loc *il)
 	vgrow(&ilog, ++nlog);
 	ist = &ilog[nlog-1];
 	ist->isphi = 1;
+	ist->num = inum++;
 	ist->bid = b->id;
 	ist->new.phi.m = sl;
 	ist->new.phi.p = p;
@@ -442,8 +443,11 @@ icmp(const void *pa, const void *pb)
 	b = (Insert *)pb;
 	if ((c = a->bid - b->bid))
 		return c;
+	/* Two phis in one block: fall through to the insertion number,
+	 * keeping the order total so the result does not depend on how
+	 * the host's qsort() orders equal elements. */
 	if (a->isphi && b->isphi)
-		return 0;
+		return a->num - b->num;
 	if (a->isphi)
 		return -1;
 	if (b->isphi)
