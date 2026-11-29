@@ -733,7 +733,11 @@ parseline(PState ps)
 			idx = curf->nasmstr++;
 			curf->asmstr = realloc(curf->asmstr, curf->nasmstr * sizeof(char*));
 			curf->asmclob = realloc(curf->asmclob, curf->nasmstr * sizeof(bits));
-			curf->asmstr[idx] = strdup(str);
+			/* Not strdup(): it is POSIX, not C99, so glibc hides
+			 * it under the Makefile's -std=c99 and gcc 14+ rejects
+			 * the implicit declaration. */
+			curf->asmstr[idx] = emalloc(strlen(str)+1);
+			strcpy(curf->asmstr[idx], str);
 			/* Optional register-clobber mask: `asm "code", <mask>`.
 			 * minic emits BIT(reg) of the i8086 GP regs the asm
 			 * declares clobbered, and only when nonzero — a
