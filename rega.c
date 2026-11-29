@@ -384,6 +384,61 @@ dopm(Blk *b, Ins *i, RMap *m)
 	return i;
 }
 
+/* `*i` (the instruction just emitted at curi, walking backward)
+ * clobbers the registers in `clob`.  A temporary that the map `m`
+ * holds in one of them is live after `*i`, so it must not sit there
+ * across it: reallocate it outside `clob` and copy it back into its
+ * register after `*i`.  Freeing the register alone (what the callers
+ * did) dropped the temporary's mapping with no move, so the code
+ * after `*i` read whatever `*i` left in the register (a void call's
+ * clobbered AX).  spill.c bounds the temporaries live across `*i` by
+ * the registers outside `clob` and hints them off it; this is the
+ * case where the backward allocation of the later uses had already
+ * taken those (ralloctry's fallback).  Returns the instruction's new
+ * place. */
+static Ins *
+evict(RMap *m, Ins *i, bits clob)
+{
+	int n, k, t, r, r1, nt, tl[NBit], rl[NBit];
+	bits busy;
+	Ins c;
+
+	for (nt=0, n=0; n<m->n; n++) {
+		t = m->t[n];
+		r = m->r[n];
+		if (t >= Tmp0 && (clob & BIT(r))) {
+			tl[nt] = t;
+			rl[nt] = r;
+			nt++;
+		}
+	}
+	if (!nt)
+		return i;
+	assert(i == curi);
+	c = *i;
+	curi++;
+	for (k=0; k<nt; k++)
+		rfree(m, tl[k]);
+	busy = 0;
+	for (r=0; r<NBit; r++)
+		if ((clob & BIT(r)) && !bshas(m->b, r)) {
+			bsset(m->b, r);
+			busy |= BIT(r);
+		}
+	for (k=0; k<nt; k++) {
+		t = tl[k];
+		tmp[t].visit = -1;
+		r1 = ralloc(m, t).val;
+		emit(Ocopy, tmp[t].cls, TMP(rl[k]), TMP(r1), R);
+		stmov += 1;
+	}
+	for (r=0; r<NBit; r++)
+		if (busy & BIT(r))
+			bsclr(m->b, r);
+	emiti(c);
+	return curi;
+}
+
 static int
 prio1(Ref r1, Ref r2)
 {
@@ -411,7 +466,7 @@ static void
 doblk(Blk *b, RMap *cur)
 {
 	int t, x, r, rf, rt, nr;
-	bits rs;
+	bits rs, cl;
 	Ins *i, *i1;
 	Mem *m;
 	Ref *ra[4];
@@ -427,6 +482,10 @@ doblk(Blk *b, RMap *cur)
 		case Ocall:
 		case Ocallfar:
 			rs = T.argregs(i->arg[1], 0) | T.rglob;
+			for (cl=0, r=0; T.rsave[r]>=0; r++)
+				if (!(BIT(T.rsave[r]) & rs))
+					cl |= BIT(T.rsave[r]);
+			i = evict(cur, i, cl);
 			for (r=0; T.rsave[r]>=0; r++)
 				if (!(BIT(T.rsave[r]) & rs))
 					rfree(cur, T.rsave[r]);
@@ -440,6 +499,7 @@ doblk(Blk *b, RMap *cur)
 			if (curfn->asmclob && rsval(i->arg[0]) >= 0
 			 && rsval(i->arg[0]) < curfn->nasmstr) {
 				rs = curfn->asmclob[rsval(i->arg[0])];
+				i = evict(cur, i, rs & ~T.rglob);
 				for (r=0; rs; r++, rs>>=1)
 					if (rs & 1)
 						rfree(cur, r);
