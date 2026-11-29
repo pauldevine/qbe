@@ -1259,6 +1259,15 @@ loadaddr(Con *c, char *rn, FILE *f)
 	fputc('\n', f);
 }
 
+/* Number of the instruction being emitted, used to name the local
+ * `.L*` labels an instruction expands to (shift loops, 32-bit compare
+ * branches, ...).  A counter instead of the Ins pointer keeps the
+ * output reproducible: the address changes from run to run under ASLR,
+ * so the same input produced different assembly every time.  It only
+ * has to be unique within one output file, because NASM scopes a `.`
+ * label to the preceding non-local label. */
+static unsigned inslbl;
+
 static void
 emitins(Ins *i, Fn *fn, FILE *f)
 {
@@ -1266,6 +1275,8 @@ emitins(Ins *i, Fn *fn, FILE *f)
 	char *fmt;
 	Ref r0, r1;
 	char *shiftop;
+
+	inslbl++;
 
 	/* Handle inline assembly */
 	if (i->op == Oasm) {
@@ -1982,10 +1993,10 @@ emitins(Ins *i, Fn *fn, FILE *f)
 				} else if (shift > 0) {
 					/* Use loop for shift */
 					fprintf(f, "\tmov cx, %d\n", shift);
-					fprintf(f, ".L_shl32_%p:\n", (void*)i);
+					fprintf(f, ".L_shl32_%u:\n", inslbl);
 					fprintf(f, "\tshl ax, 1\n");
 					fprintf(f, "\trcl dx, 1\n");
-					fprintf(f, "\tloop .L_shl32_%p\n", (void*)i);
+					fprintf(f, "\tloop .L_shl32_%u\n", inslbl);
 				}
 			} else {
 				/* Variable shift count - use loop */
@@ -1997,12 +2008,12 @@ emitins(Ins *i, Fn *fn, FILE *f)
 					 * r1 in CX: mov cx, cx no-op, skip. */
 				} else if (rtype(r1) == RSlot)
 					fprintf(f, "\tmov cx, word [bp%+ld]\n", (long)slot(r1, fn));
-				fprintf(f, "\tjcxz .L_shl32_done_%p\n", (void*)i);
-				fprintf(f, ".L_shl32_%p:\n", (void*)i);
+				fprintf(f, "\tjcxz .L_shl32_done_%u\n", inslbl);
+				fprintf(f, ".L_shl32_%u:\n", inslbl);
 				fprintf(f, "\tshl ax, 1\n");
 				fprintf(f, "\trcl dx, 1\n");
-				fprintf(f, "\tloop .L_shl32_%p\n", (void*)i);
-				fprintf(f, ".L_shl32_done_%p:\n", (void*)i);
+				fprintf(f, "\tloop .L_shl32_%u\n", inslbl);
+				fprintf(f, ".L_shl32_done_%u:\n", inslbl);
 			}
 
 			if (rtype(i->to) == RSlot) {
@@ -2051,10 +2062,10 @@ emitins(Ins *i, Fn *fn, FILE *f)
 					emit_shift_imm("shr", "ax", shift - 16, f);
 				} else if (shift > 0) {
 					fprintf(f, "\tmov cx, %d\n", shift);
-					fprintf(f, ".L_shr32_%p:\n", (void*)i);
+					fprintf(f, ".L_shr32_%u:\n", inslbl);
 					fprintf(f, "\tshr dx, 1\n");
 					fprintf(f, "\trcr ax, 1\n");
-					fprintf(f, "\tloop .L_shr32_%p\n", (void*)i);
+					fprintf(f, "\tloop .L_shr32_%u\n", inslbl);
 				}
 			} else {
 				if (rtype(r1) == RTmp) {
@@ -2063,12 +2074,12 @@ emitins(Ins *i, Fn *fn, FILE *f)
 						fprintf(f, "\tmov cx, %s\n", rname[r1.val]);
 				} else if (rtype(r1) == RSlot)
 					fprintf(f, "\tmov cx, word [bp%+ld]\n", (long)slot(r1, fn));
-				fprintf(f, "\tjcxz .L_shr32_done_%p\n", (void*)i);
-				fprintf(f, ".L_shr32_%p:\n", (void*)i);
+				fprintf(f, "\tjcxz .L_shr32_done_%u\n", inslbl);
+				fprintf(f, ".L_shr32_%u:\n", inslbl);
 				fprintf(f, "\tshr dx, 1\n");
 				fprintf(f, "\trcr ax, 1\n");
-				fprintf(f, "\tloop .L_shr32_%p\n", (void*)i);
-				fprintf(f, ".L_shr32_done_%p:\n", (void*)i);
+				fprintf(f, "\tloop .L_shr32_%u\n", inslbl);
+				fprintf(f, ".L_shr32_done_%u:\n", inslbl);
 			}
 
 			if (rtype(i->to) == RSlot) {
@@ -2118,10 +2129,10 @@ emitins(Ins *i, Fn *fn, FILE *f)
 					emit_shift_imm("sar", "ax", shift - 16, f);
 				} else if (shift > 0) {
 					fprintf(f, "\tmov cx, %d\n", shift);
-					fprintf(f, ".L_sar32_%p:\n", (void*)i);
+					fprintf(f, ".L_sar32_%u:\n", inslbl);
 					fprintf(f, "\tsar dx, 1\n");
 					fprintf(f, "\trcr ax, 1\n");
-					fprintf(f, "\tloop .L_sar32_%p\n", (void*)i);
+					fprintf(f, "\tloop .L_sar32_%u\n", inslbl);
 				}
 			} else {
 				if (rtype(r1) == RTmp) {
@@ -2130,12 +2141,12 @@ emitins(Ins *i, Fn *fn, FILE *f)
 						fprintf(f, "\tmov cx, %s\n", rname[r1.val]);
 				} else if (rtype(r1) == RSlot)
 					fprintf(f, "\tmov cx, word [bp%+ld]\n", (long)slot(r1, fn));
-				fprintf(f, "\tjcxz .L_sar32_done_%p\n", (void*)i);
-				fprintf(f, ".L_sar32_%p:\n", (void*)i);
+				fprintf(f, "\tjcxz .L_sar32_done_%u\n", inslbl);
+				fprintf(f, ".L_sar32_%u:\n", inslbl);
 				fprintf(f, "\tsar dx, 1\n");
 				fprintf(f, "\trcr ax, 1\n");
-				fprintf(f, "\tloop .L_sar32_%p\n", (void*)i);
-				fprintf(f, ".L_sar32_done_%p:\n", (void*)i);
+				fprintf(f, "\tloop .L_sar32_%u\n", inslbl);
+				fprintf(f, ".L_sar32_done_%u:\n", inslbl);
 			}
 
 			if (rtype(i->to) == RSlot) {
@@ -2598,14 +2609,14 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			AxDxSave s_ceql = kl_save_axdx(i->to, f);
 			load32_dxax(r0, fn, f);
 			cmp32_high(r1, fn, f);
-			fprintf(f, "\tjne .L_ceql_ne_%p\n", (void*)i);
+			fprintf(f, "\tjne .L_ceql_ne_%u\n", inslbl);
 			cmp32_low(r1, fn, f);
-			fprintf(f, "\tjne .L_ceql_ne_%p\n", (void*)i);
+			fprintf(f, "\tjne .L_ceql_ne_%u\n", inslbl);
 			fprintf(f, "\tmov ax, 1\n");
-			fprintf(f, "\tjmp .L_ceql_done_%p\n", (void*)i);
-			fprintf(f, ".L_ceql_ne_%p:\n", (void*)i);
+			fprintf(f, "\tjmp .L_ceql_done_%u\n", inslbl);
+			fprintf(f, ".L_ceql_ne_%u:\n", inslbl);
 			fprintf(f, "\txor ax, ax\n");
-			fprintf(f, ".L_ceql_done_%p:\n", (void*)i);
+			fprintf(f, ".L_ceql_done_%u:\n", inslbl);
 			store_ax_to(i->to, fn, f);
 			kl_restore_axdx(s_ceql, f);
 			}
@@ -2616,14 +2627,14 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			AxDxSave s_cnel = kl_save_axdx(i->to, f);
 			load32_dxax(r0, fn, f);
 			cmp32_high(r1, fn, f);
-			fprintf(f, "\tjne .L_cnel_ne_%p\n", (void*)i);
+			fprintf(f, "\tjne .L_cnel_ne_%u\n", inslbl);
 			cmp32_low(r1, fn, f);
-			fprintf(f, "\tjne .L_cnel_ne_%p\n", (void*)i);
+			fprintf(f, "\tjne .L_cnel_ne_%u\n", inslbl);
 			fprintf(f, "\txor ax, ax\n");
-			fprintf(f, "\tjmp .L_cnel_done_%p\n", (void*)i);
-			fprintf(f, ".L_cnel_ne_%p:\n", (void*)i);
+			fprintf(f, "\tjmp .L_cnel_done_%u\n", inslbl);
+			fprintf(f, ".L_cnel_ne_%u:\n", inslbl);
 			fprintf(f, "\tmov ax, 1\n");
-			fprintf(f, ".L_cnel_done_%p:\n", (void*)i);
+			fprintf(f, ".L_cnel_done_%u:\n", inslbl);
 			store_ax_to(i->to, fn, f);
 			kl_restore_axdx(s_cnel, f);
 			}
@@ -2634,16 +2645,16 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			AxDxSave s_csltl = kl_save_axdx(i->to, f);
 			load32_dxax(r0, fn, f);
 			cmp32_high(r1, fn, f);
-			fprintf(f, "\tjl .L_csltl_true_%p\n", (void*)i);
-			fprintf(f, "\tjg .L_csltl_false_%p\n", (void*)i);
+			fprintf(f, "\tjl .L_csltl_true_%u\n", inslbl);
+			fprintf(f, "\tjg .L_csltl_false_%u\n", inslbl);
 			cmp32_low(r1, fn, f);
-			fprintf(f, "\tjb .L_csltl_true_%p\n", (void*)i);
-			fprintf(f, ".L_csltl_false_%p:\n", (void*)i);
+			fprintf(f, "\tjb .L_csltl_true_%u\n", inslbl);
+			fprintf(f, ".L_csltl_false_%u:\n", inslbl);
 			fprintf(f, "\txor ax, ax\n");
-			fprintf(f, "\tjmp .L_csltl_done_%p\n", (void*)i);
-			fprintf(f, ".L_csltl_true_%p:\n", (void*)i);
+			fprintf(f, "\tjmp .L_csltl_done_%u\n", inslbl);
+			fprintf(f, ".L_csltl_true_%u:\n", inslbl);
 			fprintf(f, "\tmov ax, 1\n");
-			fprintf(f, ".L_csltl_done_%p:\n", (void*)i);
+			fprintf(f, ".L_csltl_done_%u:\n", inslbl);
 			store_ax_to(i->to, fn, f);
 			kl_restore_axdx(s_csltl, f);
 			}
@@ -2654,16 +2665,16 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			AxDxSave s_cslel = kl_save_axdx(i->to, f);
 			load32_dxax(r0, fn, f);
 			cmp32_high(r1, fn, f);
-			fprintf(f, "\tjl .L_cslel_true_%p\n", (void*)i);
-			fprintf(f, "\tjg .L_cslel_false_%p\n", (void*)i);
+			fprintf(f, "\tjl .L_cslel_true_%u\n", inslbl);
+			fprintf(f, "\tjg .L_cslel_false_%u\n", inslbl);
 			cmp32_low(r1, fn, f);
-			fprintf(f, "\tjbe .L_cslel_true_%p\n", (void*)i);
-			fprintf(f, ".L_cslel_false_%p:\n", (void*)i);
+			fprintf(f, "\tjbe .L_cslel_true_%u\n", inslbl);
+			fprintf(f, ".L_cslel_false_%u:\n", inslbl);
 			fprintf(f, "\txor ax, ax\n");
-			fprintf(f, "\tjmp .L_cslel_done_%p\n", (void*)i);
-			fprintf(f, ".L_cslel_true_%p:\n", (void*)i);
+			fprintf(f, "\tjmp .L_cslel_done_%u\n", inslbl);
+			fprintf(f, ".L_cslel_true_%u:\n", inslbl);
 			fprintf(f, "\tmov ax, 1\n");
-			fprintf(f, ".L_cslel_done_%p:\n", (void*)i);
+			fprintf(f, ".L_cslel_done_%u:\n", inslbl);
 			store_ax_to(i->to, fn, f);
 			kl_restore_axdx(s_cslel, f);
 			}
@@ -2674,16 +2685,16 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			AxDxSave s_csgtl = kl_save_axdx(i->to, f);
 			load32_dxax(r0, fn, f);
 			cmp32_high(r1, fn, f);
-			fprintf(f, "\tjg .L_csgtl_true_%p\n", (void*)i);
-			fprintf(f, "\tjl .L_csgtl_false_%p\n", (void*)i);
+			fprintf(f, "\tjg .L_csgtl_true_%u\n", inslbl);
+			fprintf(f, "\tjl .L_csgtl_false_%u\n", inslbl);
 			cmp32_low(r1, fn, f);
-			fprintf(f, "\tja .L_csgtl_true_%p\n", (void*)i);
-			fprintf(f, ".L_csgtl_false_%p:\n", (void*)i);
+			fprintf(f, "\tja .L_csgtl_true_%u\n", inslbl);
+			fprintf(f, ".L_csgtl_false_%u:\n", inslbl);
 			fprintf(f, "\txor ax, ax\n");
-			fprintf(f, "\tjmp .L_csgtl_done_%p\n", (void*)i);
-			fprintf(f, ".L_csgtl_true_%p:\n", (void*)i);
+			fprintf(f, "\tjmp .L_csgtl_done_%u\n", inslbl);
+			fprintf(f, ".L_csgtl_true_%u:\n", inslbl);
 			fprintf(f, "\tmov ax, 1\n");
-			fprintf(f, ".L_csgtl_done_%p:\n", (void*)i);
+			fprintf(f, ".L_csgtl_done_%u:\n", inslbl);
 			store_ax_to(i->to, fn, f);
 			kl_restore_axdx(s_csgtl, f);
 			}
@@ -2694,16 +2705,16 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			AxDxSave s_csgel = kl_save_axdx(i->to, f);
 			load32_dxax(r0, fn, f);
 			cmp32_high(r1, fn, f);
-			fprintf(f, "\tjg .L_csgel_true_%p\n", (void*)i);
-			fprintf(f, "\tjl .L_csgel_false_%p\n", (void*)i);
+			fprintf(f, "\tjg .L_csgel_true_%u\n", inslbl);
+			fprintf(f, "\tjl .L_csgel_false_%u\n", inslbl);
 			cmp32_low(r1, fn, f);
-			fprintf(f, "\tjae .L_csgel_true_%p\n", (void*)i);
-			fprintf(f, ".L_csgel_false_%p:\n", (void*)i);
+			fprintf(f, "\tjae .L_csgel_true_%u\n", inslbl);
+			fprintf(f, ".L_csgel_false_%u:\n", inslbl);
 			fprintf(f, "\txor ax, ax\n");
-			fprintf(f, "\tjmp .L_csgel_done_%p\n", (void*)i);
-			fprintf(f, ".L_csgel_true_%p:\n", (void*)i);
+			fprintf(f, "\tjmp .L_csgel_done_%u\n", inslbl);
+			fprintf(f, ".L_csgel_true_%u:\n", inslbl);
 			fprintf(f, "\tmov ax, 1\n");
-			fprintf(f, ".L_csgel_done_%p:\n", (void*)i);
+			fprintf(f, ".L_csgel_done_%u:\n", inslbl);
 			store_ax_to(i->to, fn, f);
 			kl_restore_axdx(s_csgel, f);
 			}
@@ -2714,16 +2725,16 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			AxDxSave s_cultl = kl_save_axdx(i->to, f);
 			load32_dxax(r0, fn, f);
 			cmp32_high(r1, fn, f);
-			fprintf(f, "\tjb .L_cultl_true_%p\n", (void*)i);
-			fprintf(f, "\tja .L_cultl_false_%p\n", (void*)i);
+			fprintf(f, "\tjb .L_cultl_true_%u\n", inslbl);
+			fprintf(f, "\tja .L_cultl_false_%u\n", inslbl);
 			cmp32_low(r1, fn, f);
-			fprintf(f, "\tjb .L_cultl_true_%p\n", (void*)i);
-			fprintf(f, ".L_cultl_false_%p:\n", (void*)i);
+			fprintf(f, "\tjb .L_cultl_true_%u\n", inslbl);
+			fprintf(f, ".L_cultl_false_%u:\n", inslbl);
 			fprintf(f, "\txor ax, ax\n");
-			fprintf(f, "\tjmp .L_cultl_done_%p\n", (void*)i);
-			fprintf(f, ".L_cultl_true_%p:\n", (void*)i);
+			fprintf(f, "\tjmp .L_cultl_done_%u\n", inslbl);
+			fprintf(f, ".L_cultl_true_%u:\n", inslbl);
 			fprintf(f, "\tmov ax, 1\n");
-			fprintf(f, ".L_cultl_done_%p:\n", (void*)i);
+			fprintf(f, ".L_cultl_done_%u:\n", inslbl);
 			store_ax_to(i->to, fn, f);
 			kl_restore_axdx(s_cultl, f);
 			}
@@ -2734,16 +2745,16 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			AxDxSave s_culel = kl_save_axdx(i->to, f);
 			load32_dxax(r0, fn, f);
 			cmp32_high(r1, fn, f);
-			fprintf(f, "\tjb .L_culel_true_%p\n", (void*)i);
-			fprintf(f, "\tja .L_culel_false_%p\n", (void*)i);
+			fprintf(f, "\tjb .L_culel_true_%u\n", inslbl);
+			fprintf(f, "\tja .L_culel_false_%u\n", inslbl);
 			cmp32_low(r1, fn, f);
-			fprintf(f, "\tjbe .L_culel_true_%p\n", (void*)i);
-			fprintf(f, ".L_culel_false_%p:\n", (void*)i);
+			fprintf(f, "\tjbe .L_culel_true_%u\n", inslbl);
+			fprintf(f, ".L_culel_false_%u:\n", inslbl);
 			fprintf(f, "\txor ax, ax\n");
-			fprintf(f, "\tjmp .L_culel_done_%p\n", (void*)i);
-			fprintf(f, ".L_culel_true_%p:\n", (void*)i);
+			fprintf(f, "\tjmp .L_culel_done_%u\n", inslbl);
+			fprintf(f, ".L_culel_true_%u:\n", inslbl);
 			fprintf(f, "\tmov ax, 1\n");
-			fprintf(f, ".L_culel_done_%p:\n", (void*)i);
+			fprintf(f, ".L_culel_done_%u:\n", inslbl);
 			store_ax_to(i->to, fn, f);
 			kl_restore_axdx(s_culel, f);
 			}
@@ -2754,16 +2765,16 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			AxDxSave s_cugtl = kl_save_axdx(i->to, f);
 			load32_dxax(r0, fn, f);
 			cmp32_high(r1, fn, f);
-			fprintf(f, "\tja .L_cugtl_true_%p\n", (void*)i);
-			fprintf(f, "\tjb .L_cugtl_false_%p\n", (void*)i);
+			fprintf(f, "\tja .L_cugtl_true_%u\n", inslbl);
+			fprintf(f, "\tjb .L_cugtl_false_%u\n", inslbl);
 			cmp32_low(r1, fn, f);
-			fprintf(f, "\tja .L_cugtl_true_%p\n", (void*)i);
-			fprintf(f, ".L_cugtl_false_%p:\n", (void*)i);
+			fprintf(f, "\tja .L_cugtl_true_%u\n", inslbl);
+			fprintf(f, ".L_cugtl_false_%u:\n", inslbl);
 			fprintf(f, "\txor ax, ax\n");
-			fprintf(f, "\tjmp .L_cugtl_done_%p\n", (void*)i);
-			fprintf(f, ".L_cugtl_true_%p:\n", (void*)i);
+			fprintf(f, "\tjmp .L_cugtl_done_%u\n", inslbl);
+			fprintf(f, ".L_cugtl_true_%u:\n", inslbl);
 			fprintf(f, "\tmov ax, 1\n");
-			fprintf(f, ".L_cugtl_done_%p:\n", (void*)i);
+			fprintf(f, ".L_cugtl_done_%u:\n", inslbl);
 			store_ax_to(i->to, fn, f);
 			kl_restore_axdx(s_cugtl, f);
 			}
@@ -2774,16 +2785,16 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			AxDxSave s_cugel = kl_save_axdx(i->to, f);
 			load32_dxax(r0, fn, f);
 			cmp32_high(r1, fn, f);
-			fprintf(f, "\tja .L_cugel_true_%p\n", (void*)i);
-			fprintf(f, "\tjb .L_cugel_false_%p\n", (void*)i);
+			fprintf(f, "\tja .L_cugel_true_%u\n", inslbl);
+			fprintf(f, "\tjb .L_cugel_false_%u\n", inslbl);
 			cmp32_low(r1, fn, f);
-			fprintf(f, "\tjae .L_cugel_true_%p\n", (void*)i);
-			fprintf(f, ".L_cugel_false_%p:\n", (void*)i);
+			fprintf(f, "\tjae .L_cugel_true_%u\n", inslbl);
+			fprintf(f, ".L_cugel_false_%u:\n", inslbl);
 			fprintf(f, "\txor ax, ax\n");
-			fprintf(f, "\tjmp .L_cugel_done_%p\n", (void*)i);
-			fprintf(f, ".L_cugel_true_%p:\n", (void*)i);
+			fprintf(f, "\tjmp .L_cugel_done_%u\n", inslbl);
+			fprintf(f, ".L_cugel_true_%u:\n", inslbl);
 			fprintf(f, "\tmov ax, 1\n");
-			fprintf(f, ".L_cugel_done_%p:\n", (void*)i);
+			fprintf(f, ".L_cugel_done_%u:\n", inslbl);
 			store_ax_to(i->to, fn, f);
 			kl_restore_axdx(s_cugel, f);
 			}
@@ -3066,45 +3077,45 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		fprintf(f, "\txor ax, ax\n");
 		switch (i->op) {
 		case Oceqs:
-			fprintf(f, "\tcmp cx, 0\n\tjne .Lsfc_done_%p\n", (void*)i);
+			fprintf(f, "\tcmp cx, 0\n\tjne .Lsfc_done_%u\n", inslbl);
 			fprintf(f, "\tmov ax, 1\n");
 			break;
 		case Ocnes:
-			fprintf(f, "\tcmp cx, 0\n\tje .Lsfc_done_%p\n", (void*)i);
+			fprintf(f, "\tcmp cx, 0\n\tje .Lsfc_done_%u\n", inslbl);
 			fprintf(f, "\tmov ax, 1\n");
 			break;
 		case Oclts:
-			fprintf(f, "\tcmp cx, 0\n\tjge .Lsfc_done_%p\n", (void*)i);
+			fprintf(f, "\tcmp cx, 0\n\tjge .Lsfc_done_%u\n", inslbl);
 			fprintf(f, "\tmov ax, 1\n");
 			break;
 		case Ocles:
-			fprintf(f, "\tcmp cx, 0\n\tjg .Lsfc_done_%p\n", (void*)i);
-			fprintf(f, "\tcmp cx, 2\n\tje .Lsfc_done_%p\n", (void*)i);
+			fprintf(f, "\tcmp cx, 0\n\tjg .Lsfc_done_%u\n", inslbl);
+			fprintf(f, "\tcmp cx, 2\n\tje .Lsfc_done_%u\n", inslbl);
 			fprintf(f, "\tmov ax, 1\n");
 			break;
 		case Ocgts:
-			fprintf(f, "\tcmp cx, 1\n\tjne .Lsfc_done_%p\n", (void*)i);
+			fprintf(f, "\tcmp cx, 1\n\tjne .Lsfc_done_%u\n", inslbl);
 			fprintf(f, "\tmov ax, 1\n");
 			break;
 		case Ocges:
 			/* true iff cmp in {0,1} (ordered and a>=b); NaN(2) is false */
-			fprintf(f, "\tcmp cx, 0\n\tje .Lsfc_true_%p\n", (void*)i);
-			fprintf(f, "\tcmp cx, 1\n\tjne .Lsfc_done_%p\n", (void*)i);
-			fprintf(f, ".Lsfc_true_%p:\n", (void*)i);
+			fprintf(f, "\tcmp cx, 0\n\tje .Lsfc_true_%u\n", inslbl);
+			fprintf(f, "\tcmp cx, 1\n\tjne .Lsfc_done_%u\n", inslbl);
+			fprintf(f, ".Lsfc_true_%u:\n", inslbl);
 			fprintf(f, "\tmov ax, 1\n");
 			break;
 		case Ocos:   /* ordered: neither operand is NaN */
-			fprintf(f, "\tcmp cx, 2\n\tje .Lsfc_done_%p\n", (void*)i);
+			fprintf(f, "\tcmp cx, 2\n\tje .Lsfc_done_%u\n", inslbl);
 			fprintf(f, "\tmov ax, 1\n");
 			break;
 		case Ocuos:  /* unordered: some operand is NaN */
-			fprintf(f, "\tcmp cx, 2\n\tjne .Lsfc_done_%p\n", (void*)i);
+			fprintf(f, "\tcmp cx, 2\n\tjne .Lsfc_done_%u\n", inslbl);
 			fprintf(f, "\tmov ax, 1\n");
 			break;
 		default:
 			die("i8086: unexpected soft-float compare op %d", i->op);
 		}
-		fprintf(f, ".Lsfc_done_%p:\n", (void*)i);
+		fprintf(f, ".Lsfc_done_%u:\n", inslbl);
 
 		store_ax_to(i->to, fn, f);
 		if (save_dx_c) fprintf(f, "\tpop dx\n");
@@ -4009,13 +4020,13 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			 *
 			 * CX is caller-save in cdecl, so any live value the rega
 			 * placed there is already dead at this call site. */
-			fprintf(f, "\tmov cx, .Lfarcall_%p\n", (void*)i);
+			fprintf(f, "\tmov cx, .Lfarcall_%u\n", inslbl);
 			fprintf(f, "\tpush cs\n");
 			fprintf(f, "\tpush cx\n");
 			fprintf(f, "\tpush dx\n");
 			fprintf(f, "\tpush ax\n");
 			fprintf(f, "\tretf\n");
-			fprintf(f, ".Lfarcall_%p:\n", (void*)i);
+			fprintf(f, ".Lfarcall_%u:\n", inslbl);
 		} else if (rtype(target) == RSlot) {
 			/* Kl spilled to a stack slot — call far through it directly.
 			 * NASM in `cpu 8086` mode rejects the `dword` size hint;
@@ -4367,7 +4378,7 @@ end_load_block:
 			fprintf(f, "word [bp%+ld]", (long)slot(i->to, fn));
 		fprintf(f, ", 1\n");
 		/* j<cc> .Ldone — if condition true, dst stays 1 */
-		fprintf(f, "\t%s .Lcmp_done_%p\n", jcc, (void*)i);
+		fprintf(f, "\t%s .Lcmp_done_%u\n", jcc, inslbl);
 		/* Condition false: clear dst to 0 */
 		fprintf(f, "\tmov ");
 		if (rtype(i->to) == RTmp)
@@ -4375,7 +4386,7 @@ end_load_block:
 		else if (rtype(i->to) == RSlot)
 			fprintf(f, "word [bp%+ld]", (long)slot(i->to, fn));
 		fprintf(f, ", 0\n");
-		fprintf(f, ".Lcmp_done_%p:\n", (void*)i);
+		fprintf(f, ".Lcmp_done_%u:\n", inslbl);
 		return;
 	}
 
