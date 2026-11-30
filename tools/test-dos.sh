@@ -928,6 +928,50 @@ run_volatile_asm_probe() {
 	echo "volf=$voln mem ops (kept), nonvolf=$nonvoln (folded)" >&2
 }
 
+# Compile-time probe for `qbe -a 2` (alloc4's alignment on i8086).  By
+# default an alloc4 or alloc8 slot's address is rounded up to 4 at run time
+# (`add r,3; and r,0xFFFC`; i8086/isel.c salign4), since BP is only
+# 2-aligned and MicroPython's tagged pointers need 4.  `-a 2` drops the
+# rounding for alloc4 only (rustc_codegen_qbe, whose data layout aligns
+# nothing past 2); alloc8 keeps it.  Each function escapes one slot's
+# address, so its body rounds iff that slot is flagged.
+run_alloc4_align2_probe() {
+	ssa=/tmp/alloc4_align2.ssa
+	cat > "$ssa" <<'SSA'
+export function w $a4() {
+@start
+	%p =w alloc4 8
+	storew 1, %p
+	%r =w call $g(w %p)
+	ret %r
+}
+export function w $a8() {
+@start
+	%p =w alloc8 8
+	storew 1, %p
+	%r =w call $g(w %p)
+	ret %r
+}
+SSA
+	rounds() {	# rounds <asm> <fn>: 0xFFFC masks in the function's body
+		awk -v f="_$2:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$1" | grep -c 0xFFFC
+	}
+	for a in "" "-a 2"; do
+		"$QBE_DIR/qbe" -t i8086 -m medium $a "$ssa" > /tmp/alloc4_align2.asm \
+			2>/tmp/alloc4_align2.err \
+			|| { echo "qbe $a failed:"; cat /tmp/alloc4_align2.err; return 1; }
+		n4=$(rounds /tmp/alloc4_align2.asm a4)
+		n8=$(rounds /tmp/alloc4_align2.asm a8)
+		echo "qbe ${a:-(default)}: alloc4 rounds $n4, alloc8 rounds $n8" >&2
+		[ "$n8" -gt 0 ] || { echo "alloc8 lost its 4-byte rounding" >&2; return 1; }
+		if [ -z "$a" ]; then
+			[ "$n4" -gt 0 ] || { echo "default alloc4 lost its rounding" >&2; return 1; }
+		else
+			[ "$n4" -eq 0 ] || { echo "-a 2 still rounds alloc4" >&2; return 1; }
+		fi
+	done
+}
+
 # Compile-time probe for `volatile` on file-scope GLOBALS (§3j extend phase).
 # A global has no alloc, so markvol can't reach it; minic emits the QBE
 # `volatile` keyword directly on the global's load/store.  Checked at MEDIUM
@@ -1426,6 +1470,9 @@ run "volatile asm (direct struct offset>0)" \
 
 run "volatile asm (struct copy)" \
 	run_volatile_copy_asm_probe
+
+run "qbe -a 2 (alloc4 2-aligned, alloc8 rounded)" \
+	run_alloc4_align2_probe
 
 run "stevie.exe size (<= ${STEVIE_BUDGET}B)" \
 	run_stevie_size "$STEVIE_BUDGET"

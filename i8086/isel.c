@@ -511,8 +511,11 @@ i8086_isel(Fn *fn)
 					 * slot for runtime address rounding in emit.  A
 					 * 2-byte object can never be a 4-byte mp_obj_t, so
 					 * gate on the ORIGINAL (pre-round) size to avoid
-					 * over-aligning plain 2-byte ints. */
-					needalign = sz >= 4;
+					 * over-aligning plain 2-byte ints.  Under qbe -a 2
+					 * an alloc4 needs only the 2 BP gives (all.h
+					 * alloc4align2). */
+					needalign = sz >= 4
+					    && !(al == Oalloc && T.alloc4align2);
 					sz = (sz + n-1) & -n;
 					sz /= 2;  /* 2-byte slots on i8086 */
 					if (needalign)
