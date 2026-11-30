@@ -42,9 +42,9 @@ and tracks phase progress. Update the status table + running log as work lands.
 ## Key reusable assets
 
 - **Spike harness:** `build/mp-spike/run-spike.sh` (cpp+minic over a file list; tallies OK/CPP_FAIL/MINIC_FAIL + failing source line). Re-run after each Tier of grammar work to peel the next failure layer.
-- **Spike stub headers:** `build/mp-spike/stubinc/` (temporary `assert/stdarg/limits/setjmp/errno/math/alloca/unistd`).  The `stdint.h` shadow was **deleted** 2026-05-29 — the shipped `minic/include/stdint.h` is now correct and validated by the spike directly.
+- **Stub headers:** `minic/dos/mp-stubinc/` (`assert/limits/setjmp/errno/math/alloca/unistd`; tracked since 2026-11-30 — they previously lived only in the git-ignored `build/mp-spike/stubinc/`, so a fresh clone could not build MP).  The `stdint.h` shadow was **deleted** 2026-05-29 — the shipped `minic/include/stdint.h` is now correct and validated by the spike directly.
 - **Port config:** `~/projects/micropython/ports/dos8086/mpconfigport.h` + `mphalport.h` (the spike's `-I` target; the real port build will grow from here).
-- **Generated MP headers:** `~/projects/micropython/ports/minimal/build/genhdr/` (host build output).
+- **Generated MP headers:** `build/mp-genhdr/genhdr/`, regenerated on every `tools/build-micropython.sh` run by `tools/gen-mp-genhdr.sh` (upstream's makeqstrdefs/makeqstrdata/makemoduledefs/make_root_pointers pipeline over the exact TU set + cpp flags the build compiles; `mpversion.h`'s date pinned to the micropython HEAD commit via `SOURCE_DATE_EPOCH`, so a checkout always yields the same image).  `MP_GENHDR=<dir>` uses a pre-built `<dir>/genhdr/` instead.  Before 2026-11-30 this was a borrowed `ports/minimal/build/genhdr/` host build with hand-appended `QDEF0` lines, which went stale on every upstream merge.
 
 ## Running log
 
