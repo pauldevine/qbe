@@ -272,6 +272,7 @@ int yylex(void), yylex_inner(void), yyerror(char *);
 int prevtok = 0;  /* last token yylex returned; tag-namespace disambiguation */
 int brace_depth = 0;     /* { } nesting the lexer has returned so far */
 int pending_varclr = 0;  /* function body just closed; drop locals before next token */
+int storageopt_kw = 0;  /* STATIC, EXTERN or 0: what the last storageopt reduced */
 int pending_static = 0;  /* a top-level `static` storage class is in effect for the
                           * declaration currently being parsed.  C `static` on a
                           * function/object = internal linkage, so its symbol must
@@ -8283,20 +8284,36 @@ attr_kfunc: attrspec storageopt inlineopt init_attr prot_knr '{' dcls stmts '}'
 	fprintf(of, "}\n\n");
 };
 
-attr_typed_decl: attrspec type_and_ident_noattr typed_decl_rest
+attr_typed_decl: attrspec storageopt inlineopt attr_storage_check type_and_ident_noattr typed_decl_rest
 {
-	/* __attribute__((xxx)) type ident ... - attributes already set by attrspec */
-}
-               | attrspec STATIC type_and_ident_noattr typed_decl_rest
-{
-	/* `__attribute__((xxx)) static type ident ...` — the mirror of the
-	 * `STATIC attrspec ...` form in typed_decl; MicroPython spells the
-	 * slice helper `MP_NOINLINE static mp_obj_t *build_slice_…(…)`, i.e.
-	 * attribute BEFORE the storage class.  attrspec set the attribute
-	 * flags; type_and_ident_noattr does NOT reset them.  The lexer's
+	/* `__attribute__((xxx)) [static] [inline] type ident ...` — attribute
+	 * BEFORE the storage class, the mirror of the `STATIC attrspec ...`
+	 * form in typed_decl.  MicroPython spells the slice helper
+	 * `MP_NOINLINE static mp_obj_t *build_slice_…(…)` and py/obj.h's
+	 * `__attribute__((no_sanitize(...))) static inline mp_int_t
+	 * mp_float_hash(…)`.  attrspec set the attribute flags;
+	 * type_and_ident_noattr does NOT reset them.  The lexer's
 	 * pending_static flag (set on STATIC at brace_depth 0 regardless of a
-	 * preceding ATTRIBUTE) already gives the function internal linkage. */
-	glo_mark_static_range(glo_decl_start);
+	 * preceding ATTRIBUTE) already gives a function internal linkage;
+	 * DATA slots are retro-marked here.
+	 *
+	 * Spelled with attr_kfunc's own storageopt/inlineopt (not literal
+	 * STATIC / STATIC INLINE alternatives) so the two rules share one
+	 * prefix and part only at `type` vs the K&R name: literal alternatives
+	 * cost a shift/reduce on INLINE that broke K&R
+	 * `__attribute__((x)) static inline f(a) int a; {...}`.
+	 * `inline` is a hint; MiniC emits the function normally. */
+	if (storageopt_kw == STATIC)
+		glo_mark_static_range(glo_decl_start);
+};
+
+attr_storage_check: /* empty */
+{
+	/* storageopt also admits EXTERN for attr_kfunc; an attributed extern
+	 * DECLARATION would otherwise fall into typed_decl_rest and be
+	 * emitted as a definition. */
+	if (storageopt_kw == EXTERN)
+		die("unsupported: __attribute__((...)) before extern");
 };
 
 attrspec: ATTRIBUTE '(' '(' attrreset attrlist ')' ')';
@@ -8906,6 +8923,21 @@ typed_decl: type_and_ident typed_decl_rest
 	 * `static __attribute__((noreturn)) void f(...)`.  attrspec set the
 	 * attribute flags; type_and_ident_noattr does NOT reset them. */
 	glo_mark_static_range(glo_decl_start);
+}
+          | STATIC INLINE attrspec type_and_ident_noattr typed_decl_rest
+{
+	/* `static inline __attribute__((xxx)) type ident ...` — MicroPython
+	 * py/gc.c: `static inline MP_ALWAYSINLINE mp_state_mem_area_t
+	 * *gc_verify_ptr_get_area(...)`. */
+	glo_mark_static_range(glo_decl_start);
+}
+          | INLINE STATIC attrspec type_and_ident_noattr typed_decl_rest
+{
+	glo_mark_static_range(glo_decl_start);
+}
+          | INLINE attrspec type_and_ident_noattr typed_decl_rest
+{
+	/* `inline __attribute__((xxx)) type ident ...` */
 };
 
 type_and_ident: type IDENT
@@ -9329,9 +9361,9 @@ inlineopt: INLINE
          |
          ;
 
-storageopt: STATIC
-          | EXTERN
-          |
+storageopt: STATIC { storageopt_kw = STATIC; }
+          | EXTERN { storageopt_kw = EXTERN; }
+          |        { storageopt_kw = 0; }
           ;
 
 attrreset: { cur_fn_interrupt = 0; cur_fn_weak = 0; };
@@ -9353,7 +9385,36 @@ attritem: IDENT {
         }
         /* Other attributes are silently ignored for compatibility */
     }
+        | IDENT '(' attrargs ')'
+    {
+        /* An attribute with arguments — no_sanitize("float-cast-overflow")
+         * (MicroPython py/obj.h), aligned(2), format(printf, 1, 2),
+         * section(".x") ... — has no codegen meaning here: parse and
+         * drop it. */
+    }
     ;
+
+attrargs: /* empty */
+        | attrarglist
+        ;
+
+attrarglist: attrarg
+           | attrarglist ',' attrarg
+           ;
+
+attrarg: IDENT
+       | NUM
+       | STR
+    {
+        /* The lexer registered the literal as a global (ini[]) when it
+         * scanned it; it is the newest one, since the lookahead that
+         * triggered this reduction is ',' or ')'.  Unregister it so an
+         * attribute argument emits no dead data string. */
+        if ($1->u.n == nglo - 1)
+            nglo--;
+    }
+       | IDENT '(' attrargs ')'
+       ;
 
 kfunc: storageopt inlineopt attropt init prot_knr '{' dcls stmts '}'
 {
