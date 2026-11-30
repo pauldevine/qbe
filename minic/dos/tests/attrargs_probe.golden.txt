@@ -1,0 +1,6 @@
+hash=93 twice=14 (want 93,14)
+format-attributed prototype ok
+literal after attribute string
+add3=8 sub1=9 neg=-4 (want 8,9,-4)
+pick=1,2 (want 1,2)
+tbl=24 tbl2=42 (want 24,42)
