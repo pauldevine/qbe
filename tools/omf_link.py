@@ -627,8 +627,15 @@ class Linker:
                  pack_code: bool = False,
                  separate_stack: bool = False,
                  raw_binary: bool = False,
-                 load_addr: int = 0):
+                 load_addr: int = 0,
+                 fold_code: bool = False):
         self.modules = modules
+        self.fold_code = fold_code
+        # --fold-code: (module_idx, mod_seg_idx) of a folded CODE segment ->
+        # the identical segment that stands for it.  A folded segment is
+        # never live; every reference to it resolves to its stand-in.
+        self.fold: Dict[Tuple[int, int], Tuple[int, int]] = {}
+        self.n_folded_bytes: int = 0
         self.stack_size = stack_size
         self.entry_symbol = entry_symbol
         self.gc_sections = gc_sections
@@ -664,6 +671,8 @@ class Linker:
 
     def link(self, out_path: str, map_path: Optional[str]) -> None:
         self._build_symbol_table()
+        if self.fold_code:
+            self._fold_identical_code()
         if self.gc_sections:
             self._compute_liveness()
         self._layout_segments()
@@ -703,6 +712,129 @@ class Linker:
                 msgs.append('  %s: %s' % (path, name))
             die('\n'.join(msgs))
 
+    # -------------------- identical code folding (--fold-code) --------------------
+
+    def _fold_identical_code(self) -> None:
+        """Fold CODE segments that are copies of one another into one.
+
+        rustc gives each codegen unit its own local copy of an `#[inline]`
+        function it calls, so one function can arrive in several modules.
+        nasm writes no names for local labels, so copies are found by
+        content: two CODE segments that no public symbol points into are
+        identical when their bytes, alignment and fixups are, a fixup's
+        target and frame being equal when they name the same extern or
+        group, the segment itself, or segments that are identical in turn.
+        The last case is circular (a copy calls its own module's copy of
+        another function, or itself through a third), so the classes are
+        found by partition refinement from "equal bytes", the way an ICF
+        pass does: a class splits while its members' fixups disagree, and
+        what is left at the fixed point is identical.  A reference into a
+        module's DATA or BSS segment names that segment, so copies that
+        read their own module's data never fold.
+
+        Only for code whose function addresses are not compared: C gives
+        two distinct functions distinct addresses, Rust does not promise it
+        (LLVM marks such functions unnamed_addr and lld folds them)."""
+        has_public = set()
+        for mi, m in enumerate(self.modules):
+            for pub in m.publics:
+                has_public.add((mi, pub.seg_idx))
+        cands: List[Tuple[int, int]] = []
+        for mi, m in enumerate(self.modules):
+            for si, seg in enumerate(m.segments):
+                if (seg is not None and seg.cls.upper() == 'CODE'
+                        and (mi, si) not in has_public):
+                    cands.append((mi, si))
+        if not cands:
+            return
+
+        in_group: Dict[Tuple[int, int], str] = {}
+        for mi, m in enumerate(self.modules):
+            for g in m.groups[1:]:
+                if g is not None:
+                    for gsi in g.seg_indices:
+                        in_group[(mi, gsi)] = g.name
+
+        def place(mi: int, si: int, self_key: Tuple[int, int],
+                  cls: Dict) -> tuple:
+            """A segment as two copies can share it: the copy itself, a
+            class of copies, or one segment of the image."""
+            if (mi, si) == self_key:
+                return ('self',)
+            if (mi, si) in cls:
+                return ('code', cls[(mi, si)])
+            return ('seg', mi, si)
+
+        def group_of(m: Module, gidx: int) -> tuple:
+            g = m.groups[gidx] if 0 < gidx < len(m.groups) else None
+            return ('group', g.name if g is not None else '?%d' % gidx)
+
+        def fix_key(mi: int, si: int, fix: Fixup, cls: Dict) -> tuple:
+            """A fixup by what it resolves to.  A call through a function's
+            public name (an extern) and the defining module's own call of
+            it (its segment) are one target, so both are keyed by the
+            segment and offset the target is placed at; the frame likewise,
+            by the segment whose paragraph (or DGROUP's, for a member) it
+            is (_frame_para)."""
+            m = self.modules[mi]
+            me = (mi, si)
+            tm = fix.target_method & 0x3
+            tseg: Optional[Tuple[int, int]] = None
+            if tm == 0:
+                tseg, off = (mi, fix.target_index), fix.target_displacement
+            elif tm == 2:
+                sym = self.symbols[m.externs[fix.target_index]]
+                tseg = (sym.module_idx, sym.seg_idx)
+                off = sym.offset + fix.target_displacement
+            if tseg is not None:
+                tgt = place(tseg[0], tseg[1], me, cls) + (off,)
+            elif tm == 1:
+                tgt = group_of(m, fix.target_index) + (fix.target_displacement,)
+            else:
+                tgt = ('?', fix.target_method, fix.target_index)
+            fm = fix.frame_method
+            fseg: Optional[Tuple[int, int]] = None
+            if fm == 0:
+                fseg = (mi, fix.frame_index)
+            elif fm == 2:
+                sym = self.symbols[m.externs[fix.frame_index]]
+                fseg = (sym.module_idx, sym.seg_idx)
+            elif fm == 5:
+                fseg = tseg
+            if fseg is not None:
+                frm = (('group', in_group[fseg]) if fseg in in_group
+                       else place(fseg[0], fseg[1], me, cls))
+            elif fm == 1 or (fm == 5 and tm == 1):
+                frm = group_of(m, fix.frame_index if fm == 1
+                               else fix.target_index)
+            else:
+                frm = ('frame', fm, tgt)
+            return (fix.where, fix.self_relative, fix.location, tgt, frm)
+
+        def renumber(keys: Dict[Tuple[int, int], tuple]) -> Dict:
+            ids: Dict[tuple, int] = {}
+            return {c: ids.setdefault(k, len(ids)) for c, k in keys.items()}
+
+        segs = {c: self.modules[c[0]].segments[c[1]] for c in cands}
+        cls = renumber({c: (bytes(s.data), s.align) for c, s in segs.items()})
+        while True:
+            new = renumber({c: (cls[c], tuple(sorted(
+                fix_key(c[0], c[1], f, cls) for f in segs[c].fixups)))
+                for c in cands})
+            if len(set(new.values())) == len(set(cls.values())):
+                break
+            cls = new
+
+        first: Dict[int, Tuple[int, int]] = {}
+        for c in cands:            # module order: the earliest copy stays
+            keep = first.setdefault(cls[c], c)
+            if keep != c:
+                self.fold[c] = keep
+                self.n_folded_bytes += len(segs[c].data)
+
+    def _canon(self, mi: int, si: int) -> Tuple[int, int]:
+        return self.fold.get((mi, si), (mi, si))
+
     # -------------------- dead-strip (--gc-sections) --------------------
 
     def _fixup_referenced_segs(self, m: Module, mi: int,
@@ -720,7 +852,7 @@ class Linker:
         out: List[Tuple[int, int]] = []
 
         def add_seg(target_mi: int, target_si: int) -> None:
-            out.append((target_mi, target_si))
+            out.append(self._canon(target_mi, target_si))
 
         def add_group(group_mi: int, gidx: int) -> None:
             if 0 < gidx < len(self.modules[group_mi].groups):
@@ -797,9 +929,11 @@ class Linker:
         self.n_stripped = n_total - sum(
             1 for (mi, si) in live
             if 0 < si < len(self.modules[mi].segments)
-            and self.modules[mi].segments[si] is not None)
+            and self.modules[mi].segments[si] is not None) - len(self.fold)
 
     def _live(self, mi: int, si: int) -> bool:
+        if (mi, si) in self.fold:
+            return False
         return self.live_segs is None or (mi, si) in self.live_segs
 
     # -------------------- layout --------------------
@@ -1043,7 +1177,7 @@ class Linker:
         method = fix.frame_method
         if method == 0:  # segment
             mod_seg_idx = fix.frame_index
-            out_idx, _ = self.seg_map[(mi, mod_seg_idx)]
+            out_idx, _ = self.seg_map[self._canon(mi, mod_seg_idx)]
             # A DGROUP member's canonical frame is the group base, so a far
             # pointer/selector to _DATA and to _BSS share one segment word
             # (matching how DS addresses the whole group, and how a global's
@@ -1096,7 +1230,7 @@ class Linker:
         """Return (out_seg_idx, byte_offset_within_that_segment) for target."""
         tm = fix.target_method & 0x3   # disp-or-not collapses to base method
         if tm == 0:  # segment + disp
-            out_idx, base = self.seg_map[(mi, fix.target_index)]
+            out_idx, base = self.seg_map[self._canon(mi, fix.target_index)]
             return out_idx, base + fix.target_displacement
         if tm == 1:  # group + disp
             g = m.groups[fix.target_index]
@@ -1462,6 +1596,9 @@ class Linker:
                             if s.cls.upper() in ('FAR_DATA', 'FAR_BSS', 'HUGE'))
         n_relocs = len(self.relocs)
         print('omf_link: linked %d modules' % n_mods)
+        if self.fold:
+            print('  folded %d identical code segments, %d bytes (--fold-code)'
+                  % (len(self.fold), self.n_folded_bytes))
         if self.gc_sections:
             print('  dead-stripped %d segments (--gc-sections)' % self.n_stripped)
         print('  code: %d bytes' % code_bytes)
@@ -1498,6 +1635,10 @@ def main() -> None:
     ap.add_argument('--pack-code', dest='pack_code', action='store_true',
                     help='coalesce live CODE segments into <=64KB buckets, '
                          'removing per-function paragraph padding')
+    ap.add_argument('--fold-code', dest='fold_code', action='store_true',
+                    help='fold identical CODE segments that no public symbol '
+                         'points into (identical code folding); only for code '
+                         'that never compares function addresses, as Rust\'s')
     ap.add_argument('--separate-stack', dest='separate_stack',
                     action='store_true',
                     help='give the stack its own segment (SS != DS); '
@@ -1536,7 +1677,8 @@ def main() -> None:
                     pack_code=args.pack_code,
                     separate_stack=args.separate_stack,
                     raw_binary=args.raw_binary,
-                    load_addr=args.load_addr)
+                    load_addr=args.load_addr,
+                    fold_code=args.fold_code)
     linker.link(args.output, args.map_path)
 
 
