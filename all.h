@@ -88,6 +88,13 @@ struct Target {
 	                  * all C pointers are far) — need an ss: override.
 	                  * [bp] addressing is SS-relative by hardware
 	                  * default and direct [_sym] stays DS (DGROUP). */
+	char alloc4align2; /* i8086, qbe -a 2: an alloc4 slot is only 2-byte
+	                    * aligned, as the 8086 stack gives it, with no
+	                    * run-time rounding of its address (i8086/isel.c
+	                    * salign4).  For IL whose alloc4 never needs more
+	                    * than 2, as from a front end whose data layout
+	                    * aligns nothing past 16 bits; alloc8 and alloc16
+	                    * keep the rounding. */
 	int wordsz; /* byte width of Kw on this target (4 for 32/64-bit
 	             * targets; 2 for i8086, where the backend emits
 	             * `storew`/`loadw` as 16-bit `mov word`) */
