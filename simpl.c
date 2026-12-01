@@ -12,6 +12,10 @@ blit(Ref sd[2], int sz, Fn *fn)
 	Ref r, r1, ro;
 	int off, fwd, n;
 
+	/* l and w are 2 and 1 words: 8 and 4 bytes, but 4 and 2 on i8086
+	 * (T.wordsz == 2), as loadsz and storesz count them */
+	tbl[0].size = 2 * T.wordsz;
+	tbl[1].size = T.wordsz;
 	fwd = sz >= 0;
 	sz = abs(sz);
 	off = fwd ? sz : 0;
