@@ -1,5 +1,16 @@
 #include "all.h"
 
+/* The class of an address: l, but a 16-bit w on i8086's near-data
+ * models (tiny, small, medium), where an l address is a far seg:off. */
+static int
+ptrcls(void)
+{
+	if (T.wordsz == 2 && T.memmodel != Mcompact && T.memmodel != Mlarge
+	    && T.memmodel != Mhuge)
+		return Kw;
+	return Kl;
+}
+
 static void
 blit(Ref sd[2], int sz, Fn *fn)
 {
@@ -10,12 +21,13 @@ blit(Ref sd[2], int sz, Fn *fn)
 		{ Ostoreb, Oloadub, Kw, 1 }
 	};
 	Ref r, r1, ro;
-	int off, fwd, n;
+	int off, fwd, n, pk;
 
 	/* l and w are 2 and 1 words: 8 and 4 bytes, but 4 and 2 on i8086
 	 * (T.wordsz == 2), as loadsz and storesz count them */
 	tbl[0].size = 2 * T.wordsz;
 	tbl[1].size = T.wordsz;
+	pk = ptrcls();
 	fwd = sz >= 0;
 	sz = abs(sz);
 	off = fwd ? sz : 0;
@@ -23,13 +35,13 @@ blit(Ref sd[2], int sz, Fn *fn)
 		for (n=p->size; sz>=n; sz-=n) {
 			off -= fwd ? n : 0;
 			r = newtmp("blt", Kl, fn);
-			r1 = newtmp("blt", Kl, fn);
+			r1 = newtmp("blt", pk, fn);
 			ro = getcon(off, fn);
 			emit(p->st, 0, R, r, r1);
-			emit(Oadd, Kl, r1, sd[1], ro);
-			r1 = newtmp("blt", Kl, fn);
+			emit(Oadd, pk, r1, sd[1], ro);
+			r1 = newtmp("blt", pk, fn);
 			emit(p->ld, p->cls, r, r1, R);
-			emit(Oadd, Kl, r1, sd[0], ro);
+			emit(Oadd, pk, r1, sd[0], ro);
 			off += fwd ? 0 : n;
 		}
 }

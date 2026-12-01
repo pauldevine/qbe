@@ -92,7 +92,7 @@ def transform_line(line, prefix, far_data=False, split_sym_long=False):
     # offset + segment words (see docstring).  Numeric `.long` (a real
     # 32-bit constant) falls through to `dd`.
     if split_sym_long:
-        m = re.match(r'^\s*\.long\s+(_?[A-Za-z][\w]*)\s*(\+\s*\d+)?\s*$', line)
+        m = re.match(r'^\s*\.long\s+(_*[A-Za-z][\w$.]*)\s*(\+\s*\d+)?\s*$', line)
         if m:
             sym = m.group(1)
             off = (m.group(2) or '').replace(' ', '')
@@ -116,7 +116,7 @@ def transform_line(line, prefix, far_data=False, split_sym_long=False):
     # store without a size qualifier, which `nasm -f bin` accepts but
     # `nasm -f obj` rejects (relocation size ambiguous).  Promote to
     # `mov word [bp+N], <symbol>`.  Same fix for `mov [reg], symbol`.
-    line = re.sub(r'^(\s*)mov (\[bp[+\-]\d+\]),\s*(_?[A-Za-z][\w]*)$',
+    line = re.sub(r'^(\s*)mov (\[bp[+\-]\d+\]),\s*(_*[A-Za-z][\w$.]*)$',
                   r'\1mov word \2, \3', line)
     line = re.sub(r'^(\s*)mov (\[bp[+\-]\d+\]),\s*(\d+)$',
                   r'\1mov word \2, \3', line)
@@ -157,7 +157,7 @@ assert HUGE_CHUNK_BYTES % 16 == 0
 
 
 def is_label_def(line):
-    m = re.match(r'^([A-Za-z_.][\w.]*):\s*(?:;.*)?$', line)
+    m = re.match(r'^([A-Za-z_.][\w.$]*):\s*(?:;.*)?$', line)
     return m.group(1) if m else None
 
 
@@ -172,7 +172,11 @@ def collect_referenced_syms(line):
     # mangled by minic to `___builtin_clz`, and the word boundary only
     # sits before the FIRST underscore — a `_[A-Za-z]` pattern there sees
     # `__` and never matches, so such symbols silently miss the extern set.
-    for m in re.finditer(r'\b(_+[A-Za-z][\w]*)\b', code):
+    # A name runs on through `$` and `.`: rustc 1.0's mangled names hold
+    # both (`_ZN3fmt3num16u16.fmt..Display3fmt20h...E`), and a name cut at
+    # either is declared extern by its prefix, leaving the whole one
+    # undefined to nasm.
+    for m in re.finditer(r'\b(_+[A-Za-z][\w$.]*)(?![\w$.])', code):
         syms.add(m.group(1))
     return syms
 
