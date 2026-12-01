@@ -4833,6 +4833,13 @@ i8086_emitfn(Fn *fn, FILE *f)
 
 		/* Emit jump */
 		switch (b->jmp.type) {
+		case Jhlt:
+			/* Unreachable. The 8086 has no undefined-instruction
+			 * trap (amd64's ud2), and hlt resumes at the next
+			 * interrupt, so halt for good. */
+			inslbl++;
+			fprintf(f, ".L_hlt_%u:\n\thlt\n\tjmp .L_hlt_%u\n", inslbl, inslbl);
+			break;
 		case Jret0:
 		case Jretw:
 		case Jretl:
