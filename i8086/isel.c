@@ -330,11 +330,99 @@ hint_addr_avoid_clobber(Ref r, Fn *fn)
 	}
 }
 
+/* Far-data models (compact/large/huge): an address that is a pointer value
+ * -- a Kl temp other than a fast local, or a symbol's address -- is a far
+ * `seg:off`, and the plain load/store emitters read it as a near or slot
+ * operand (`loadub %p` with %p spilled read the spill slot's own byte).
+ * selfar() rewrites such an access to the explicit far op a far-data
+ * frontend would write (loadf[bhwls], storef[bhwls]), so plain IL means
+ * the same in every model.  A fast local keeps its SS-relative [bp+x]
+ * access (fixarg's Oaddr). */
+static int
+far_data_model(void)
+{
+	return T.memmodel == Mcompact || T.memmodel == Mlarge
+	    || T.memmodel == Mhuge;
+}
+
+static int
+far_addr(Ref r, Fn *fn)
+{
+	if (rtype(r) == RCon)
+		return fn->con[r.val].type == CAddr;
+	if (rtype(r) != RTmp || isreg(r) || r.val < Tmp0)
+		return 0;
+	return fn->tmp[r.val].slot == -1 && fn->tmp[r.val].cls == Kl;
+}
+
+static void sel(Ins, Fn *);
+
+static int
+selfar(Ins i, Fn *fn)
+{
+	Ref v;
+	int op, ext;
+
+	if (!far_data_model())
+		return 0;
+	if (INRANGE(i.op, Ostoreb, Ostored)) {
+		if (!far_addr(i.arg[1], fn))
+			return 0;
+		switch (i.op) {
+		case Ostoreb: op = Ostorefb; break;
+		case Ostoreh: op = Ostorefh; break;
+		case Ostorew: op = Ostorefw; break;
+		case Ostorel: op = Ostorefl; break;
+		case Ostores: op = Ostorefs; break;
+		default: die("i8086: a double stored through a far pointer");
+		}
+		i.op = op;
+		sel(i, fn);
+		return 1;
+	}
+	if (!isload(i.op) || !far_addr(i.arg[0], fn))
+		return 0;
+	if (i.op == Oload) {
+		switch (i.cls) {
+		case Kw: op = Oloadfw; break;
+		case Kl: op = Oloadfl; break;
+		case Ks: op = Oloadfs; break;
+		default: die("i8086: a double loaded through a far pointer");
+		}
+		i.op = op;
+		sel(i, fn);
+		return 1;
+	}
+	/* A narrow load: the far op gives the 16-bit word (a byte
+	 * zero-extended), then the sign or the high word is put back. */
+	op = i.op == Oloadsb || i.op == Oloadub ? Oloadfb : Oloadfw;
+	ext = i.op == Oloadsb ? Oextsb
+	    : i.cls == Kl ? (i.op == Oloadsh || i.op == Oloadsw ? Oextsw : Oextuw)
+	    : Onop;
+	if (ext == Onop) {
+		i.op = op;
+		sel(i, fn);
+		return 1;
+	}
+	v = newtmp("far", Kw, fn);
+	if (ext == Oextsb && i.cls == Kl) {
+		Ref b = newtmp("far", Kw, fn);
+		sel((Ins){.op = Oextsw, .cls = Kl, .to = i.to, .arg = {b}}, fn);
+		sel((Ins){.op = Oextsb, .cls = Kw, .to = b, .arg = {v}}, fn);
+	} else
+		sel((Ins){.op = ext, .cls = i.cls, .to = i.to, .arg = {v}}, fn);
+	sel((Ins){.op = op, .cls = Kw, .to = v, .arg = {i.arg[0]}}, fn);
+	return 1;
+}
+
 static void
 sel(Ins i, Fn *fn)
 {
 	Ins *i0;
 	int ck, cc;
+
+	if (selfar(i, fn))
+		return;
 
 	/* Handle comparisons specially */
 	if (iscmp(i.op, &ck, &cc)) {
