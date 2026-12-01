@@ -242,6 +242,27 @@ def emit_text_segments(out, code_seg, text_lines, func_bounds):
         out.append('')
 
 
+def emit_item_segments(out, seg_prefix, cls, lines, bounds):
+    """--data-seg-per-item: each data (or bss) item, from one of qbe's
+    `.data`/`.bss` markers to the next, as its own paragraph-aligned
+    segment `<seg_prefix><k>` of class `cls`.  omf_link places a FAR_DATA /
+    FAR_BSS segment distinctly (its own `seg _sym`), so items never share
+    a 64KB frame, and --gc-sections drops each unreached item."""
+    n = len(lines)
+    starts = sorted(set(b for b in bounds if 0 <= b < n))
+    if not starts or starts[0] != 0:
+        starts = [0] + starts
+    starts.append(n)
+    k = 0
+    for lo, hi in zip(starts, starts[1:]):
+        if hi == lo:
+            continue
+        out.append('segment %s%d class=%s align=16 use16' % (seg_prefix, k, cls))
+        out.extend(lines[lo:hi])
+        out.append('')
+        k += 1
+
+
 def emit_huge_section(out, sec_name, lines):
     """Emit one `.section "_HUGE_<sym>"` bucket as one or more NASM
     `segment` blocks of at most HUGE_CHUNK_BYTES.  Splits the trailing
@@ -293,10 +314,21 @@ def main():
     args = sys.argv[1:]
     model = 'medium'
     far_static_data = False
+    data_per_item = False
     while args and args[0].startswith('--'):
         a = args.pop(0)
         if a.startswith('--model='):
             model = a[len('--model='):]
+        elif a == '--data-seg-per-item':
+            # Each data and bss item in a far segment of its own (class
+            # FAR_DATA / FAR_BSS, outside DGROUP; implies
+            # --far-static-data): no module's statics are bounded by one
+            # 64KB segment, and --gc-sections keeps only the items the
+            # link reaches.  The data counterpart of QBE_TEXT_SEG_BUDGET=1.
+            # For qbe's own far-data output, which reaches every global
+            # by `seg _sym` (rustc-qbe's large model).
+            far_static_data = True
+            data_per_item = True
         elif a == '--far-static-data':
             # Opt-in: route this module's statics into its own far
             # `<BASE>_DATA`/`<BASE>_BSS` segment OUTSIDE DGROUP (so total
@@ -310,6 +342,10 @@ def main():
         else:
             print('asm_to_omf: unknown option: ' + a, file=sys.stderr)
             sys.exit(2)
+    if data_per_item and model not in ('compact', 'large', 'huge'):
+        print('asm_to_omf: --data-seg-per-item needs a far-data model, not %s'
+              % model, file=sys.stderr)
+        sys.exit(2)
     if len(args) != 3:
         print(__doc__, file=sys.stderr)
         sys.exit(2)
@@ -353,6 +389,9 @@ def main():
     # segment caps at 64KB; far-data codegen can push one big TU's text past
     # it — MicroPython's py/compile.c is 78KB under compact).
     text_func_bounds = []
+    # Item-boundary indices into sections['data'] and sections['bss']: qbe
+    # emits a `.data` or `.bss` before every data item (--data-seg-per-item).
+    data_item_bounds = {'data': [], 'bss': []}
     current = 'text'
     current_huge = None   # active `_HUGE_<sym>` key when current == 'huge'
     publics = []          # symbols declared via `.globl`
@@ -373,8 +412,10 @@ def main():
             text_func_bounds.append(len(sections['text']))
             current = 'text'; current_huge = None; continue
         if s == '.data':
+            data_item_bounds['data'].append(len(sections['data']))
             current = 'data'; current_huge = None; continue
         if s == '.bss':
+            data_item_bounds['bss'].append(len(sections['bss']))
             current = 'bss'; current_huge = None; continue
         # minic -G: string literals and objects >= NEAR_GLOBAL_MAX go to
         # the module's far `<BASE>_FAR` segment (class FAR_DATA, laid out
@@ -522,13 +563,19 @@ def main():
     # base, so a within-segment NASM `align N` (N<=16) yields an N-aligned
     # effective offset.  Declaring align=16 also lets NASM accept the
     # `align 4`/`align 16` directives emitted above without complaint.
-    out.append('segment %s class=%s align=16 use16' % (data_seg, data_cls))
-    out.extend(sections['data'])
-    out.append('')
+    if data_per_item:
+        emit_item_segments(out, prefix.upper() + 'D', data_cls, sections['data'],
+                           data_item_bounds['data'])
+        emit_item_segments(out, prefix.upper() + 'B', bss_cls, sections['bss'],
+                           data_item_bounds['bss'])
+    else:
+        out.append('segment %s class=%s align=16 use16' % (data_seg, data_cls))
+        out.extend(sections['data'])
+        out.append('')
 
-    out.append('segment %s class=%s align=16 use16' % (bss_seg, bss_cls))
-    out.extend(sections['bss'])
-    out.append('')
+        out.append('segment %s class=%s align=16 use16' % (bss_seg, bss_cls))
+        out.extend(sections['bss'])
+        out.append('')
 
     if sections['fardata']:
         out.append('segment %sFAR class=FAR_DATA align=16 use16' % prefix.upper())
