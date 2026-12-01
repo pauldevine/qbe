@@ -4669,6 +4669,86 @@ end_load_block:
 static uint *chk_la_buf;   /* per-instruction live-after masks */
 static uint chk_la_cap;
 
+/* Block labels are function-local in QBE IL, but they are printed bare
+ * here, so a label an earlier function of this output printed is given
+ * this function's number. minic numbers its labels per file, so its
+ * output is unchanged; a front end that numbers them per function
+ * (libqbellvm) would otherwise give nasm the same label twice. */
+static char **lblset;
+static uint lblcap, lbln, lblfn;
+
+static uint
+lblhash(char *s)
+{
+	uint h = 2166136261u;
+	for (; *s; s++)
+		h = (h ^ (uchar)*s) * 16777619u;
+	return h;
+}
+
+static int
+lblseen(char *s, int add)
+{
+	uint i, j;
+	char **old;
+
+	if (add && 2 * (lbln + 1) > lblcap) {
+		old = lblset;
+		j = lblcap;
+		lblcap = lblcap ? 2 * lblcap : 1024;
+		lblset = emalloc(lblcap * sizeof lblset[0]);
+		lbln = 0;
+		for (i = 0; i < j; i++)
+			if (old[i])
+				lblseen(old[i], 1);
+		free(old);
+	}
+	if (!lblcap)
+		return 0;
+	for (i = lblhash(s) & (lblcap - 1); lblset[i]; i = (i + 1) & (lblcap - 1))
+		if (strcmp(lblset[i], s) == 0)
+			return 1;
+	if (add) {
+		lblset[i] = s;
+		lbln++;
+	}
+	return 0;
+}
+
+static void
+uniqlabels(Fn *fn)
+{
+	Blk *b;
+	char buf[64], *n;
+	uint k;
+
+	lblfn++;
+	for (b = fn->start; b; b = b->link) {
+		if (!b->name[0])
+			continue;
+		if (lblseen(b->name, 0)) {
+			for (k = 0;; k++) {
+				if (k)
+					snprintf(buf, sizeof buf, "%.40s_f%u_%u", b->name, lblfn, k);
+				else
+					snprintf(buf, sizeof buf, "%.40s_f%u", b->name, lblfn);
+				if (!lblseen(buf, 0))
+					break;
+			}
+			n = emalloc(strlen(buf) + 1);
+			strcpy(n, buf);
+			b->name = n;
+		}
+	}
+	/* kept past this function, whose memory is freed after it */
+	for (b = fn->start; b; b = b->link)
+		if (b->name[0]) {
+			n = emalloc(strlen(b->name) + 1);
+			strcpy(n, b->name);
+			lblseen(n, 1);
+		}
+}
+
 void
 i8086_emitfn(Fn *fn, FILE *f)
 {
@@ -4682,6 +4762,7 @@ i8086_emitfn(Fn *fn, FILE *f)
 
 	/* Emit memory model header (once per output file) */
 	emit_model_header(f);
+	uniqlabels(fn);
 
 	/* Function header */
 	fprintf(f, "\n");
