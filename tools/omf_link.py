@@ -111,6 +111,7 @@ class Segment:
     out_seg_idx: int = -1  # index into linker.out_segs
     out_offset: int = 0    # byte offset of this module's content within
                            # the (possibly combined) output segment
+    oversize: bool = False # a USE16 segment past 64KB: refused if it is kept
 
 
 @dataclass
@@ -296,13 +297,14 @@ class ModuleParser:
         if is_big and length == 0:
             length = 0x10000
         # A USE16 (real-mode) segment cannot exceed 64KB — there is no
-        # seg:off that addresses past the segment's 64KB window.  Reject
-        # with a clear diagnostic rather than silently truncating (a >64KB
+        # seg:off that addresses past the segment's 64KB window.  It is
+        # refused, with a clear diagnostic rather than silent truncation,
+        # when the link keeps it (_layout_segments): under --gc-sections an
+        # unreached one (a library function too big for one segment that
+        # this program never calls) is dropped like any other.  A >64KB
         # code segment means a TU's text must be split across more CODE
-        # segments at function boundaries; see asm_to_omf.py).
-        if not use32 and length > 0x10000:
-            die('%s: USE16 segment exceeds 64KB (length %d); split the TU\'s '
-                'text into more CODE segments' % (self.path, length))
+        # segments at function boundaries; see asm_to_omf.py.
+        oversize = not use32 and length > 0x10000
 
         name_idx, i = read_index(body, i)
         class_idx, i = read_index(body, i)
@@ -313,7 +315,7 @@ class ModuleParser:
 
         seg = Segment(
             name=name, cls=cls, length=length,
-            combine=combine, big=is_big, align=align,
+            combine=combine, big=is_big, align=align, oversize=oversize,
         )
         # Pre-allocate the data buffer so LEDATA writes don't need to grow.
         seg.data = bytearray(length)
@@ -395,7 +397,7 @@ class ModuleParser:
         i = 0
         seg_idx, i = read_index(body, i)
         seg = self._seg(seg_idx)
-        if big or seg.big:
+        if big or (seg.big and not seg.oversize):  # an oversized one (refused if kept): the record's own width
             offset = struct.unpack_from('<I', body, i)[0]
             i += 4
         else:
@@ -418,7 +420,7 @@ class ModuleParser:
         i = 0
         seg_idx, i = read_index(body, i)
         seg = self._seg(seg_idx)
-        if big or seg.big:
+        if big or (seg.big and not seg.oversize):  # an oversized one (refused if kept): the record's own width
             offset = struct.unpack_from('<I', body, i)[0]
             i += 4
         else:
@@ -961,6 +963,11 @@ class Linker:
         # its byte offset within the bucket), and self-relative (near) fixups
         # stay intra-function, hence intra-bucket.  Within a module, segments
         # appear in SEGDEF declaration order.
+        for mi, m in enumerate(self.modules):
+            for si, seg in enumerate(m.segments):
+                if seg is not None and seg.oversize and self._live(mi, si):
+                    die('%s: USE16 segment %s exceeds 64KB (length %d); split the TU\'s '
+                        'text into more CODE segments' % (m.path, seg.name, seg.length))
         live_code: List[Tuple[int, int]] = []
         for mi, m in enumerate(self.modules):
             for si, seg in enumerate(m.segments):
