@@ -92,12 +92,21 @@ def transform_line(line, prefix, far_data=False, split_sym_long=False):
     # offset + segment words (see docstring).  Numeric `.long` (a real
     # 32-bit constant) falls through to `dd`.
     if split_sym_long:
-        m = re.match(r'^\s*\.long\s+(_*[A-Za-z][\w$.]*)\s*(\+\s*\d+)?\s*$', line)
+        # Any name the assembler takes, `.`-led ones too: rustc-qbe's
+        # libqbellvm names a module's private constants `.qbe.gN`, so
+        # `_.qbe.g3`, which `_*[A-Za-z]` missed and `dd` then wrote as a
+        # far pointer with no segment.
+        m = re.match(r'^\s*\.long\s+([A-Za-z_.$?@][\w$.?@]*)\s*([+-]\s*\d+)?\s*$', line)
         if m:
             sym = m.group(1)
             off = (m.group(2) or '').replace(' ', '')
             line = '\tdw %s%s\n\tdw seg %s' % (sym, off, sym)
             return line
+        # A `.long` that names a symbol in any other form would be split
+        # wrong or not at all: refused, never written as `dd`.
+        m = re.match(r'^\s*\.long\s+(.*)$', line)
+        if m and re.search(r'[A-Za-z_.$?@]', m.group(1)):
+            raise SystemExit("asm_to_omf: a far pointer initializer it cannot split: %s" % line.strip())
     line = re.sub(r'^\s*\.long (.*)$',  r'dd \1', line)
     line = re.sub(r'^\s*\.int (.*)$',   r'dw \1', line)
     line = re.sub(r'^\s*\.word (.*)$',  r'dw \1', line)

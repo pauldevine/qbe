@@ -322,6 +322,23 @@ store_ax_to(Ref to, Fn *fn, FILE *f)
 		fprintf(f, "\tmov word [bp%+ld], ax\n", (long)slot(to, fn));
 }
 
+/* A comparison's 0/1 result is written by each comparison's emitter as
+ * one word.  When the comparison's class is Kl its destination is a
+ * 4-byte slot (spill.c's force_kl_slot), and its high word must be
+ * written too: copy.c deletes an `extuw` of a comparison as a copy (on
+ * amd64 the 32-bit write already zero-extends), so the slot's stale high
+ * word otherwise survives into the 32-bit value.  `mov` leaves the flags
+ * and every register alone. */
+static void
+cmp_kl_high(Ins *i, Fn *fn, FILE *f)
+{
+	int k, c;
+
+	if (i->cls != Kl || rtype(i->to) != RSlot || !iscmp(i->op, &k, &c))
+		return;
+	fprintf(f, "\tmov word [bp%+ld], 0\n", (long)slot(i->to, fn) + 2);
+}
+
 /* Conservative per-instruction physical-register liveness for AX and DX,
  * used to suppress the dead `push ax/dx … pop dx/ax` save brackets around
  * Kl ops and 32-bit copies.  The brackets exist to protect a live value
@@ -4888,6 +4905,7 @@ i8086_emitfn(Fn *fn, FILE *f)
 			if (chk_on)
 				chk_mark_ins(i, fn, chk_la_buf[idx], f);
 			emitins(i, fn, f);
+			cmp_kl_high(i, fn, f);
 		}
 		g_live_ax_after = 1;
 		g_live_dx_after = 1;
