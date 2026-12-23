@@ -181,8 +181,7 @@ kedge(uchar *adj, int nc, int a, int b)
  *     other phi defs, AND with every phi argument of the block: rega's
  *     pmgen orders the edge parallel-copies by comparing slot refs, and
  *     a slot shared between a phi def and a phi arg of the same block
- *     could otherwise force a slot<->slot cycle that emit's Oswap
- *     handler does not implement (it only swaps registers).
+ *     could otherwise add a slot<->slot cycle, a swap through AX.
  * Temps that already own a slot — incoming Kl params aliased to their
  * ABI slot (negative), isel fast-local alloca address temps — keep it
  * and do not participate.

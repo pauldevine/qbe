@@ -554,6 +554,12 @@ RUNTIME_TESTS=(
 	"minic/dos/examples/cmp_flags_probe.c:minic/dos/tests/cmp_flags_probe.golden.txt:compact"
 	"minic/dos/examples/cmp_flags_probe.c:minic/dos/tests/cmp_flags_probe.golden.txt:large"
 	"minic/dos/examples/cmp_flags_probe.c:minic/dos/tests/cmp_flags_probe.golden.txt:huge"
+	# a loop that swaps variables in stack slots (emit.c, emitswap)
+	"minic/dos/examples/slot_swap_probe.c:minic/dos/tests/slot_swap_probe.golden.txt:small"
+	"minic/dos/examples/slot_swap_probe.c:minic/dos/tests/slot_swap_probe.golden.txt:medium"
+	"minic/dos/examples/slot_swap_probe.c:minic/dos/tests/slot_swap_probe.golden.txt:compact"
+	"minic/dos/examples/slot_swap_probe.c:minic/dos/tests/slot_swap_probe.golden.txt:large"
+	"minic/dos/examples/slot_swap_probe.c:minic/dos/tests/slot_swap_probe.golden.txt:huge"
 	"minic/dos/examples/es_libstub_probe.c:minic/dos/tests/es_libstub_probe.golden.txt:compact"
 	"minic/dos/examples/es_libstub_probe.c:minic/dos/tests/es_libstub_probe.golden.txt:large"
 	"minic/dos/examples/es_libstub_probe.c:minic/dos/tests/es_libstub_probe.golden.txt:huge"
