@@ -336,6 +336,11 @@ argstore_words(int op)
  * libstub helper that modifies an incoming arg slot in place would break
  * this — see the warning in minic/dos/libstub.asm.
  *
+ * A word is the value's own word k, not only some word of it: with one far
+ * pointer passed twice, a word off from where the next call wants it
+ * (`int86x(n, p, p, s)` then `memcpy(d, p, 16)`), the two words of p's new
+ * slot hold p's high half and then its low half, both stored from p.
+ *
  * Tracking is per word and reset at each block head (a slot value from a
  * predecessor block is never assumed).  Any store to a tracked word —
  * whether an arg store of a different value or any other store — overwrites
@@ -348,13 +353,14 @@ dedup_arg_stores(Fn *fn)
 	Blk *b;
 	Ins *i, *o;
 	int top, w, s, k, redundant;
-	int *tw_op;
+	int *tw_op, *tw_part;  /* tw_part: which word of the value it is */
 	Ref *tw_src;
 
 	top = fn->arg_slot_top;
 	if (top <= 0)
 		return;
 	tw_op = alloc(top * sizeof tw_op[0]);
+	tw_part = alloc(top * sizeof tw_part[0]);
 	tw_src = alloc(top * sizeof tw_src[0]);
 
 	for (b = fn->start; b; b = b->link) {
@@ -372,6 +378,7 @@ dedup_arg_stores(Fn *fn)
 				redundant = 1;
 				for (k = 0; k < w; k++)
 					if (tw_op[s+k] != i->op
+					 || tw_part[s+k] != k
 					 || !req(tw_src[s+k], i->arg[0])) {
 						redundant = 0;
 						break;
@@ -380,6 +387,7 @@ dedup_arg_stores(Fn *fn)
 					continue;  /* drop the dead re-marshal */
 				for (k = 0; k < w; k++) {
 					tw_op[s+k] = i->op;
+					tw_part[s+k] = k;
 					tw_src[s+k] = i->arg[0];
 				}
 			}
