@@ -1,0 +1,53 @@
+count 001e003c
+count 00018001
+0
+old ffff0002
+fib 0001fffe
+swap 00010001
+ring 77757788
+past 00020001
+nest 0000fff0
+ways ffebff6a
+both dc234117
+mix 00000000
+1
+old 000100fd
+fib 006e0018
+swap 00000000
+ring 888e8888
+past 0003ffec
+nest fff27f9b
+ways fff6ff78
+both 47bae117
+mix 0b113a82
+2
+old 00050008
+fib 0a3805e6
+swap 00010001
+ring 77717776
+past 0003ffd7
+nest 000a804f
+ways ffebff7e
+both 708ae117
+mix b31189b8
+3
+old ffff00ff
+fib 01c2ff20
+swap 00000000
+ring 77757788
+past 0003ffc2
+nest fffc7ff9
+ways fff6ff8c
+both 1eec6117
+mix b3030e3c
+4
+old 0007000a
+fib ee65c82e
+swap 00010001
+ring 888e8888
+past 0003ffad
+nest ffeb7f57
+ways ffebff92
+both c2266117
+mix c482eaf2
+mem 00040004

@@ -163,6 +163,125 @@ kedge(uchar *adj, int nc, int a, int b)
 	adj[i>>3] |= 1 << (i&7);
 }
 
+static int
+haskedge(uchar *adj, int nc, int a, int b)
+{
+	size_t i;
+
+	i = (size_t)a*nc + b;
+	return adj[i>>3] >> (i&7) & 1;
+}
+
+typedef struct PhiPair PhiPair;
+
+struct PhiPair {
+	int phi, arg;	/* candidates */
+	uint loop;	/* how often the copy between them runs */
+	uint seq;
+};
+
+/* Innermost loops first, then program order: a total order, for the
+ * reason given at tcmp0. */
+static int
+paircmp(const void *pa, const void *pb)
+{
+	const PhiPair *a, *b;
+
+	a = pa;
+	b = pb;
+	if (a->loop != b->loop)
+		return (b->loop < a->loop) ? -1 : +1;
+	return (a->seq > b->seq) - (a->seq < b->seq);
+}
+
+static int
+krep(int *rep, int c)
+{
+	while (rep[c] != c)
+		c = rep[c];
+	return c;
+}
+
+/* Merge each phi with those of its arguments it does not interfere
+ * with, so that they get one slot and the edge needs no copy.  rep[]
+ * leads to a merged candidate's representative, the smallest of its
+ * set, whose row of adj has the edges of all of them.  Edges are only
+ * ever added, so a pair that cannot be merged now never can, and one
+ * pass is enough.
+ */
+static void
+mergephis(Fn *fn, int *cidx, int *rep, uchar *adj, int nc)
+{
+	int c, x, y;
+	uint a, n, np;
+	Blk *b;
+	Phi *p;
+	PhiPair *pair;
+
+	for (c=0; c<nc; c++)
+		rep[c] = c;
+	np = 0;
+	for (b=fn->start; b; b=b->link)
+		for (p=b->phi; p; p=p->link)
+			if (cidx[p->to.val] >= 0)
+				np += p->narg;
+	if (np == 0)
+		return;
+	pair = emalloc(np * sizeof pair[0]);
+	n = 0;
+	for (b=fn->start; b; b=b->link)
+		for (p=b->phi; p; p=p->link) {
+			if (cidx[p->to.val] < 0)
+				continue;
+			for (a=0; a<p->narg; a++)
+				if (rtype(p->arg[a]) == RTmp
+				 && cidx[p->arg[a].val] >= 0) {
+					pair[n].phi = cidx[p->to.val];
+					pair[n].arg = cidx[p->arg[a].val];
+					pair[n].loop = p->blk[a]->loop;
+					pair[n].seq = n;
+					n++;
+				}
+		}
+	np = n;
+	qsort(pair, np, sizeof pair[0], paircmp);
+	for (n=0; n<np; n++) {
+		x = krep(rep, pair[n].phi);
+		y = krep(rep, pair[n].arg);
+		if (x == y || haskedge(adj, nc, x, y))
+			continue;
+		if (y < x) {
+			c = x;
+			x = y;
+			y = c;
+		}
+		rep[y] = x;
+		for (c=0; c<nc; c++)
+			if (haskedge(adj, nc, y, c))
+				kedge(adj, nc, x, c);
+	}
+	free(pair);
+}
+
+/* The i8086's emitters of these read both operands before they write
+ * the result, so it may have an operand's slot.  Soft-float (Ks) ones
+ * are calls. */
+static int
+inplace(Ins *i)
+{
+	if (i->cls != Kl)
+		return 0;
+	switch (i->op) {
+	case Oadd:
+	case Osub:
+	case Oaddfo:
+	case Osubfo:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
 /* i8086 only: assign stack slots to the slot-resident Kl/Ks temps by
  * interference-graph coloring so temps with disjoint live ranges SHARE
  * a slot.  The naive alternative (one private 2-word slot per temp,
@@ -176,12 +295,16 @@ kedge(uchar *adj, int nc, int a, int b)
  *   - a def interferes with everything live across it (standard);
  *   - a def interferes with its own instruction's args: the i8086 emit
  *     handlers are multi-instruction sequences that may write the dest
- *     slot's two words while still reading arg slots;
+ *     slot's two words while still reading arg slots; those inplace()
+ *     names do not, and are exempt;
  *   - a phi def interferes with the block's live-in, with the block's
- *     other phi defs, AND with every phi argument of the block: rega's
- *     pmgen orders the edge parallel-copies by comparing slot refs, and
- *     a slot shared between a phi def and a phi arg of the same block
- *     could otherwise add a slot<->slot cycle, a swap through AX.
+ *     other phi defs, AND with every argument of those other phis:
+ *     rega's pmgen orders the edge parallel-copies by comparing slot
+ *     refs, and a slot shared between a phi def and another phi's arg
+ *     could add a slot<->slot cycle, a swap through AX.  Its own args
+ *     are no such danger: in one slot, the copy is from the slot to
+ *     itself, and no other copy of the edge names that slot.
+ *     mergephis() makes them share where the rules above allow it.
  * Temps that already own a slot — incoming Kl params aliased to their
  * ABI slot (negative), isel fast-local alloca address temps — keep it
  * and do not participate.
@@ -191,7 +314,7 @@ colorklslots(Fn *fn)
 {
 	int t, n, c, nc, color, maxcolor;
 	Ref r;
-	int *cidx, *cand, *col, *used;
+	int *cidx, *cand, *col, *used, *rep;
 	uchar *adj;
 	BSet live[1];
 	Blk *b;
@@ -199,7 +322,6 @@ colorklslots(Fn *fn)
 	Phi *p, *q;
 	Mem *m;
 	uint a;
-	size_t bit;
 
 	cidx = emalloc(ntmp * sizeof cidx[0]);
 	nc = 0;
@@ -231,7 +353,7 @@ colorklslots(Fn *fn)
 					for (n=0; bsiter(live, &n); n++)
 						if (cidx[n] >= 0)
 							kedge(adj, nc, cidx[t], cidx[n]);
-					for (n=0; n<2; n++) {
+					for (n=0; n<2 && !inplace(i); n++) {
 						r = i->arg[n];
 						if (rtype(r) == RMem)
 							r = fn->mem[r.val].base;
@@ -264,7 +386,9 @@ colorklslots(Fn *fn)
 				if (cidx[n] >= 0)
 					kedge(adj, nc, c, cidx[n]);
 			for (q=b->phi; q; q=q->link) {
-				if (q != p && rtype(q->to) == RTmp
+				if (q == p)
+					continue;
+				if (rtype(q->to) == RTmp
 				 && cidx[q->to.val] >= 0)
 					kedge(adj, nc, c, cidx[q->to.val]);
 				for (a=0; a<q->narg; a++)
@@ -276,17 +400,23 @@ colorklslots(Fn *fn)
 		}
 	}
 
+	rep = emalloc(nc * sizeof rep[0]);
+	mergephis(fn, cidx, rep, adj, nc);
+
 	col = emalloc(nc * sizeof col[0]);
 	used = emalloc(nc * sizeof used[0]);
 	for (c=0; c<nc; c++)
 		used[c] = -1;
 	maxcolor = -1;
 	for (c=0; c<nc; c++) {
-		for (n=0; n<c; n++) {
-			bit = (size_t)c*nc + n;
-			if (adj[bit>>3] & (1 << (bit&7)))
-				used[col[n]] = c;
+		if (rep[c] != c) {
+			/* the representative is smaller: it has its color */
+			col[c] = col[krep(rep, c)];
+			continue;
 		}
+		for (n=0; n<c; n++)
+			if (haskedge(adj, nc, c, n))
+				used[col[n]] = c;
 		for (color=0; used[color] == c; color++)
 			;
 		col[c] = color;
@@ -306,6 +436,7 @@ colorklslots(Fn *fn)
 	free(cidx);
 	free(cand);
 	free(adj);
+	free(rep);
 	free(col);
 	free(used);
 }

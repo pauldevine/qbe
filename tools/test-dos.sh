@@ -560,6 +560,12 @@ RUNTIME_TESTS=(
 	"minic/dos/examples/slot_swap_probe.c:minic/dos/tests/slot_swap_probe.golden.txt:compact"
 	"minic/dos/examples/slot_swap_probe.c:minic/dos/tests/slot_swap_probe.golden.txt:large"
 	"minic/dos/examples/slot_swap_probe.c:minic/dos/tests/slot_swap_probe.golden.txt:huge"
+	# 32-bit loop variables in the slot of their next value (spill.c, mergephis)
+	"minic/dos/examples/phi_slot_probe.c:minic/dos/tests/phi_slot_probe.golden.txt:small"
+	"minic/dos/examples/phi_slot_probe.c:minic/dos/tests/phi_slot_probe.golden.txt:medium"
+	"minic/dos/examples/phi_slot_probe.c:minic/dos/tests/phi_slot_probe.golden.txt:compact"
+	"minic/dos/examples/phi_slot_probe.c:minic/dos/tests/phi_slot_probe.golden.txt:large"
+	"minic/dos/examples/phi_slot_probe.c:minic/dos/tests/phi_slot_probe.golden.txt:huge"
 	"minic/dos/examples/es_libstub_probe.c:minic/dos/tests/es_libstub_probe.golden.txt:compact"
 	"minic/dos/examples/es_libstub_probe.c:minic/dos/tests/es_libstub_probe.golden.txt:large"
 	"minic/dos/examples/es_libstub_probe.c:minic/dos/tests/es_libstub_probe.golden.txt:huge"
@@ -1254,6 +1260,50 @@ SSA
 	done
 }
 
+# Compile-time probe for a phi in its argument's slot (spill.c, mergephis): a
+# loop's sum and counter are updated where they are, so the edge back to the
+# loop needs no block of copies.  In old the counter's last value is read after
+# the new one is made, so the two are live at once and the copy stays.
+run_phi_slot_probe() {
+	ssa=/tmp/phi_slot.ssa
+	asm=/tmp/phi_slot.asm
+	cat > "$ssa" <<'SSA'
+export function l $sum(l %n) {
+@start
+@loop
+	%i =l phi @start 0, @loop %i1
+	%s =l phi @start 0, @loop %s1
+	%s1 =l add %s, %i
+	%i1 =l sub %i, -3
+	%c =w cultl %i1, %n
+	jnz %c, @loop, @end
+@end
+	ret %s1
+}
+export function l $old(l %n) {
+@start
+@loop
+	%i =l phi @start 0, @loop %i1
+	%i1 =l add %i, 3
+	%x =l xor %i, %i1
+	%c =w cultl %x, %n
+	jnz %c, @loop, @end
+@end
+	ret %i
+}
+SSA
+	for m in small medium large; do
+		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/phi_slot.err \
+			|| { echo "qbe -m $m failed:"; cat /tmp/phi_slot.err; return 1; }
+		n() {	# n <fn>: the blocks of copies on its edge back to the loop
+			awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -cE '^loop_loop(_f[0-9]+)?:'
+		}
+		echo "$m: edge blocks $(n sum) $(n old)" >&2
+		[ "$(n sum) $(n old)" = "0 1" ] \
+			|| { echo "edge blocks: $(n sum) $(n old), want 0 1" >&2; return 1; }
+	done
+}
+
 # Compile-time probe for `volatile` on file-scope GLOBALS (§3j extend phase).
 # A global has no alloc, so markvol can't reach it; minic emits the QBE
 # `volatile` keyword directly on the global's load/store.  Checked at MEDIUM
@@ -1767,6 +1817,9 @@ run "far accesses (p + n in the operand)" \
 
 run "comparisons (the jump reads their flags)" \
 	run_cmp_flags_probe
+
+run "phis (in their argument's slot)" \
+	run_phi_slot_probe
 
 run "stevie.exe size (<= ${STEVIE_BUDGET}B)" \
 	run_stevie_size "$STEVIE_BUDGET"
