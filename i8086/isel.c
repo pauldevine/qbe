@@ -350,9 +350,126 @@ far_addr(Ref r, Fn *fn)
 {
 	if (rtype(r) == RCon)
 		return fn->con[r.val].type == CAddr;
+	if (rtype(r) == RMem)
+		return 1;  /* foldfar()'s, the only ones here */
 	if (rtype(r) != RTmp || isreg(r) || r.val < Tmp0)
 		return 0;
 	return fn->tmp[r.val].slot == -1 && fn->tmp[r.val].cls == Kl;
+}
+
+/* `p + n` goes into the far access that reads or writes there: its address
+ * becomes a Mem of base p and offset n, printed es:[bx+n], and an add left
+ * without uses goes.
+ *
+ * The offset of es:[bx+n] wraps where the 32-bit add carries into the
+ * segment, so p + n folds only where nothing carries.  An object lies in one
+ * segment, and p and p + n are both in it, so with n from 0 to 65535 nothing
+ * does.  A negative n may borrow: p can be the end of a 65,536-byte object,
+ * which is seg+1:0.  Such an add stays, unless a later one brings the sum
+ * back to 0 or more.  addfo and subfo wrap by definition, and fold with any
+ * constant.  The huge model folds nothing. */
+static int
+faraddr_arg(Ins *i)
+{
+	if (isstore(i->op))
+		return 1;
+	if (isload(i->op) || isloadfar(i->op))
+		return 0;
+	return -1;
+}
+
+/* If r is `p +- constant`, give p and the constant. */
+static int
+faradd(Ref r, Ref *p, int64_t *n, int *wraps, Fn *fn)
+{
+	Ins *i;
+	Con *c;
+
+	if (rtype(r) != RTmp || !far_addr(r, fn))
+		return 0;
+	i = fn->tmp[r.val].def;
+	if (!i || fn->tmp[r.val].ndef != 1)
+		return 0;
+	switch (i->op) {
+	case Oadd:
+	case Osub:
+		*wraps = 0;
+		break;
+	case Oaddfo:
+	case Osubfo:
+		*wraps = 1;
+		break;
+	default:
+		return 0;
+	}
+	if (rtype(i->arg[1]) != RCon || rtype(i->arg[0]) != RTmp
+	 || !far_addr(i->arg[0], fn))
+		return 0;
+	c = &fn->con[i->arg[1].val];
+	if (c->type != CBits)
+		return 0;
+	*p = i->arg[0];
+	*n = (int32_t)c->bits.i;
+	if (i->op == Osub || i->op == Osubfo)
+		*n = -*n;
+	return 1;
+}
+
+/* One use of r is gone; so is an add that has none left. */
+static void
+fardrop(Ref r, Fn *fn)
+{
+	Ref p;
+	int64_t n;
+	int w;
+
+	while (--fn->tmp[r.val].nuse == 0 && faradd(r, &p, &n, &w, fn)) {
+		*fn->tmp[r.val].def = (Ins){.op = Onop};
+		fn->tmp[r.val].def = 0;
+		r = p;
+	}
+}
+
+static void
+foldfar(Fn *fn)
+{
+	Blk *b;
+	Ins *i;
+	Mem *m;
+	Ref r, p, base;
+	int64_t n, sum, off, foff;
+	int a, w;
+
+	if (T.memmodel != Mcompact && T.memmodel != Mlarge)
+		return;
+	for (b = fn->start; b; b = b->link)
+		for (i = b->ins; i < &b->ins[b->nins]; i++) {
+			a = faraddr_arg(i);
+			if (a == -1)
+				continue;
+			base = R;
+			sum = off = foff = 0;
+			for (r = i->arg[a]; faradd(r, &p, &n, &w, fn); r = p) {
+				off += n;
+				if (!w)
+					sum += n;
+				if (sum >= 0 && sum <= 0xFFFF) {
+					base = p;
+					foff = off;
+				}
+			}
+			if (req(base, R))
+				continue;
+			vgrow(&fn->mem, ++fn->nmem);
+			m = &fn->mem[fn->nmem-1];
+			*m = (Mem){.base = base, .index = R};
+			m->offset.type = CBits;
+			m->offset.bits.i = foff & 0xFFFF;
+			fn->tmp[base.val].nuse++;
+			r = i->arg[a];
+			i->arg[a] = MEM(fn->nmem-1);
+			fardrop(r, fn);
+		}
 }
 
 static void sel(Ins, Fn *);
@@ -618,6 +735,8 @@ i8086_isel(Fn *fn)
 					fn->salign = 2 + al - Oalloc;
 					*i = (Ins){.op = Onop};
 				}
+
+	foldfar(fn);
 
 	/* Process blocks in forward order */
 	for (b = fn->start; b; b = b->link) {

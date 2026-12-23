@@ -543,6 +543,11 @@ RUNTIME_TESTS=(
 	"minic/dos/examples/far_base_probe.c:minic/dos/tests/far_base_probe.golden.txt:compact"
 	"minic/dos/examples/far_base_probe.c:minic/dos/tests/far_base_probe.golden.txt:large"
 	"minic/dos/examples/far_base_probe.c:minic/dos/tests/far_base_probe.golden.txt:huge"
+	# p + n goes into the access where the add cannot carry (isel.c, foldfar);
+	# the probe walks a 65,536-byte block back from its end.  Not huge: its
+	# pointers are normalized, and seg+1:0 is no block's end there.
+	"minic/dos/examples/far_offset_probe.c:minic/dos/tests/far_offset_probe.golden.txt:compact"
+	"minic/dos/examples/far_offset_probe.c:minic/dos/tests/far_offset_probe.golden.txt:large"
 	"minic/dos/examples/es_libstub_probe.c:minic/dos/tests/es_libstub_probe.golden.txt:compact"
 	"minic/dos/examples/es_libstub_probe.c:minic/dos/tests/es_libstub_probe.golden.txt:large"
 	"minic/dos/examples/es_libstub_probe.c:minic/dos/tests/es_libstub_probe.golden.txt:huge"
@@ -1089,6 +1094,70 @@ SSA
 	done
 }
 
+# Compile-time probe for `p + n` in a far access (i8086/isel.c, foldfar): n from
+# 0 to 65535 goes into the operand and the add goes; a step that could carry or
+# borrow stays an add (gvn has merged keep's two into p - 8), unless a later one
+# brings the sum back to 0 or more.  The huge model folds nothing.
+run_far_offset_probe() {
+	ssa=/tmp/far_offset.ssa
+	asm=/tmp/far_offset.asm
+	cat > "$ssa" <<'SSA'
+export function w $fold(l %p, w %c) {
+@start
+	%a =l add %p, 4
+	%b =l add %a, 6
+	%v =w loadfw %a
+	jnz %c, @l, @r
+@l
+	storefl 70000, %b
+@r
+	%d =l add %p, 65535
+	storefb 1, %d
+	ret %v
+}
+export function w $past(l %p) {
+@start
+	%n =l add %p, -12
+	%m =l sub %n, -20
+	%v =w loadfw %m
+	ret %v
+}
+export function w $wrap(l %p) {
+@start
+	%n =l addfo %p, 65534
+	%v =w loadfw %n
+	ret %v
+}
+export function w $keep(l %p, l %q) {
+@start
+	%n =l add %p, -12
+	%m =l add %n, 4
+	%v =w loadfw %m
+	%o =l add %q, 65536
+	%w =w loadfw %o
+	%x =w add %v, %w
+	ret %x
+}
+SSA
+	for m in compact large huge; do
+		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/far_offset.err \
+			|| { echo "qbe -m $m failed:"; cat /tmp/far_offset.err; return 1; }
+		n() {	# n <fn> <regex>: the matching lines in fn
+			awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -cE "$2"
+		}
+		adds="$(n fold 'add ax,') $(n past '(add|sub) ax,') $(n wrap 'add ax,') $(n keep '(adc|sbb) dx,')"
+		ofs="$(n fold 'es:\[..\+(4|10|12|65535)\]') $(n past 'es:\[..\+8\]') $(n wrap 'es:\[..\+65534\]') $(n keep 'es:\[..\+4\]') $(n keep 'es:\[..\]')"
+		echo "$m: adds $adds, folded $ofs" >&2
+		if [ $m = huge ]; then
+			[ "$(grep -c 'es:\[..+[^2]' "$asm")" -eq 0 ] \
+				|| { echo "the huge model folds an offset" >&2; return 1; }
+			continue
+		fi
+		[ "$adds" = "0 0 0 2" ] || { echo "adds left: $adds, want 0 0 0 2" >&2; return 1; }
+		[ "$ofs" = "4 1 1 0 2" ] || { echo "folded: $ofs, want 4 1 1 0 2" >&2; return 1; }
+	done
+}
+
 # Compile-time probe for `volatile` on file-scope GLOBALS (§3j extend phase).
 # A global has no alloc, so markvol can't reach it; minic emits the QBE
 # `volatile` keyword directly on the global's load/store.  Checked at MEDIUM
@@ -1596,6 +1665,9 @@ run "register saves (live ones only)" \
 
 run "far accesses (ES scratch, a free base)" \
 	run_far_access_probe
+
+run "far accesses (p + n in the operand)" \
+	run_far_offset_probe
 
 run "stevie.exe size (<= ${STEVIE_BUDGET}B)" \
 	run_stevie_size "$STEVIE_BUDGET"

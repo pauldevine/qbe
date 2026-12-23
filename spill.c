@@ -191,6 +191,7 @@ static void
 colorklslots(Fn *fn)
 {
 	int t, n, c, nc, color, maxcolor;
+	Ref r;
 	int *cidx, *cand, *col, *used;
 	uchar *adj;
 	BSet live[1];
@@ -231,11 +232,15 @@ colorklslots(Fn *fn)
 					for (n=0; bsiter(live, &n); n++)
 						if (cidx[n] >= 0)
 							kedge(adj, nc, cidx[t], cidx[n]);
-					for (n=0; n<2; n++)
-						if (rtype(i->arg[n]) == RTmp
-						 && cidx[i->arg[n].val] >= 0)
+					for (n=0; n<2; n++) {
+						r = i->arg[n];
+						if (rtype(r) == RMem)
+							r = fn->mem[r.val].base;
+						if (rtype(r) == RTmp
+						 && cidx[r.val] >= 0)
 							kedge(adj, nc, cidx[t],
-								cidx[i->arg[n].val]);
+								cidx[r.val]);
+					}
 				}
 			}
 			for (n=0; n<2; n++)
@@ -789,6 +794,14 @@ spill(Fn *fn)
 							bsclr(u, t);
 						i->arg[n] = slot(t);
 					}
+				} else if (force_kl_slot
+				 && rtype(i->arg[n]) == RMem) {
+					/* i8086: a far access at p + n reads
+					 * its base p from p's slot */
+					m = &fn->mem[i->arg[n].val];
+					if (rtype(m->base) == RTmp
+					 && tmp[m->base.val].cls == Kl)
+						m->base = slot(m->base.val);
 				}
 			reloads(u, v);
 			if (!req(i->to, R)) {
