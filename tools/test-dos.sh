@@ -972,6 +972,52 @@ SSA
 	done
 }
 
+# Compile-time probe for the emitter's register saves (i8086/emit.c,
+# save_reg): a handler's scratch register is pushed when its value is read
+# later, in this block or another, and not otherwise.  The small model is
+# held to the first half only: a near return does not say whether it reads
+# DX (emit.c, live_blkout), so there a scratch DX is still saved before one.
+run_live_saves_probe() {
+	ssa=/tmp/live_saves.ssa
+	asm=/tmp/live_saves.asm
+	cat > "$ssa" <<'SSA'
+export function w $dead(w %a, w %b) {
+@start
+	%q =w div %a, %b
+	ret %q
+}
+export function w $live(w %a, w %b, w %c, w %d, w %e) {
+@start
+	%u =w add %c, %d
+	%v =w add %d, %e
+	%x =w add %c, %e
+	%y =w add %a, %e
+	%z =w add %a, %d
+	%q =w div %a, %b
+	jnz %q, @l1, @l2
+@l1
+	%u1 =w xor %u, %v
+	%u2 =w xor %u1, %x
+	%u3 =w xor %u2, %y
+	%u4 =w xor %u3, %z
+	ret %u4
+@l2
+	ret %q
+}
+SSA
+	for m in small medium large; do
+		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/live_saves.err \
+			|| { echo "qbe -m $m failed:"; cat /tmp/live_saves.err; return 1; }
+		pushes() {	# pushes <fn>: AX to DX pushed, the prologue's BX among them
+			awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -c 'push [abcd]x'
+		}
+		d=$(($(pushes dead) - 1)); l=$(($(pushes live) - 1))
+		echo "$m: dead scratch saved $d times, live $l" >&2
+		[ "$m" = small ] || [ "$d" -eq 0 ] || { echo "a dead register is saved" >&2; return 1; }
+		[ "$l" -gt 0 ] || { echo "a register live in the next block is not saved" >&2; return 1; }
+	done
+}
+
 # Compile-time probe for `volatile` on file-scope GLOBALS (§3j extend phase).
 # A global has no alloc, so markvol can't reach it; minic emits the QBE
 # `volatile` keyword directly on the global's load/store.  Checked at MEDIUM
@@ -1473,6 +1519,9 @@ run "volatile asm (struct copy)" \
 
 run "qbe -a 2 (alloc4 2-aligned, alloc8 rounded)" \
 	run_alloc4_align2_probe
+
+run "register saves (live ones only)" \
+	run_live_saves_probe
 
 run "stevie.exe size (<= ${STEVIE_BUDGET}B)" \
 	run_stevie_size "$STEVIE_BUDGET"

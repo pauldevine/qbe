@@ -339,107 +339,204 @@ cmp_kl_high(Ins *i, Fn *fn, FILE *f)
 	fprintf(f, "\tmov word [bp%+ld], 0\n", (long)slot(i->to, fn) + 2);
 }
 
-/* Conservative per-instruction physical-register liveness for AX and DX,
- * used to suppress the dead `push ax/dx … pop dx/ax` save brackets around
- * Kl ops and 32-bit copies.  The brackets exist to protect a live value
- * rega placed in AX/DX from the implicit scratch clobber of these ops (see
- * the many i8086-kl-* feedback memories); they are only NEEDED when AX/DX
- * actually hold a value used after the op.  At function/argument boundaries
- * — which dominate the image — AX/DX hold nothing live, so the bracket is
- * pure overhead (~25% of the generated MicroPython image is these pushes).
+/* Registers live after the instruction being emitted.  The handlers use
+ * AX, BX, CX and DX as scratch that rega knows nothing of, so each saves
+ * those that hold a value read later, and only those: save_reg() asks
+ * g_live, which i8086_emitfn sets from live_fixpoint()'s exact liveness
+ * before each emitins().
  *
- * SAFETY (this MUST NOT reintroduce the clobber bugs): the analysis is a
- * strict over-approximation of liveness — it never claims a register dead
- * when it might be live.  (a) Every block is entered (scanning backward)
- * with AX/DX assumed LIVE at exit, covering Jretw/Jretl return values, Jnz
- * conditions, and all cross-block liveness.  (b) A USE is recorded for every
- * appearance of AX/DX as an operand AND for every Kl instruction with a
- * register operand (a register-resident Kl value carries its high word in
- * DX implicitly).  (c) A KILL is recorded only for definite overwrites: a
- * result written to AX/DX, or a call (caller-save clobber).  Extra uses and
- * missing kills both only ADD liveness, keeping the save in place.  These
- * globals default to 1 (= always save, the original behaviour) and are set
- * per-instruction by i8086_emitfn before each emitins call. */
-static int g_live_ax_after = 1;
-static int g_live_dx_after = 1;
-static int g_live_bx_after = 1;
-static signed char *la_ax_buf, *la_dx_buf, *la_bx_buf;  /* per-instruction AX/DX/BX live-after */
-static uint la_cap;                          /* capacity of la_*_buf */
+ * What makes a skipped save safe is that every register read is seen by
+ * live_ins().  A handler that reads a register its instruction does not
+ * name (DX beside a 32-bit value in AX) must be listed there. */
+#define ISGPR(v)   ((v) >= RAX && (v) <= RDI)
+#define GPRBIT(v)  (1u << ((v) - RAX))
+#define ALLGPR     (GPRBIT(RDI + 1) - 1)
+
+static uint g_live = ALLGPR;  /* live after this instruction */
+static uint *live_in;         /* per-block live-in masks, by b->id */
+static uint live_nblk;        /* capacity of live_in */
+static uint *live_buf;        /* per-instruction live-after masks */
+static uint live_cap;         /* capacity of live_buf */
+
+static int
+islive(int r)
+{
+	return (g_live & GPRBIT(r)) != 0;
+}
+
+/* Push a register a handler is about to use as scratch, if its value is
+ * read later.  Returns whether it was pushed, for restore_reg(). */
+static int
+save_reg(int r, FILE *f)
+{
+	int live;
+
+	live = islive(r);
+	if (live)
+		fprintf(f, "\tpush %s\n", rname[r]);
+	return live;
+}
 
 static void
-compute_axdx_liveafter(Blk *b, Fn *fn, signed char *la_ax, signed char *la_dx, signed char *la_bx)
+restore_reg(int r, int saved, FILE *f)
 {
-	int n, a, ax, dx, bx;
-	Ins *i;
+	if (saved)
+		fprintf(f, "\tpop %s\n", rname[r]);
+}
+
+/* Exact gen/kill transfer for one instruction (backward). */
+static uint
+live_ins(Ins *i, Fn *fn, uint live)
+{
+	int a;
 	Ref r, bse, idx;
 
-	ax = 1;  /* conservative: AX/DX/BX live at block exit */
-	dx = 1;
-	bx = 1;
-	for (n = b->nins - 1; n >= 0; n--) {
-		la_ax[n] = (signed char)ax;
-		la_dx[n] = (signed char)dx;
-		la_bx[n] = (signed char)bx;
-		i = &b->ins[n];
-		/* KILLs — definite overwrites only. */
-		if (rtype(i->to) == RTmp && i->to.val == RAX) ax = 0;
-		if (rtype(i->to) == RTmp && i->to.val == RDX) dx = 0;
-		if (rtype(i->to) == RTmp && i->to.val == RBX) bx = 0;
-		/* AX/DX are caller-save, so a call kills any value there; BX is
-		 * callee-save (i8086_rclob) — a value placed in BX SURVIVES the
-		 * call, so it must NOT be killed here. */
-		if (iscall(i->op)) { ax = 0; dx = 0; }
-		/* USEs — every AX/DX/BX operand (register, or memref base/index). */
-		for (a = 0; a < 2; a++) {
-			r = i->arg[a];
-			if (rtype(r) == RTmp) {
-				if (r.val == RAX) ax = 1;
-				if (r.val == RDX) dx = 1;
-				if (r.val == RBX) bx = 1;
-			} else if (rtype(r) == RMem) {
-				bse = fn->mem[r.val].base;
-				idx = fn->mem[r.val].index;
-				if (rtype(bse) == RTmp && bse.val == RAX) ax = 1;
-				if (rtype(bse) == RTmp && bse.val == RDX) dx = 1;
-				if (rtype(bse) == RTmp && bse.val == RBX) bx = 1;
-				if (rtype(idx) == RTmp && idx.val == RAX) ax = 1;
-				if (rtype(idx) == RTmp && idx.val == RDX) dx = 1;
-				if (rtype(idx) == RTmp && idx.val == RBX) bx = 1;
+	/* selshift's marker: it holds CX busy in rega, and emits nothing */
+	if (i->op == Ocopy && req(i->to, R))
+		return live;
+	/* inline asm may read what an earlier asm left in a register */
+	if (i->op == Oasm)
+		return ALLGPR;
+	if (rtype(i->to) == RTmp && ISGPR(i->to.val))
+		live &= ~GPRBIT(i->to.val);
+	if (iscall(i->op))
+		live &= ~(GPRBIT(RAX) | GPRBIT(RCX) | GPRBIT(RDX));
+	for (a = 0; a < 2; a++) {
+		r = i->arg[a];
+		if (rtype(r) == RTmp && ISGPR(r.val))
+			live |= GPRBIT(r.val);
+		else if (rtype(r) == RMem) {
+			bse = fn->mem[r.val].base;
+			idx = fn->mem[r.val].index;
+			if (rtype(bse) == RTmp && ISGPR(bse.val))
+				live |= GPRBIT(bse.val);
+			if (rtype(idx) == RTmp && ISGPR(idx.val))
+				live |= GPRBIT(idx.val);
+		}
+	}
+	/* The reads of DX that no operand shows: a 32-bit value in DX:AX is
+	 * named by AX alone.  spill.c keeps every Kl and Ks temp in a slot, so
+	 * the one that occurs is the copy of a call's result; the far-pointer
+	 * handlers accept a pair too.  argcls() cannot tell them from a near
+	 * address in AX, which has no DX half (Km == Kl). */
+	a = -1;
+	switch (i->op) {
+	case Ocopy:
+		if (i->cls == Kl || i->cls == Ks)
+			a = 0;
+		break;
+	case Ofarseg:
+	case Ofaroff:
+	case Ocallfar:
+	case Oloadfb:
+	case Oloadfh:
+	case Oloadfw:
+	case Oloadfl:
+	case Oloadfs:
+		a = 0;
+		break;
+	case Ostorefb:
+	case Ostorefh:
+	case Ostorefw:
+		a = 1;
+		break;
+	}
+	if (a >= 0 && rtype(i->arg[a]) == RTmp
+	 && (i->op != Ocopy || i->arg[a].val == RAX))
+		live |= GPRBIT(RAX) | GPRBIT(RDX);
+	return live;
+}
+
+/* Live-out of a block: the successors' live-ins, or the registers a
+ * return passes its value in.  A near return does not say which: selret
+ * makes every one a Jret0, and simpljmp then merges them into one block
+ * without the CALL that told them apart. */
+static uint
+live_blkout(Blk *b)
+{
+	uint out;
+
+	out = 0;
+	if (b->s1)
+		out |= live_in[b->s1->id];
+	if (b->s2)
+		out |= live_in[b->s2->id];
+	switch (b->jmp.type) {
+	case Jret0:
+	case Jretw:
+	case Jretl:
+	case Jretfl:
+		out |= GPRBIT(RAX) | GPRBIT(RDX);
+		break;
+	case Jretfw:
+		out |= GPRBIT(RAX);
+		break;
+	}
+	if (b->jmp.type == Jjnz && rtype(b->jmp.arg) == RTmp
+	 && ISGPR(b->jmp.arg.val))
+		out |= GPRBIT(b->jmp.arg.val);
+	return out;
+}
+
+static void
+live_fixpoint(Fn *fn)
+{
+	Blk *b;
+	Ins *i;
+	uint n, in;
+	int changed;
+
+	if (fn->nblk > live_nblk) {
+		live_nblk = fn->nblk;
+		live_in = realloc(live_in, live_nblk * sizeof *live_in);
+		if (!live_in)
+			die("emit: out of memory for liveness");
+	}
+	memset(live_in, 0, fn->nblk * sizeof *live_in);
+	do {
+		changed = 0;
+		for (n = fn->nblk; n-- > 0;) {
+			b = fn->rpo[n];
+			in = live_blkout(b);
+			for (i = &b->ins[b->nins]; i != b->ins;)
+				in = live_ins(--i, fn, in);
+			if (in != live_in[b->id]) {
+				live_in[b->id] = in;
+				changed = 1;
 			}
 		}
-		/* Implicit AX:DX read of a register-resident Kl value (its high
-		 * word lives in DX without appearing as an operand).  BX is not
-		 * part of any register pair, so it is not affected. */
-		if (i->cls == Kl
-		 && (rtype(i->to) == RTmp || rtype(i->arg[0]) == RTmp
-		     || rtype(i->arg[1]) == RTmp)) {
-			ax = 1;
-			dx = 1;
-		}
+	} while (changed);
+}
+
+/* Fill live_buf with the registers live after each instruction of b. */
+static void
+live_block(Blk *b, Fn *fn)
+{
+	uint n, live;
+
+	if (b->nins > live_cap) {
+		live_cap = b->nins;
+		live_buf = realloc(live_buf, live_cap * sizeof *live_buf);
+		if (!live_buf)
+			die("emit: out of memory for liveness");
+	}
+	live = live_blkout(b);
+	for (n = b->nins; n-- > 0;) {
+		live_buf[n] = live;
+		live = live_ins(&b->ins[n], fn, live);
 	}
 }
 
 /* Far load/store handlers use BX as the offset scratch for the ES:BX
- * access (see [[i8086-farptr-bx-clobber]]).  rega doesn't model that
- * clobber, so the body is wrapped with push/pop bx to preserve any live
- * SSA temp rega placed in BX.  Drop the save when BX holds nothing live
- * across the op (g_live_bx_after, computed conservatively above) or when
- * `to` IS BX (the handler writes the result there after the restore, so
- * the saved value would be overwritten anyway).  Returns whether a
- * `push bx` was emitted; pass that to farptr_restore_bx. */
+ * access (see [[i8086-farptr-bx-clobber]]).  No save when `to` IS BX: the
+ * handler writes the result there after the restore.  Returns whether BX
+ * was pushed; pass that to restore_reg. */
 static int
 farptr_save_bx(Ref to, FILE *f)
 {
-	int dst_in_bx = (rtype(to) == RTmp && to.val == RBX);
-	int save = !dst_in_bx && g_live_bx_after;
-	if (save) fprintf(f, "\tpush bx\n");
-	return save;
-}
-
-static void
-farptr_restore_bx(int saved, FILE *f)
-{
-	if (saved) fprintf(f, "\tpop bx\n");
+	if (rtype(to) == RTmp && to.val == RBX)
+		return 0;
+	return save_reg(RBX, f);
 }
 
 /* Preserve AX/DX across a Kl op that uses them as scratch.  rega doesn't
@@ -449,7 +546,7 @@ farptr_restore_bx(int saved, FILE *f)
  * the alternative — letting rega spill via memory — for typical 8086 code
  * pressure.  Skip the save when the destination is the register being
  * saved, since the result must remain there.  Also skip when the register
- * is not live across the op (see compute_axdx_liveafter). */
+ * is not live across the op. */
 typedef struct AxDxSave {
 	int save_ax;
 	int save_dx;
@@ -461,8 +558,8 @@ kl_save_axdx(Ref to, FILE *f)
 	AxDxSave s;
 	int dst_in_ax = (rtype(to) == RTmp && to.val == RAX);
 	int dst_in_dx = (rtype(to) == RTmp && to.val == RDX);
-	s.save_ax = !dst_in_ax && g_live_ax_after;
-	s.save_dx = !dst_in_dx && g_live_dx_after;
+	s.save_ax = !dst_in_ax && islive(RAX);
+	s.save_dx = !dst_in_dx && islive(RDX);
 	if (s.save_ax) fprintf(f, "\tpush ax\n");
 	if (s.save_dx) fprintf(f, "\tpush dx\n");
 	return s;
@@ -484,124 +581,14 @@ kl_restore_axdx(AxDxSave s, FILE *f)
  * §4x Ocmps CX-dest + Ocast AX).  With QBE_EMIT_CHK=1 in the environment,
  * every emitted IR instruction is preceded by a comment
  *     ; CHK <op> to=<dest> live=<regs>
- * carrying the EXACT set of GPRs live after the instruction (block-level
- * CFG fixpoint + per-instruction backward walk over the post-rega IR), and
- * every block terminator by `; CHKT <type> live=<regs>`.
+ * carrying the GPRs live after the instruction (live_ins(), the set the
+ * saves themselves ask), and every block terminator by
+ * `; CHKT <type> live=<regs>`.
  * tools/check_emit_brackets.py symbolically executes each marked region and
  * flags any live non-dest register whose value does not survive.  Output is
  * byte-identical when the variable is unset. */
 
-#define CHK_ISGPR(v)  ((v) >= RAX && (v) <= RDI)
-#define CHK_BIT(v)    (1u << ((v) - RAX))
-
 static int chk_on = -1;            /* getenv("QBE_EMIT_CHK"), resolved once */
-static uint *chk_livein;           /* per-block live-in masks, by b->id */
-static uint chk_nblk;              /* capacity of chk_livein */
-
-/* Exact gen/kill transfer for one instruction (backward). */
-static uint
-chk_ins_live(Ins *i, Fn *fn, uint live)
-{
-	int a;
-	Ref r, bse, idx;
-
-	if (rtype(i->to) == RTmp && CHK_ISGPR(i->to.val))
-		live &= ~CHK_BIT(i->to.val);
-	if (iscall(i->op))
-		live &= ~(CHK_BIT(RAX) | CHK_BIT(RCX) | CHK_BIT(RDX));
-	for (a = 0; a < 2; a++) {
-		r = i->arg[a];
-		if (rtype(r) == RTmp && CHK_ISGPR(r.val))
-			live |= CHK_BIT(r.val);
-		else if (rtype(r) == RMem) {
-			bse = fn->mem[r.val].base;
-			idx = fn->mem[r.val].index;
-			if (rtype(bse) == RTmp && CHK_ISGPR(bse.val))
-				live |= CHK_BIT(bse.val);
-			if (rtype(idx) == RTmp && CHK_ISGPR(idx.val))
-				live |= CHK_BIT(idx.val);
-		}
-	}
-	/* Exact pair rule (NARROWER than compute_axdx_liveafter's blanket
-	 * "Kl touches AX/DX", which deliberately over-approximates uses to
-	 * keep save brackets in place — fine for gating, but it would
-	 * manufacture false live registers for the audit): the only implicit
-	 * register-pair READ is the Kl call-result copy `%t =l copy R1`,
-	 * whose high word travels in DX.  argcls() can NOT discriminate here
-	 * because Km == Kl, so a store/load ADDRESS operand in AX would also
-	 * read as "Kl arg" — on i8086 near-data an address is 16-bit and has
-	 * no DX half.  Handler-internal DX scratch writes are exactly what
-	 * the checker audits, so they must not be modeled as uses either. */
-	if (i->op == Ocopy && i->cls == Kl
-	 && rtype(i->arg[0]) == RTmp && i->arg[0].val == RAX)
-		live |= CHK_BIT(RDX);
-	return live;
-}
-
-/* Live-out of a block = union of successor live-ins; ret blocks read the
- * return value registers (AX, and DX for wide/float returns). */
-static uint
-chk_blk_liveout(Blk *b)
-{
-	uint out = 0;
-
-	if (!b->s1 && !b->s2)
-		return CHK_BIT(RAX) | CHK_BIT(RDX);
-	if (b->s1)
-		out |= chk_livein[b->s1->id];
-	if (b->s2)
-		out |= chk_livein[b->s2->id];
-	return out;
-}
-
-/* Backward transfer over a whole block (terminator + instructions). */
-static uint
-chk_blk_livein(Blk *b, Fn *fn)
-{
-	uint live;
-	int n;
-
-	live = chk_blk_liveout(b);
-	if (b->jmp.type == Jjnz && rtype(b->jmp.arg) == RTmp
-	 && CHK_ISGPR(b->jmp.arg.val))
-		live |= CHK_BIT(b->jmp.arg.val);
-	for (n = b->nins - 1; n >= 0; n--)
-		live = chk_ins_live(&b->ins[n], fn, live);
-	return live;
-}
-
-static void
-chk_fixpoint(Fn *fn)
-{
-	Blk *b;
-	uint in;
-	int changed;
-
-	if (fn->nblk > chk_nblk) {
-		chk_nblk = fn->nblk;
-		chk_livein = realloc(chk_livein, chk_nblk * sizeof *chk_livein);
-		if (!chk_livein)
-			die("emit: out of memory for CHK liveness");
-	}
-	if (getenv("QBE_EMIT_CHK_DBG"))
-		for (b = fn->start; b; b = b->link)
-			fprintf(stderr, "CHKDBG blk %s id=%d nblk=%d s1=%s s2=%s\n",
-			    b->name, b->id, fn->nblk,
-			    b->s1 ? b->s1->name : "-",
-			    b->s2 ? b->s2->name : "-");
-	for (b = fn->start; b; b = b->link)
-		chk_livein[b->id] = 0;
-	do {
-		changed = 0;
-		for (b = fn->start; b; b = b->link) {
-			in = chk_blk_livein(b, fn);
-			if (in != chk_livein[b->id]) {
-				chk_livein[b->id] = in;
-				changed = 1;
-			}
-		}
-	} while (changed);
-}
 
 static void
 chk_print_live(uint live, FILE *f)
@@ -619,10 +606,10 @@ chk_print_live(uint live, FILE *f)
 }
 
 static void
-chk_mark_ins(Ins *i, Fn *fn, uint liveafter, FILE *f)
+chk_mark_ins(Ins *i, FILE *f)
 {
 	fprintf(f, "\t; CHK %s cls=%d to=", optab[i->op].name, i->cls);
-	if (rtype(i->to) == RTmp && CHK_ISGPR(i->to.val))
+	if (rtype(i->to) == RTmp && ISGPR(i->to.val))
 		fputs(rname[i->to.val], f);
 	else if (rtype(i->to) == RTmp)
 		fputs("R?", f);
@@ -631,11 +618,8 @@ chk_mark_ins(Ins *i, Fn *fn, uint liveafter, FILE *f)
 	else
 		fputc('-', f);
 	fputs(" live=", f);
-	chk_print_live(liveafter, f);
-	fprintf(f, " cons=%d%d%d", g_live_ax_after, g_live_dx_after,
-	    g_live_bx_after);
+	chk_print_live(g_live, f);
 	fputc('\n', f);
-	(void)fn;
 }
 
 /* When a Kl op uses AX/DX as scratch (Oadd/Osub/Omul), an arg that
@@ -672,10 +656,8 @@ kl_stage_arg(Ref r1, Ref r0, Ref to, FILE *f)
 
 	dst_aliases_scratch = (rtype(to) == RTmp
 		&& strcmp(rname[to.val], s.scratch_reg) == 0);
-	if (!dst_aliases_scratch) {
-		fprintf(f, "\tpush %s\n", s.scratch_reg);
-		s.pushed = 1;
-	}
+	if (!dst_aliases_scratch)
+		s.pushed = save_reg(s.scratch_reg[0] == 'b' ? RBX : RCX, f);
 	fprintf(f, "\tmov %s, %s\n", s.scratch_reg, rname[r1.val]);
 	return s;
 }
@@ -965,14 +947,15 @@ sf_farcall(void)
 static void
 emit_sf_binop(const char *helper, Ref r0, Ref r1, Ref to, Fn *fn, FILE *f)
 {
-	int save_ax = g_live_ax_after;
-	int save_dx = g_live_dx_after;
+	int save_ax = islive(RAX);
+	int save_dx = islive(RDX);
+	int save_cx;
 
 	if (rtype(to) != RSlot)
 		die("i8086: soft-float result must be slot-resident (op %s)", helper);
 
 	if (save_ax) fprintf(f, "\tpush ax\n");
-	fprintf(f, "\tpush cx\n");
+	save_cx = save_reg(RCX, f);
 	if (save_dx) fprintf(f, "\tpush dx\n");
 
 	emit_push_long(r1, fn, f);   /* arg b: higher address */
@@ -985,7 +968,7 @@ emit_sf_binop(const char *helper, Ref r0, Ref r1, Ref to, Fn *fn, FILE *f)
 	fprintf(f, "\tmov word [bp%+ld], dx\n", (long)slot(to, fn) + 2);
 
 	if (save_dx) fprintf(f, "\tpop dx\n");
-	fprintf(f, "\tpop cx\n");
+	restore_reg(RCX, save_cx, f);
 	if (save_ax) fprintf(f, "\tpop ax\n");
 }
 
@@ -1384,6 +1367,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		 * the destination happened to hold — e.g. `1 << count` shifted
 		 * the count by itself, and `1 << 0` (count divisible by the ATB
 		 * stride in gc_alloc) produced 0, silently dropping the mark. */
+		int saved;
 		int need_val_load = (rtype(r0) == RCon || rtype(r0) == RSlot);
 
 		/* Pick the destination register name we'll print in `shl/shr/sar`. */
@@ -1419,19 +1403,19 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			 * shifted IS what's pushed/popped, so we need a
 			 * different scratch — route via BX. */
 			if (dst_is_cx) {
-				fprintf(f, "\tpush bx\n");
+				saved = save_reg(RBX, f);
 				if (need_val_load) emit_shift_val("bx", r0, fn, f);
 				else fprintf(f, "\tmov bx, %s\n", dstname);
 				fprintf(f, "\tmov cl, %"PRIi64"\n", imm_cnt);
 				fprintf(f, "\t%s bx, cl\n", shiftop);
 				fprintf(f, "\tmov %s, bx\n", dstname);
-				fprintf(f, "\tpop bx\n");
+				restore_reg(RBX, saved, f);
 			} else {
-				fprintf(f, "\tpush cx\n");
+				saved = save_reg(RCX, f);
 				fprintf(f, "\tmov cl, %"PRIi64"\n", imm_cnt);
 				if (need_val_load) emit_shift_val(dstname, r0, fn, f);
 				fprintf(f, "\t%s %s, cl\n", shiftop, dstname);
-				fprintf(f, "\tpop cx\n");
+				restore_reg(RCX, saved, f);
 			}
 		} else {
 			/* Non-immediate count: must come through CL.  Save CX
@@ -1441,7 +1425,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			 * count register that aliases the destination is read
 			 * before the value overwrites it. */
 			if (dst_is_cx) {
-				fprintf(f, "\tpush bx\n");
+				saved = save_reg(RBX, f);
 				/* When the value is an RTmp it lives in CX (the
 				 * dst); save it to BX before the count overwrites
 				 * CX.  When it is a constant/slot it is not in a
@@ -1457,9 +1441,9 @@ emitins(Ins *i, Fn *fn, FILE *f)
 				if (need_val_load) emit_shift_val("bx", r0, fn, f);
 				fprintf(f, "\t%s bx, cl\n", shiftop);
 				fprintf(f, "\tmov %s, bx\n", dstname);
-				fprintf(f, "\tpop bx\n");
+				restore_reg(RBX, saved, f);
 			} else {
-				fprintf(f, "\tpush cx\n");
+				saved = save_reg(RCX, f);
 				if (rtype(r1) == RTmp && r1.val != RCX)
 					fprintf(f, "\tmov cx, %s\n", rname[r1.val]);
 				else if (rtype(r1) == RSlot)
@@ -1467,7 +1451,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 						(long)slot(r1, fn));
 				if (need_val_load) emit_shift_val(dstname, r0, fn, f);
 				fprintf(f, "\t%s %s, cl\n", shiftop, dstname);
-				fprintf(f, "\tpop cx\n");
+				restore_reg(RCX, saved, f);
 			}
 		}
 		return;
@@ -1485,11 +1469,12 @@ emitins(Ins *i, Fn *fn, FILE *f)
 	 *     dereferences must honour. */
 	if (i->op == Oaddr && i->cls == Kl && rtype(i->to) == RSlot) {
 		Ref dst = i->to;
+		int save_ax;
 		int dst_lo = (int)slot(dst, fn);
 		int far_data = (T.memmodel == Mcompact ||
 		                T.memmodel == Mlarge ||
 		                T.memmodel == Mhuge);
-		fprintf(f, "\tpush ax\n");
+		save_ax = save_reg(RAX, f);
 		fprintf(f, "\tlea ax, ");
 		emit_memref(i->arg[0], fn, f);
 		fputc('\n', f);
@@ -1515,7 +1500,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		} else {
 			fprintf(f, "\tmov word [bp%+d], 0\n", dst_lo + 2);
 		}
-		fprintf(f, "\tpop ax\n");
+		restore_reg(RAX, save_ax, f);
 		return;
 	}
 
@@ -1607,8 +1592,8 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			{
 			int dst_in_ax = (rtype(i->to) == RTmp && i->to.val == RAX);
 			int dst_in_dx = (rtype(i->to) == RTmp && i->to.val == RDX);
-			int save_ax = !dst_in_ax && g_live_ax_after;
-			int save_dx = !dst_in_dx && g_live_dx_after;
+			int save_ax = !dst_in_ax && islive(RAX);
+			int save_dx = !dst_in_dx && islive(RDX);
 			ArgStage r1s = kl_stage_arg(r1, r0, i->to, f);
 			if (save_ax) fprintf(f, "\tpush ax\n");
 			if (save_dx) fprintf(f, "\tpush dx\n");
@@ -1827,7 +1812,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			 */
 			{
 			int dst_in_dx_mul = (rtype(i->to) == RTmp && i->to.val == RDX);
-			int need_bx = (rtype(r1) == RCon);
+			int save_cx, save_bx;
 			AxDxSave s_mul;
 
 			if ((rtype(r0) == RCon && fn->con[r0.val].type == CAddr)
@@ -1835,8 +1820,8 @@ emitins(Ins *i, Fn *fn, FILE *f)
 				die("i8086: Omul Kl with CAddr arg — pointer multiplication is not a valid C operation");
 
 			s_mul = kl_save_axdx(i->to, f);
-			fprintf(f, "\tpush cx\n");
-			if (need_bx) fprintf(f, "\tpush bx\n");
+			save_cx = save_reg(RCX, f);
+			save_bx = rtype(r1) == RCon && save_reg(RBX, f);
 
 			/* cx = (a_hi*b_lo + a_lo*b_hi) low 16 — the high cross sum */
 			klmul_movax(r0, 1, fn, f);   /* ax = a_hi */
@@ -1850,8 +1835,8 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			klmul_byword(r1, 0, fn, f);
 			fprintf(f, "\tadd dx, cx\n");  /* result high word */
 
-			if (need_bx) fprintf(f, "\tpop bx\n");
-			fprintf(f, "\tpop cx\n");
+			restore_reg(RBX, save_bx, f);
+			restore_reg(RCX, save_cx, f);
 
 			/* Store result DX:AX */
 			if (rtype(i->to) == RSlot) {
@@ -1990,7 +1975,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			int dst_in_ax_shl = (rtype(i->to) == RTmp && i->to.val == RAX);
 			int dst_in_dx_shl = (rtype(i->to) == RTmp && i->to.val == RDX);
 			int dst_in_cx_shl = (rtype(i->to) == RTmp && i->to.val == RCX);
-			int save_cx = !dst_in_cx_shl;
+			int save_cx = !dst_in_cx_shl && islive(RCX);
 			int r1_in_axdx = (rtype(r1) == RTmp
 			    && (r1.val == RAX || r1.val == RDX));
 
@@ -2060,7 +2045,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			int dst_in_ax_shr = (rtype(i->to) == RTmp && i->to.val == RAX);
 			int dst_in_dx_shr = (rtype(i->to) == RTmp && i->to.val == RDX);
 			int dst_in_cx_shr = (rtype(i->to) == RTmp && i->to.val == RCX);
-			int save_cx = !dst_in_cx_shr;
+			int save_cx = !dst_in_cx_shr && islive(RCX);
 			int r1_in_axdx = (rtype(r1) == RTmp
 			    && (r1.val == RAX || r1.val == RDX));
 
@@ -2124,7 +2109,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			int dst_in_ax_sar = (rtype(i->to) == RTmp && i->to.val == RAX);
 			int dst_in_dx_sar = (rtype(i->to) == RTmp && i->to.val == RDX);
 			int dst_in_cx_sar = (rtype(i->to) == RTmp && i->to.val == RCX);
-			int save_cx = !dst_in_cx_sar;
+			int save_cx = !dst_in_cx_sar && islive(RCX);
 			int r1_in_axdx = (rtype(r1) == RTmp
 			    && (r1.val == RAX || r1.val == RDX));
 
@@ -2239,8 +2224,8 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			int src_in_dx = (rtype(r0) == RTmp && r0.val == RDX);
 			int dst_in_ax = (rtype(i->to) == RTmp && i->to.val == RAX);
 			int dst_in_dx = (rtype(i->to) == RTmp && i->to.val == RDX);
-			int save_ax = !src_in_ax && !dst_in_ax && g_live_ax_after;
-			int save_dx = !src_in_dx && !dst_in_dx && g_live_dx_after;
+			int save_ax = !src_in_ax && !dst_in_ax && islive(RAX);
+			int save_dx = !src_in_dx && !dst_in_dx && islive(RDX);
 			if (save_ax) fprintf(f, "\tpush ax\n");
 			if (save_dx) fprintf(f, "\tpush dx\n");
 
@@ -2335,7 +2320,8 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			/* BX is used as the address-staging scratch.  Save/restore
 			 * unless the address IS in BX (we use it directly) or the
 			 * destination is BX (we'll overwrite it anyway). */
-			int save_bx_ld = needs_bx_ld && !addr_in_bx_ld && !dst_in_bx_ld;
+			int save_bx_ld = needs_bx_ld && !addr_in_bx_ld && !dst_in_bx_ld
+			    && islive(RBX);
 			AxDxSave s_ld = kl_save_axdx(i->to, f);
 			if (save_bx_ld) fprintf(f, "\tpush bx\n");
 			if (needs_es_ld) fprintf(f, "\tpush es\n");
@@ -2482,13 +2468,14 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			 * a 4-byte far pointer; segment goes to ES so the
 			 * dereference is `es:[bx]`. */
 			int needs_es = slot_dest_deref && far_data;
-			int save_ax = !src_in_ax && g_live_ax_after;
-			int save_dx = !src_in_dx && g_live_dx_after;
+			int save_ax = !src_in_ax && islive(RAX);
+			int save_dx = !src_in_dx && islive(RDX);
 			/* BX is used as the destination-address scratch register; if
 			 * rega placed any live tmp in BX (and r1's reg isn't BX
 			 * itself), we must save/restore it.  Skip if the source IS
 			 * in BX (then it's being read, not corrupted by us). */
-			int save_bx = needs_bx && !addr_in_bx && !src_in_bx;
+			int save_bx = needs_bx && !addr_in_bx && !src_in_bx
+			    && islive(RBX);
 			if (save_ax) fprintf(f, "\tpush ax\n");
 			if (save_dx) fprintf(f, "\tpush dx\n");
 			if (save_bx) fprintf(f, "\tpush bx\n");
@@ -2916,11 +2903,10 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			/* Gate AX/DX save brackets on physical-reg liveness, same
 			 * conservative over-approximation as §2w / kl_save_axdx: if
 			 * AX (resp. DX) holds nothing live after this op, the
-			 * push/pop pair is dead.  CX has no liveness tracker (§2w
-			 * only models AX/DX), so leave save_cx gated on dst only. */
-			int save_ax = !dst_in_ax && g_live_ax_after;
-			int save_cx = !dst_in_cx;
-			int save_dx = !dst_in_dx && g_live_dx_after;
+			 * push/pop pair is dead. */
+			int save_ax = !dst_in_ax && islive(RAX);
+			int save_cx = !dst_in_cx && islive(RCX);
+			int save_dx = !dst_in_dx && islive(RDX);
 			const char *helper =
 			    i->op == Odiv  ? "_qbe_div32s" :
 			    i->op == Oudiv ? "_qbe_div32u" :
@@ -3074,13 +3060,14 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		 * sign-fix `(lhs<0) != (rhs<0)` read garbage and fired on
 		 * 7.5 % 2.0 -> 3.5; bool(0.0) -> True). */
 		int dst_in_cx_c = (rtype(i->to) == RTmp && i->to.val == RCX);
-		int save_ax_c = !dst_in_ax_c && g_live_ax_after;
-		int save_dx_c = !dst_in_dx_c && g_live_dx_after;
+		int save_ax_c = !dst_in_ax_c && islive(RAX);
+		int save_dx_c = !dst_in_dx_c && islive(RDX);
+		int save_cx_c = !dst_in_cx_c && islive(RCX);
 		r0 = i->arg[0];
 		r1 = i->arg[1];
 
 		if (save_ax_c) fprintf(f, "\tpush ax\n");
-		if (!dst_in_cx_c) fprintf(f, "\tpush cx\n");
+		if (save_cx_c) fprintf(f, "\tpush cx\n");
 		if (save_dx_c) fprintf(f, "\tpush dx\n");
 
 		emit_push_long(r1, fn, f);   /* b: higher address */
@@ -3136,7 +3123,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 
 		store_ax_to(i->to, fn, f);
 		if (save_dx_c) fprintf(f, "\tpop dx\n");
-		if (!dst_in_cx_c) fprintf(f, "\tpop cx\n");
+		if (save_cx_c) fprintf(f, "\tpop cx\n");
 		if (save_ax_c) fprintf(f, "\tpop ax\n");
 		return;
 	}
@@ -3170,7 +3157,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			if (rtype(r0) != RSlot || rtype(i->to) != RSlot)
 				die("i8086: soft-float neg operands must be slot-resident");
 			{
-			int save_ax_n = g_live_ax_after;
+			int save_ax_n = islive(RAX);
 			if (save_ax_n) fprintf(f, "\tpush ax\n");
 			fprintf(f, "\tmov ax, word [bp%+ld]\n", (long)slot(r0, fn));
 			fprintf(f, "\tmov word [bp%+ld], ax\n", (long)slot(i->to, fn));
@@ -3212,10 +3199,11 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		if (rtype(i->to) != RSlot)
 			die("i8086: soft-float conversion result must be slot-resident");
 		{
-		int save_ax_f = g_live_ax_after;
-		int save_dx_f = g_live_dx_after;
+		int save_ax_f = islive(RAX);
+		int save_dx_f = islive(RDX);
+		int save_cx_f;
 		if (save_ax_f) fprintf(f, "\tpush ax\n");
-		fprintf(f, "\tpush cx\n");
+		save_cx_f = save_reg(RCX, f);
 		if (save_dx_f) fprintf(f, "\tpush dx\n");
 
 		/* Build the signed 32-bit argument in DX:AX (saved copies of the
@@ -3247,7 +3235,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		fprintf(f, "\tmov word [bp%+ld], dx\n", (long)slot(i->to, fn) + 2);
 
 		if (save_dx_f) fprintf(f, "\tpop dx\n");
-		fprintf(f, "\tpop cx\n");
+		restore_reg(RCX, save_cx_f, f);
 		if (save_ax_f) fprintf(f, "\tpop ax\n");
 		}
 		return;
@@ -3264,10 +3252,11 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		/* same CX-dest hazard as the Ocmps handler above (§4x): a Kw
 		 * result rega placed in CX must not be popped over. */
 		int dst_in_cx_t = (rtype(i->to) == RTmp && i->to.val == RCX);
-		int save_ax_t = !dst_in_ax_t && g_live_ax_after;
-		int save_dx_t = !dst_in_dx_t && g_live_dx_after;
+		int save_ax_t = !dst_in_ax_t && islive(RAX);
+		int save_dx_t = !dst_in_dx_t && islive(RDX);
+		int save_cx_t = !dst_in_cx_t && islive(RCX);
 		if (save_ax_t) fprintf(f, "\tpush ax\n");
-		if (!dst_in_cx_t) fprintf(f, "\tpush cx\n");
+		if (save_cx_t) fprintf(f, "\tpush cx\n");
 		if (save_dx_t) fprintf(f, "\tpush dx\n");
 
 		emit_push_long(r0, fn, f);   /* the Ks operand (slot) */
@@ -3294,7 +3283,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		}
 
 		if (save_dx_t) fprintf(f, "\tpop dx\n");
-		if (!dst_in_cx_t) fprintf(f, "\tpop cx\n");
+		if (save_cx_t) fprintf(f, "\tpop cx\n");
 		if (save_ax_t) fprintf(f, "\tpop ax\n");
 		}
 		return;
@@ -3316,7 +3305,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 				 * dec_exp lived in AX across this cast; the clobber
 				 * fed -16624 into powf and decimal_exp returned inf).
 				 * Same bracket discipline as the Kl Ocopy path. */
-				int save_ax_bc = g_live_ax_after;
+				int save_ax_bc = islive(RAX);
 				if (save_ax_bc) fprintf(f, "\tpush ax\n");
 				fprintf(f, "\tmov ax, word [bp%+ld]\n", (long)slot(r0, fn));
 				fprintf(f, "\tmov word [bp%+ld], ax\n", (long)slot(i->to, fn));
@@ -3404,7 +3393,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		/* Load byte through ES:BX */
 		fprintf(f, "\tmov al, byte ptr es:[bx]\n");
 		fprintf(f, "\txor ah, ah\n");  /* zero-extend to word */
-		farptr_restore_bx(bxsv_loadfb, f);
+		restore_reg(RBX, bxsv_loadfb, f);
 		fprintf(f, "\tpop es\n");
 		/* Store result */
 		if (rtype(i->to) == RTmp)
@@ -3445,7 +3434,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		}
 		/* Load word through ES:BX */
 		fprintf(f, "\tmov ax, word ptr es:[bx]\n");
-		farptr_restore_bx(bxsv_loadfw, f);
+		restore_reg(RBX, bxsv_loadfw, f);
 		fprintf(f, "\tpop es\n");
 		/* Store result */
 		if (rtype(i->to) == RTmp)
@@ -3498,7 +3487,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		/* Load 32-bit value through ES:BX */
 		fprintf(f, "\tmov ax, word ptr es:[bx]\n");
 		fprintf(f, "\tmov dx, word ptr es:[bx+2]\n");
-		farptr_restore_bx(bxsv_loadfl, f);
+		restore_reg(RBX, bxsv_loadfl, f);
 		fprintf(f, "\tpop es\n");
 		/* Store result into destination */
 		if (rtype(i->to) == RSlot) {
@@ -3541,10 +3530,10 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		r1 = i->arg[1];  /* far pointer */
 		{
 		AxDxSave s_storefb = kl_save_axdx(i->to, f);
-		int bxsv_storefb;
+		int bxsv_storefb, save_cx;
 		fprintf(f, "\tpush es\n");
 		bxsv_storefb = farptr_save_bx(i->to, f);
-		fprintf(f, "\tpush cx\n");
+		save_cx = save_reg(RCX, f);
 		/* Load value to store into CL (to preserve AX for far pointer).
 		 * Only AX/CX/DX/BX have 8-bit subregister names; for SI/DI/BP/SP
 		 * the rega-placed value lives in a register without a byte form,
@@ -3573,8 +3562,8 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		}
 		/* Store byte through ES:BX */
 		fprintf(f, "\tmov byte ptr es:[bx], cl\n");
-		fprintf(f, "\tpop cx\n");
-		farptr_restore_bx(bxsv_storefb, f);
+		restore_reg(RCX, save_cx, f);
+		restore_reg(RBX, bxsv_storefb, f);
 		fprintf(f, "\tpop es\n");
 		kl_restore_axdx(s_storefb, f);
 		}
@@ -3598,10 +3587,10 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		r1 = i->arg[1];  /* far pointer */
 		{
 		AxDxSave s_storefw = kl_save_axdx(i->to, f);
-		int bxsv_storefw;
+		int bxsv_storefw, save_cx;
 		fprintf(f, "\tpush es\n");
 		bxsv_storefw = farptr_save_bx(i->to, f);
-		fprintf(f, "\tpush cx\n");
+		save_cx = save_reg(RCX, f);
 		/* Load value to store into CX (preserve AX for segment load) */
 		if (rtype(r0) == RTmp)
 			fprintf(f, "\tmov cx, %s\n", rname[r0.val]);
@@ -3622,8 +3611,8 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		}
 		/* Store word through ES:BX */
 		fprintf(f, "\tmov word ptr es:[bx], cx\n");
-		fprintf(f, "\tpop cx\n");
-		farptr_restore_bx(bxsv_storefw, f);
+		restore_reg(RCX, save_cx, f);
+		restore_reg(RBX, bxsv_storefw, f);
 		fprintf(f, "\tpop es\n");
 		kl_restore_axdx(s_storefw, f);
 		}
@@ -3646,17 +3635,15 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		 * (load_farptr_con under RCon) also uses AX as a scratch.  Stage
 		 * the value into DX:AX FIRST, then push it onto the stack, load
 		 * the far ptr into ES:BX (free to clobber AX/DX), pop the value
-		 * back into DX:AX, write through ES:BX.  Always save AX/DX (no
-		 * destination to alias against — Ostorefl has no result reg).
+		 * back into DX:AX, write through ES:BX.
 		 * Push/pop ES + BX too, per [[i8086-farptr-es-clobber]] +
 		 * [[i8086-farptr-bx-clobber]].
 		 */
 		r0 = i->arg[0];  /* value */
 		r1 = i->arg[1];  /* far pointer */
 		{
+		AxDxSave s_storefl = kl_save_axdx(i->to, f);
 		int bxsv_storefl;
-		fprintf(f, "\tpush ax\n");
-		fprintf(f, "\tpush dx\n");
 		fprintf(f, "\tpush es\n");
 		bxsv_storefl = farptr_save_bx(i->to, f);
 		/* Stage value into DX:AX (read source BEFORE far-ptr load may
@@ -3694,10 +3681,9 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		/* Store 32-bit value through ES:BX */
 		fprintf(f, "\tmov word ptr es:[bx], ax\n");
 		fprintf(f, "\tmov word ptr es:[bx+2], dx\n");
-		farptr_restore_bx(bxsv_storefl, f);
+		restore_reg(RBX, bxsv_storefl, f);
 		fprintf(f, "\tpop es\n");
-		fprintf(f, "\tpop dx\n");
-		fprintf(f, "\tpop ax\n");
+		kl_restore_axdx(s_storefl, f);
 		}
 		return;
 
@@ -3806,8 +3792,9 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		 * — same discipline as the Kl div helper-call path above. */
 		int dst_in_ax_dv = (rtype(i->to) == RTmp && i->to.val == RAX);
 		int dst_in_dx_dv = (rtype(i->to) == RTmp && i->to.val == RDX);
-		int save_ax_dv = !dst_in_ax_dv && g_live_ax_after;
-		int save_dx_dv = !dst_in_dx_dv && g_live_dx_after;
+		int save_ax_dv = !dst_in_ax_dv && islive(RAX);
+		int save_bx;
+		int save_dx_dv = !dst_in_dx_dv && islive(RDX);
 		r0 = i->arg[0]; /* dividend */
 		r1 = i->arg[1]; /* divisor */
 
@@ -3819,7 +3806,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		 * / `cwd` setup below (it would silently divide by 0 or by AX).  Stage
 		 * such a divisor into BX (push/pop preserved) before touching AX/DX. */
 		if (rtype(r1) == RTmp && (r1.val == RAX || r1.val == RDX)) {
-			fprintf(f, "\tpush bx\n");
+			save_bx = save_reg(RBX, f);
 			if (rtype(r0) == RTmp && r0.val == RBX) {
 				/* dividend in BX, divisor in AX/DX: get both into place
 				 * without clobbering either source */
@@ -3840,7 +3827,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			}
 			fprintf(f, "\tcwd\n");
 			fprintf(f, "\tidiv bx\n");
-			fprintf(f, "\tpop bx\n");
+			restore_reg(RBX, save_bx, f);
 		} else {
 			/* Move dividend to AX if not already there */
 			if (rtype(r0) != RTmp || r0.val != RAX) {
@@ -3861,10 +3848,10 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			if (rtype(r1) == RTmp)
 				fprintf(f, "\tidiv %s\n", rname[r1.val]);
 			else if (rtype(r1) == RCon) {
-				fprintf(f, "\tpush bx\n");
+				save_bx = save_reg(RBX, f);
 				fprintf(f, "\tmov bx, %"PRIi64"\n", fn->con[r1.val].bits.i);
 				fprintf(f, "\tidiv bx\n");
-				fprintf(f, "\tpop bx\n");
+				restore_reg(RBX, save_bx, f);
 			} else
 				fprintf(f, "\tidiv ?\n");
 		}
@@ -3901,8 +3888,9 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		 * bracket them, liveness-gated, dest-skipped (§4y). */
 		int dst_in_ax_du = (rtype(i->to) == RTmp && i->to.val == RAX);
 		int dst_in_dx_du = (rtype(i->to) == RTmp && i->to.val == RDX);
-		int save_ax_du = !dst_in_ax_du && g_live_ax_after;
-		int save_dx_du = !dst_in_dx_du && g_live_dx_after;
+		int save_ax_du = !dst_in_ax_du && islive(RAX);
+		int save_bx;
+		int save_dx_du = !dst_in_dx_du && islive(RDX);
 		r0 = i->arg[0]; /* dividend */
 		r1 = i->arg[1]; /* divisor */
 
@@ -3912,7 +3900,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		/* HAZARD (see signed path above): a divisor in AX/DX is destroyed by
 		 * the `mov ax, dividend` / `xor dx, dx` DX:AX setup.  Stage it to BX. */
 		if (rtype(r1) == RTmp && (r1.val == RAX || r1.val == RDX)) {
-			fprintf(f, "\tpush bx\n");
+			save_bx = save_reg(RBX, f);
 			if (rtype(r0) == RTmp && r0.val == RBX) {
 				if (r1.val == RAX)
 					fprintf(f, "\txchg ax, bx\n");   /* ax<-dividend, bx<-divisor */
@@ -3931,7 +3919,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			}
 			fprintf(f, "\txor dx, dx\n");
 			fprintf(f, "\tdiv bx\n");
-			fprintf(f, "\tpop bx\n");
+			restore_reg(RBX, save_bx, f);
 		} else {
 			/* Move dividend to AX if not already there */
 			if (rtype(r0) != RTmp || r0.val != RAX) {
@@ -3951,10 +3939,10 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			if (rtype(r1) == RTmp) {
 				fprintf(f, "\tdiv %s\n", rname[r1.val]);
 			} else if (rtype(r1) == RCon) {
-				fprintf(f, "\tpush bx\n");
+				save_bx = save_reg(RBX, f);
 				fprintf(f, "\tmov bx, %"PRIi64"\n", fn->con[r1.val].bits.i);
 				fprintf(f, "\tdiv bx\n");
-				fprintf(f, "\tpop bx\n");
+				restore_reg(RBX, save_bx, f);
 			} else {
 				fprintf(f, "\tdiv ?\n");
 			}
@@ -4090,8 +4078,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 	if (i->op == Oextsb && i->cls == Kw) {
 		Ref a0 = i->arg[0];
 		int dst_is_ax = (rtype(i->to) == RTmp && i->to.val == RAX);
-		if (!dst_is_ax)
-			fprintf(f, "\tpush ax\n");
+		int save_ax = !dst_is_ax && save_reg(RAX, f);
 		/* Load the low byte of arg into AL.  When the source is in
 		 * AX/CX/DX/BX (registers with byte forms), use the 8-bit
 		 * register name.  For SI/DI/BP/SP and slots, take the byte
@@ -4122,8 +4109,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		} else if (rtype(i->to) == RTmp && i->to.val != RAX) {
 			fprintf(f, "\tmov %s, ax\n", rname[i->to.val]);
 		}
-		if (!dst_is_ax)
-			fprintf(f, "\tpop ax\n");
+		restore_reg(RAX, save_ax, f);
 		return;
 	}
 
@@ -4135,13 +4121,14 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		Ref a0 = i->arg[0], a1 = i->arg[1];
 		int dst_is_ax = (rtype(i->to) == RTmp && i->to.val == RAX);
 		int dst_is_dx = (rtype(i->to) == RTmp && i->to.val == RDX);
-		int save_ax = !dst_is_ax;
+		int save_ax = !dst_is_ax && islive(RAX);
 		/* `imul r/m` writes DX:AX — DX gets the high word, clobbering
 		 * whatever rega had placed there.  rega does not know about this
 		 * implicit clobber, so we must preserve DX around the imul
 		 * (unless DX is the destination, in which case it's getting
 		 * overwritten with the low word anyway). */
-		int save_dx = !dst_is_dx;
+		int save_dx = !dst_is_dx && islive(RDX);
+		int save_bx;
 		/* If a1 is AX but a0 isn't, swap them: `mov ax, a0` would clobber
 		 * a1 before `imul a1` reads it, yielding AX*AX = a0*a0 instead of
 		 * a0*a1.  16-bit mul is commutative for the low-word result. */
@@ -4168,10 +4155,10 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		/* imul takes a register/memory operand, never an immediate.
 		 * Hoist a constant multiplier through BX. */
 		if (rtype(a1) == RCon) {
-			fprintf(f, "\tpush bx\n");
+			save_bx = save_reg(RBX, f);
 			fprintf(f, "\tmov bx, %"PRIi64"\n", fn->con[a1.val].bits.i);
 			fprintf(f, "\timul bx\n");
-			fprintf(f, "\tpop bx\n");
+			restore_reg(RBX, save_bx, f);
 		} else if (rtype(a1) == RTmp) {
 			fprintf(f, "\timul %s\n", rname[a1.val]);
 		} else if (rtype(a1) == RSlot) {
@@ -4200,6 +4187,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 	 * early, do it explicitly. */
 	{
 		int ld_bad = 0;
+		int save_ax;
 		if (i->op == Oloadub || i->op == Oloadsb
 		    || i->op == Oloaduh || i->op == Oloadsh) {
 			ld_bad = addr_fixup_reg(i->arg[0], fn);
@@ -4209,6 +4197,8 @@ emitins(Ins *i, Fn *fn, FILE *f)
 				swap_bx(&i->arg[0], ld_bad, fn);
 			}
 		}
+		/* While BX is exchanged with AX, AX holds BX's value. */
+		save_ax = ld_bad || islive(RAX);
 		/* Sub-word loads — 8086 form, no movzx/movsx (386 only).
 	 *
 	 *   Oloadub  zero-extend byte → word: `xor reg, reg; mov reg8, [mem]`
@@ -4265,7 +4255,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			fputc('\n', f);
 			goto unwind_load;
 		}
-		fprintf(f, "\tpush ax\n");
+		if (save_ax) fprintf(f, "\tpush ax\n");
 		fprintf(f, "\txor ax, ax\n");
 		fprintf(f, "\tmov al, byte ");
 		emit_memref(i->arg[0], fn, f);
@@ -4274,7 +4264,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			{ if (strcmp(rname[i->to.val], "ax") != 0) fprintf(f, "\tmov %s, ax\n", rname[i->to.val]); }
 		else if (rtype(i->to) == RSlot)
 			fprintf(f, "\tmov word [bp%+ld], ax\n", (long)slot(i->to, fn));
-		fprintf(f, "\tpop ax\n");
+		if (save_ax) fprintf(f, "\tpop ax\n");
 		goto unwind_load;
 	}
 	if (i->op == Oloadsb) {
@@ -4286,7 +4276,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			fprintf(f, "\tcbw\n");
 			goto unwind_load;
 		}
-		fprintf(f, "\tpush ax\n");
+		if (save_ax) fprintf(f, "\tpush ax\n");
 		fprintf(f, "\tmov al, byte ");
 		emit_memref(i->arg[0], fn, f);
 		fputc('\n', f);
@@ -4295,7 +4285,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			{ if (strcmp(rname[i->to.val], "ax") != 0) fprintf(f, "\tmov %s, ax\n", rname[i->to.val]); }
 		else if (rtype(i->to) == RSlot)
 			fprintf(f, "\tmov word [bp%+ld], ax\n", (long)slot(i->to, fn));
-		fprintf(f, "\tpop ax\n");
+		if (save_ax) fprintf(f, "\tpop ax\n");
 		goto unwind_load;
 	}
 	goto end_load_block;
@@ -4352,8 +4342,9 @@ end_load_block:
 		{
 		int both_mem = (rtype(i->arg[0]) == RSlot
 		             && rtype(i->arg[1]) == RSlot);
+		int save_ax = 0;
 		if (both_mem) {
-			fprintf(f, "\tpush ax\n");
+			save_ax = save_reg(RAX, f);
 			fprintf(f, "\tmov ax, word [bp%+ld]\n",
 				(long)slot(i->arg[0], fn));
 		}
@@ -4385,7 +4376,7 @@ end_load_block:
 		}
 		fprintf(f, "\n");
 		if (both_mem)
-			fprintf(f, "\tpop ax\n");
+			restore_reg(RAX, save_ax, f);
 		}
 		/* Materialize dst = 1 (assume condition true).  No flag impact. */
 		fprintf(f, "\tmov ");
@@ -4473,6 +4464,7 @@ end_load_block:
 		int bad = 0;
 		int needs_byte_store = 0;
 		int needs_setcc = 0;
+		int save_ax;
 		char *p;
 
 		for (p = fmt; *p; p++)
@@ -4488,6 +4480,10 @@ end_load_block:
 			swap_bx(&i->arg[0], bad, fn);
 			swap_bx(&i->arg[1], bad, fn);
 		}
+
+		/* While BX is exchanged with another register, the pushed one may
+		 * hold the other's value: save it whatever is live. */
+		save_ax = bad || islive(RAX);
 
 		/* Two-address fixup: format strings of the form `op %=, %1`
 		 * encode the constraint that the destination register must
@@ -4551,6 +4547,7 @@ end_load_block:
 				    && rtype(i->arg[1]) == RTmp
 				    && req(i->arg[1], i->to));
 				int scr = RBX;
+				int save_scr = 0;
 				if (rescue_arg1) {
 					int scrcand[4], k;
 					scrcand[0] = RBX;
@@ -4566,7 +4563,8 @@ end_load_block:
 							continue;
 						break;
 					}
-					fprintf(f, "\tpush %s\n", rname[scr]);
+					save_scr = bad || islive(scr);
+					if (save_scr) fprintf(f, "\tpush %s\n", rname[scr]);
 					fprintf(f, "\tmov %s, %s\n",
 						rname[scr], rname[i->arg[1].val]);
 					i->arg[1] = TMP(scr);
@@ -4604,7 +4602,7 @@ end_load_block:
 					 * fixup unwind that the normal code path
 					 * would do. */
 					emitf(fmt, i, fn, f);
-					fprintf(f, "\tpop %s\n", rname[scr]);
+					if (save_scr) fprintf(f, "\tpop %s\n", rname[scr]);
 					if (bad) {
 						swap_bx(&i->to, bad, fn);
 						swap_bx(&i->arg[0], bad, fn);
@@ -4642,12 +4640,12 @@ end_load_block:
 
 			if (is_slot_store || is_slot_copy) {
 				Ref orig = i->arg[0];
-				fprintf(f, "\tpush ax\n");
+				if (save_ax) fprintf(f, "\tpush ax\n");
 				fprintf(f, "\tmov ax, word [bp%+ld]\n", (long)slot(orig, fn));
 				i->arg[0] = TMP(RAX);
 				emitf(fmt, i, fn, f);
 				i->arg[0] = orig;
-				fprintf(f, "\tpop ax\n");
+				if (save_ax) fprintf(f, "\tpop ax\n");
 				if (bad) {
 					swap_bx(&i->to, bad, fn);
 					swap_bx(&i->arg[0], bad, fn);
@@ -4660,12 +4658,12 @@ end_load_block:
 
 		if (needs_byte_store) {
 			Ref orig = i->arg[0];
-			fprintf(f, "\tpush ax\n");
+			if (save_ax) fprintf(f, "\tpush ax\n");
 			fprintf(f, "\tmov ax, %s\n", rname[orig.val]);
 			i->arg[0] = TMP(RAX);
 			emitf(fmt, i, fn, f);
 			i->arg[0] = orig;
-			fprintf(f, "\tpop ax\n");
+			if (save_ax) fprintf(f, "\tpop ax\n");
 		} else if (needs_setcc) {
 			fprintf(f, "\tpush ax\n");
 			emitf(fmt, i, fn, f);
@@ -4682,9 +4680,6 @@ end_load_block:
 		}
 	}
 }
-
-static uint *chk_la_buf;   /* per-instruction live-after masks */
-static uint chk_la_cap;
 
 /* Block labels are function-local in QBE IL, but they are printed bare
  * here, so a label an earlier function of this output printed is given
@@ -4774,8 +4769,7 @@ i8086_emitfn(Fn *fn, FILE *f)
 
 	if (chk_on == -1)
 		chk_on = (getenv("QBE_EMIT_CHK") != 0);
-	if (chk_on)
-		chk_fixpoint(fn);
+	live_fixpoint(fn);
 
 	/* Emit memory model header (once per output file) */
 	emit_model_header(f);
@@ -4862,54 +4856,14 @@ i8086_emitfn(Fn *fn, FILE *f)
 		if (b != fn->start && b->name[0] != 0)
 			fprintf(f, "%s:\n", b->name);
 
-		/* Precompute AX/DX live-after for each instruction so the save
-		 * brackets can be dropped where the register is dead (see
-		 * compute_axdx_liveafter).  Buffers grow as needed across blocks. */
-		if (b->nins > la_cap) {
-			la_cap = b->nins;
-			la_ax_buf = realloc(la_ax_buf, la_cap);
-			la_dx_buf = realloc(la_dx_buf, la_cap);
-			la_bx_buf = realloc(la_bx_buf, la_cap);
-			if (!la_ax_buf || !la_dx_buf || !la_bx_buf)
-				die("emit: out of memory for liveness buffers");
-		}
-		compute_axdx_liveafter(b, fn, la_ax_buf, la_dx_buf, la_bx_buf);
-
-		if (chk_on) {
-			/* Exact per-instruction live-after for the audit markers:
-			 * backward walk seeded from the CFG-fixpoint live-out. */
-			uint cl;
-			int n;
-			if (b->nins > chk_la_cap) {
-				chk_la_cap = b->nins;
-				chk_la_buf = realloc(chk_la_buf,
-					chk_la_cap * sizeof *chk_la_buf);
-				if (!chk_la_buf)
-					die("emit: out of memory for CHK buffer");
-			}
-			cl = chk_blk_liveout(b);
-			if (b->jmp.type == Jjnz && rtype(b->jmp.arg) == RTmp
-			 && CHK_ISGPR(b->jmp.arg.val))
-				cl |= CHK_BIT(b->jmp.arg.val);
-			for (n = b->nins - 1; n >= 0; n--) {
-				chk_la_buf[n] = cl;
-				cl = chk_ins_live(&b->ins[n], fn, cl);
-			}
-		}
-
+		live_block(b, fn);
 		for (i = b->ins; i < &b->ins[b->nins]; i++) {
-			int idx = (int)(i - b->ins);
-			g_live_ax_after = la_ax_buf[idx];
-			g_live_dx_after = la_dx_buf[idx];
-			g_live_bx_after = la_bx_buf[idx];
+			g_live = live_buf[i - b->ins];
 			if (chk_on)
-				chk_mark_ins(i, fn, chk_la_buf[idx], f);
+				chk_mark_ins(i, f);
 			emitins(i, fn, f);
 			cmp_kl_high(i, fn, f);
 		}
-		g_live_ax_after = 1;
-		g_live_dx_after = 1;
-		g_live_bx_after = 1;
 
 		if (chk_on) {
 			if (fn->lnk.isr
@@ -4925,7 +4879,7 @@ i8086_emitfn(Fn *fn, FILE *f)
 				fprintf(f, "\t; CHKT %d live=isr\n", b->jmp.type);
 			} else {
 				fprintf(f, "\t; CHKT %d live=", b->jmp.type);
-				chk_print_live(chk_blk_liveout(b), f);
+				chk_print_live(live_blkout(b), f);
 				fputc('\n', f);
 			}
 		}
