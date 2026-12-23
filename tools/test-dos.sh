@@ -548,6 +548,12 @@ RUNTIME_TESTS=(
 	# pointers are normalized, and seg+1:0 is no block's end there.
 	"minic/dos/examples/far_offset_probe.c:minic/dos/tests/far_offset_probe.golden.txt:compact"
 	"minic/dos/examples/far_offset_probe.c:minic/dos/tests/far_offset_probe.golden.txt:large"
+	# comparisons whose jump reads their flags (isel.c, seljmp; emit.c, emitcmp)
+	"minic/dos/examples/cmp_flags_probe.c:minic/dos/tests/cmp_flags_probe.golden.txt:small"
+	"minic/dos/examples/cmp_flags_probe.c:minic/dos/tests/cmp_flags_probe.golden.txt:medium"
+	"minic/dos/examples/cmp_flags_probe.c:minic/dos/tests/cmp_flags_probe.golden.txt:compact"
+	"minic/dos/examples/cmp_flags_probe.c:minic/dos/tests/cmp_flags_probe.golden.txt:large"
+	"minic/dos/examples/cmp_flags_probe.c:minic/dos/tests/cmp_flags_probe.golden.txt:huge"
 	"minic/dos/examples/es_libstub_probe.c:minic/dos/tests/es_libstub_probe.golden.txt:compact"
 	"minic/dos/examples/es_libstub_probe.c:minic/dos/tests/es_libstub_probe.golden.txt:large"
 	"minic/dos/examples/es_libstub_probe.c:minic/dos/tests/es_libstub_probe.golden.txt:huge"
@@ -1158,6 +1164,90 @@ SSA
 	done
 }
 
+# Compile-time probe for comparisons that jump on their own flags (i8086/isel.c,
+# seljmp): no 0 or 1 is made for one that only the jump reads, a 32-bit order
+# is cmp and sbb with one jump, and equality with 0 is an `or`.  In addr a phi's
+# argument is a local's address, rounded with an `and`, which must come before
+# the comparison.  In twice the result is read again, so it is made.
+run_cmp_flags_probe() {
+	ssa=/tmp/cmp_flags.ssa
+	asm=/tmp/cmp_flags.asm
+	cat > "$ssa" <<'SSA'
+export function w $order(l %a, l %b) {
+@start
+	%c =w cugtl %a, %b
+	jnz %c, @l, @r
+@l
+	ret 7
+@r
+	ret 9
+}
+export function w $zero(l %a, w %b) {
+@start
+	%c =w ceql %a, 0
+	%d =w xor %c, 1
+	jnz %d, @l, @r
+@l
+	ret %b
+@r
+	ret 9
+}
+export function w $moved(w %a, w %b) {
+@start
+	%c =w csltw %a, %b
+	%d =w mul %a, %b
+	%e =w add %d, 3
+	jnz %c, @l, @r
+@l
+	ret %e
+@r
+	ret %d
+}
+export function w $addr(l %a, l %b, w %v) {
+@start
+	%x =w alloc4 4
+	%y =w alloc4 4
+	storew %v, %x
+	storew 3, %y
+	%c =w cultl %a, %b
+	jnz %c, @l, @r
+@l
+	jmp @r
+@r
+	%p =w phi @start %x, @l %y
+	%z =w loadw %p
+	ret %z
+}
+export function w $twice(l %a, l %b, w %v) {
+@start
+	%c =w cultl %a, %b
+	%d =w add %c, %v
+	jnz %c, @l, @r
+@l
+	ret %d
+@r
+	ret 9
+}
+SSA
+	for m in small medium large; do
+		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/cmp_flags.err \
+			|| { echo "qbe -m $m failed:"; cat /tmp/cmp_flags.err; return 1; }
+		n() {	# n <fn> <regex>: the matching lines in fn
+			awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -cE "$2"
+		}
+		jumps="$(n order '	j[a-z]+ ') $(n zero '	j[a-z]+ ') $(n moved '	j[a-z]+ ') $(n addr '	j[a-ln-z][a-z]* ')"
+		tests="$(grep -c '	test ' "$asm")"
+		ops="$(n order '	sbb ') $(n zero '	or ') $(n twice '	adc .*, 0$')"
+		echo "$m: jumps $jumps, tests $tests, sbb/or/adc $ops" >&2
+		[ "$tests" = 1 ] || { echo "tests of a 0 or 1: $tests, want twice's" >&2; return 1; }
+		[ "$ops" = "1 1 1" ] || { echo "sbb/or/adc: $ops, want 1 1 1" >&2; return 1; }
+		awk '$0=="_addr:"{p=1;next} /^_[A-Za-z]/{p=0} p&&/\tcmp /{c=1}
+			p&&c==1&&/\t(and|add) /{bad=1} p&&c&&/\tj/{c=2}
+			END{exit bad || c!=2}' "$asm" \
+			|| { echo "a phi's address is rounded after the comparison" >&2; return 1; }
+	done
+}
+
 # Compile-time probe for `volatile` on file-scope GLOBALS (§3j extend phase).
 # A global has no alloc, so markvol can't reach it; minic emits the QBE
 # `volatile` keyword directly on the global's load/store.  Checked at MEDIUM
@@ -1668,6 +1758,9 @@ run "far accesses (ES scratch, a free base)" \
 
 run "far accesses (p + n in the operand)" \
 	run_far_offset_probe
+
+run "comparisons (the jump reads their flags)" \
+	run_cmp_flags_probe
 
 run "stevie.exe size (<= ${STEVIE_BUDGET}B)" \
 	run_stevie_size "$STEVIE_BUDGET"
