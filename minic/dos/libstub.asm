@@ -149,6 +149,9 @@ global _memmove
 _memmove:
     push bp
     mov bp, sp
+    push es
+    push ds
+    pop es              ; the string instructions write ES:DI
     push si
     push di
     mov di, [bp+4]            ; dst
@@ -172,6 +175,7 @@ _memmove:
     mov ax, [bp+4]           ; return dst
     pop di
     pop si
+    pop es
     pop bp
     ret
 
@@ -242,6 +246,9 @@ global _strcpy
 _strcpy:
     push bp
     mov bp, sp
+    push es
+    push ds
+    pop es              ; the string instructions write ES:DI
     push si
     push di
     mov di, [bp+4]      ; dest
@@ -254,6 +261,7 @@ _strcpy:
     mov ax, [bp+4]
     pop di
     pop si
+    pop es
     pop bp
     ret
 
@@ -361,6 +369,9 @@ global _strcat
 _strcat:
     push bp
     mov bp, sp
+    push es
+    push ds
+    pop es              ; the string instructions write ES:DI
     push si
     push di
     mov di, [bp+4]      ; dest
@@ -380,6 +391,7 @@ _strcat:
     mov ax, [bp+4]
     pop di
     pop si
+    pop es
     pop bp
     ret
 
@@ -423,6 +435,9 @@ global _strncpy
 _strncpy:
     push bp
     mov bp, sp
+    push es
+    push ds
+    pop es              ; the string instructions write ES:DI
     push si
     push di
     mov di, [bp+4]      ; dest
@@ -447,6 +462,7 @@ _strncpy:
     mov ax, [bp+4]
     pop di
     pop si
+    pop es
     pop bp
     ret
 
@@ -489,6 +505,9 @@ global _sprintf
 _sprintf:
     push bp
     mov bp, sp
+    push es
+    push ds
+    pop es              ; the string instructions write ES:DI
     push si
     push di
     push bx
@@ -629,6 +648,7 @@ _sprintf:
     pop bx
     pop di
     pop si
+    pop es
     pop bp
     ret
 
@@ -1525,6 +1545,9 @@ global _memcpy
 _memcpy:
     push bp
     mov bp, sp
+    push es
+    push ds
+    pop es              ; the string instructions write ES:DI
     push si
     push di
     mov di, [bp+4]      ; dst
@@ -1535,6 +1558,7 @@ _memcpy:
     mov ax, [bp+4]      ; return dst
     pop di
     pop si
+    pop es
     pop bp
     ret
 
@@ -1543,6 +1567,9 @@ global _memset
 _memset:
     push bp
     mov bp, sp
+    push es
+    push ds
+    pop es              ; the string instructions write ES:DI
     push di
     mov di, [bp+4]      ; s
     mov ax, [bp+6]      ; c (AL significant)
@@ -1551,6 +1578,7 @@ _memset:
     rep stosb
     mov ax, [bp+4]      ; return s
     pop di
+    pop es
     pop bp
     ret
 

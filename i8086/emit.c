@@ -527,18 +527,6 @@ live_block(Blk *b, Fn *fn)
 	}
 }
 
-/* Far load/store handlers use BX as the offset scratch for the ES:BX
- * access (see [[i8086-farptr-bx-clobber]]).  No save when `to` IS BX: the
- * handler writes the result there after the restore.  Returns whether BX
- * was pushed; pass that to restore_reg. */
-static int
-farptr_save_bx(Ref to, FILE *f)
-{
-	if (rtype(to) == RTmp && to.val == RBX)
-		return 0;
-	return save_reg(RBX, f);
-}
-
 /* Preserve AX/DX across a Kl op that uses them as scratch.  rega doesn't
  * model the implicit clobber, so we save/restore the caller's AX/DX
  * unless the op's destination is one of them (in which case the op writes
@@ -733,32 +721,268 @@ load32_axdx_con(Con *pc, FILE *f)
 	}
 }
 
-/* Load a far-pointer RCon into ES:BX (offset → BX, segment → ES via AX).
- * For CAddr: emits `sym+addend` for BX and `seg sym` for AX→ES so NASM
- * generates the relocations omf_link uses to fix up the MZ image.  For
- * CBits: splits low/high 16 as offset/segment.  Used by the Oloadf*
- * and Ostoref* handlers; an earlier inline `bits.i`-only path silently
- * dropped the segment word for CAddr operands, which arose after QBE
- * constant-folded e.g. `&arr[const_i]` into a single CAddr. */
-static void
-load_farptr_con(Con *pc, FILE *f)
+/* --- Accesses through a far pointer --------------------------------------
+ *
+ * farload() and farstore() are every access through a far pointer:
+ *
+ *	les bx, [bp-8]
+ *	mov ax, word ptr es:[bx]
+ *
+ * In the models whose data pointers are far (compact, large, huge) ES is
+ * caller-saved and holds nothing between two instructions: any access or
+ * call may change it, and nobody restores it.  Runtime assembly that needs
+ * ES = DS sets it itself.  In the near-data models only an explicit `far`
+ * pointer gets here, and ES is left as it was found.
+ *
+ * The base is whichever of BX, SI and DI holds no value needed later; when
+ * all three do, one is pushed. */
+
+typedef struct FarBase {
+	int reg;       /* the base register, loaded with the offset */
+	int saved;     /* it was pushed */
+	int es_saved;
+} FarBase;
+
+static int
+isgpr(Ref r)
 {
-	int64_t val;
-	if (pc->type == CAddr) {
-		fprintf(f, "\tmov bx, ");
-		emitaddr(pc, f);
-		fputc('\n', f);
-		fprintf(f, "\tmov ax, seg ");
-		fputs(T.assym, f);
-		fputs(str(pc->sym.id), f);
-		fputc('\n', f);
-		fprintf(f, "\tmov es, ax\n");
-	} else {
-		val = pc->bits.i;
-		fprintf(f, "\tmov bx, %d\n", (int)(val & 0xFFFF));
-		fprintf(f, "\tmov ax, %d\n", (int)((val >> 16) & 0xFFFF));
-		fprintf(f, "\tmov es, ax\n");
+	return rtype(r) == RTmp && ISGPR(r.val);
+}
+
+static int
+far_data(void)
+{
+	return T.memmodel == Mcompact || T.memmodel == Mlarge
+	    || T.memmodel == Mhuge;
+}
+
+/* The registers an access reads: the stored value's, and DX:AX when the
+ * pointer is there. */
+static uint
+far_reads(Ref ptr, Ref val)
+{
+	uint u;
+
+	u = isgpr(val) ? GPRBIT(val.val) : 0;
+	if (rtype(ptr) == RTmp)
+		u |= GPRBIT(RAX) | GPRBIT(RDX);
+	return u;
+}
+
+/* Pick one of the n registers in v as scratch: one not in `live`, or else
+ * the first not in `reads`, which is pushed. */
+static int
+far_scratch(const int *v, int n, uint live, uint reads, int *saved, FILE *f)
+{
+	int k;
+
+	*saved = 0;
+	for (k = 0; k < n; k++)
+		if (!((live | reads) & GPRBIT(v[k])))
+			return v[k];
+	*saved = 1;
+	for (k = 0; k < n; k++)
+		if (!(reads & GPRBIT(v[k]))) {
+			fprintf(f, "\tpush %s\n", rname[v[k]]);
+			return v[k];
+		}
+	die("i8086: no scratch register for a far access");
+}
+
+/* Load ptr into ES and a base register.  No other register changes. */
+static FarBase
+far_open(Ref ptr, uint live, uint reads, Fn *fn, FILE *f)
+{
+	static const int bases[] = { RBX, RSI, RDI };
+	FarBase b;
+	Con *c;
+	const char *r;
+
+	b.es_saved = !far_data();
+	if (b.es_saved)
+		fprintf(f, "\tpush es\n");
+	b.reg = far_scratch(bases, 3, live, reads, &b.saved, f);
+	r = rname[b.reg];
+	switch (rtype(ptr)) {
+	case RSlot:
+		fprintf(f, "\tles %s, [bp%+ld]\n", r, (long)slot(ptr, fn));
+		break;
+	case RCon:
+		/* the segment goes through the base register */
+		c = &fn->con[ptr.val];
+		if (c->type == CAddr) {
+			fprintf(f, "\tmov %s, seg %s%s\n", r,
+				T.assym, str(c->sym.id));
+			fprintf(f, "\tmov es, %s\n", r);
+			fprintf(f, "\tmov %s, ", r);
+			emitaddr(c, f);
+			fputc('\n', f);
+		} else {
+			fprintf(f, "\tmov %s, %d\n", r,
+				(int)((c->bits.i >> 16) & 0xFFFF));
+			fprintf(f, "\tmov es, %s\n", r);
+			fprintf(f, "\tmov %s, %d\n", r,
+				(int)(c->bits.i & 0xFFFF));
+		}
+		break;
+	case RTmp:
+		/* DX:AX (segment:offset) */
+		fprintf(f, "\tmov %s, ax\n", r);
+		fprintf(f, "\tmov es, dx\n");
+		break;
+	default:
+		die("i8086: far pointer in an unexpected operand");
 	}
+	return b;
+}
+
+static void
+far_close(FarBase b, FILE *f)
+{
+	restore_reg(b.reg, b.saved, f);
+	if (b.es_saved)
+		fprintf(f, "\tpop es\n");
+}
+
+static const int far_tmps[] = { RAX, RCX, RDX };  /* they have byte halves */
+
+/* to = the 1 (zero-extended), 2 or 4 bytes at ptr */
+static void
+farload(Ref to, Ref ptr, int size, Fn *fn, FILE *f)
+{
+	AxDxSave s;
+	FarBase b;
+	uint live, reads;
+	int r, saved;
+
+	/* the result's own register may be the base */
+	live = g_live;
+	if (isgpr(to))
+		live &= ~GPRBIT(to.val);
+	reads = far_reads(ptr, R);
+	if (size == 4) {
+		s = kl_save_axdx(to, f);
+		b = far_open(ptr, live, reads, fn, f);
+		fprintf(f, "\tmov ax, word ptr es:[%s]\n", rname[b.reg]);
+		fprintf(f, "\tmov dx, word ptr es:[%s+2]\n", rname[b.reg]);
+		far_close(b, f);
+		if (rtype(to) == RSlot) {
+			fprintf(f, "\tmov word [bp%+ld], ax\n", (long)slot(to, fn));
+			fprintf(f, "\tmov word [bp%+ld], dx\n", (long)slot(to, fn) + 2);
+		} else if (isgpr(to) && to.val != RAX)
+			/* spill.c keeps a Kl in a slot; the low word, as the
+			 * Kl copy does */
+			fprintf(f, "\tmov %s, ax\n", rname[to.val]);
+		kl_restore_axdx(s, f);
+		return;
+	}
+	saved = 0;
+	if (isgpr(to) && (size == 2 || to.val <= RBX))
+		r = to.val;
+	else
+		/* the pointer is read before r is written */
+		r = far_scratch(far_tmps, 3, live, 0, &saved, f);
+	b = far_open(ptr, live, reads, fn, f);
+	if (size == 1) {
+		fprintf(f, "\tmov %s, byte ptr es:[%s]\n",
+			rname8[r], rname[b.reg]);
+		fprintf(f, "\txor %ch, %ch\n", rname8[r][0], rname8[r][0]);
+	} else
+		fprintf(f, "\tmov %s, word ptr es:[%s]\n",
+			rname[r], rname[b.reg]);
+	far_close(b, f);
+	if (rtype(to) == RSlot)
+		fprintf(f, "\tmov word [bp%+ld], %s\n",
+			(long)slot(to, fn), rname[r]);
+	else if (isgpr(to) && to.val != r)
+		fprintf(f, "\tmov %s, %s\n", rname[to.val], rname[r]);
+	restore_reg(r, saved, f);
+}
+
+/* the 1, 2 or 4 bytes at ptr = val */
+static void
+farstore(Ref val, Ref ptr, int size, Fn *fn, FILE *f)
+{
+	AxDxSave s;
+	FarBase b;
+	Con *c;
+	uint reads;
+	int r, saved;
+
+	reads = far_reads(ptr, val);
+	c = rtype(val) == RCon ? &fn->con[val.val] : 0;
+	/* an address has no one-byte fixup: its low byte goes through a
+	 * register, below */
+	if (c && !(c->type == CAddr && size == 1)) {
+		b = far_open(ptr, g_live, reads, fn, f);
+		if (c->type == CAddr) {
+			fprintf(f, "\tmov word ptr es:[%s], ", rname[b.reg]);
+			emitaddr(c, f);
+			fputc('\n', f);
+			if (size == 4)
+				fprintf(f, "\tmov word ptr es:[%s+2], seg %s%s\n",
+					rname[b.reg], T.assym, str(c->sym.id));
+		} else if (size == 1)
+			fprintf(f, "\tmov byte ptr es:[%s], %d\n",
+				rname[b.reg], (int)(c->bits.i & 0xFF));
+		else {
+			fprintf(f, "\tmov word ptr es:[%s], %d\n",
+				rname[b.reg], (int)(c->bits.i & 0xFFFF));
+			if (size == 4)
+				fprintf(f, "\tmov word ptr es:[%s+2], %d\n",
+					rname[b.reg],
+					(int)((c->bits.i >> 16) & 0xFFFF));
+		}
+		far_close(b, f);
+		return;
+	}
+	if (size == 4) {
+		if (rtype(ptr) == RTmp)
+			die("i8086: 32-bit far store, value and pointer both in DX:AX");
+		s = kl_save_axdx(R, f);
+		b = far_open(ptr, g_live, reads, fn, f);
+		if (rtype(val) == RSlot) {
+			fprintf(f, "\tmov ax, word [bp%+ld]\n", (long)slot(val, fn));
+			fprintf(f, "\tmov dx, word [bp%+ld]\n", (long)slot(val, fn) + 2);
+		} else {
+			/* spill.c keeps a Kl in a slot; as Ostorel does */
+			if (val.val != RAX)
+				fprintf(f, "\tmov ax, %s\n", rname[val.val]);
+			fprintf(f, "\tcwd\n");
+		}
+		fprintf(f, "\tmov word ptr es:[%s], ax\n", rname[b.reg]);
+		fprintf(f, "\tmov word ptr es:[%s+2], dx\n", rname[b.reg]);
+		far_close(b, f);
+		kl_restore_axdx(s, f);
+		return;
+	}
+	saved = 0;
+	if (isgpr(val) && (size == 2 || val.val <= RBX))
+		r = val.val;
+	else
+		r = far_scratch(far_tmps, 3, g_live, reads, &saved, f);
+	b = far_open(ptr, g_live, reads, fn, f);
+	if (rtype(val) == RSlot) {
+		if (size == 1)
+			fprintf(f, "\tmov %s, byte [bp%+ld]\n",
+				rname8[r], (long)slot(val, fn));
+		else
+			fprintf(f, "\tmov %s, word [bp%+ld]\n",
+				rname[r], (long)slot(val, fn));
+	} else if (c) {
+		fprintf(f, "\tmov %s, ", rname[r]);
+		emitaddr(c, f);
+		fputc('\n', f);
+	} else if (val.val != r)
+		fprintf(f, "\tmov %s, %s\n", rname[r], rname[val.val]);
+	if (size == 1)
+		fprintf(f, "\tmov byte ptr es:[%s], %s\n",
+			rname[b.reg], rname8[r]);
+	else
+		fprintf(f, "\tmov word ptr es:[%s], %s\n",
+			rname[b.reg], rname[r]);
+	far_close(b, f);
+	restore_reg(r, saved, f);
 }
 
 /* Emit a 32-bit immediate bitwise op (and/or/xor) against DX:AX from
@@ -2311,12 +2535,12 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			int slot_src_deref_ld = slot_src_ld
 			                && slot_src_idx_ld >= 0
 			                && slot_src_idx_ld >= fn->arg_slot_top;
-			int far_data_ld = (T.memmodel == Mcompact ||
-			                   T.memmodel == Mlarge ||
-			                   T.memmodel == Mhuge);
+			if (slot_src_deref_ld && far_data()) {
+				farload(i->to, r0, 4, fn, f);
+				return;
+			}
 			int needs_bx_ld = (rtype(r0) == RTmp || rtype(r0) == RMem
 			                   || slot_src_deref_ld);
-			int needs_es_ld = slot_src_deref_ld && far_data_ld;
 			/* BX is used as the address-staging scratch.  Save/restore
 			 * unless the address IS in BX (we use it directly) or the
 			 * destination is BX (we'll overwrite it anyway). */
@@ -2324,24 +2548,15 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			    && islive(RBX);
 			AxDxSave s_ld = kl_save_axdx(i->to, f);
 			if (save_bx_ld) fprintf(f, "\tpush bx\n");
-			if (needs_es_ld) fprintf(f, "\tpush es\n");
 
 			/* Memory address is in arg[0] */
 			if (rtype(r0) == RSlot) {
 				if (slot_src_deref_ld) {
-					/* Spilled-Kl-ptr slot: slot HOLDS a pointer
-					 * value.  Load it into BX (and ES under
-					 * far-data) and read the 32-bit value through
-					 * [ES:BX] / [BX]. */
+					/* Spilled-Kl-ptr slot: slot HOLDS a near
+					 * pointer (farload() did the far ones). */
 					fprintf(f, "\tmov bx, word [bp%+ld]\n", (long)slot(r0, fn));
-					if (far_data_ld) {
-						fprintf(f, "\tmov es, word [bp%+ld]\n", (long)slot(r0, fn) + 2);
-						fprintf(f, "\tmov ax, word ptr es:[bx]\n");
-						fprintf(f, "\tmov dx, word ptr es:[bx+2]\n");
-					} else {
-						fprintf(f, "\tmov ax, word [bx]\n");
-						fprintf(f, "\tmov dx, word [bx+2]\n");
-					}
+					fprintf(f, "\tmov ax, word [bx]\n");
+					fprintf(f, "\tmov dx, word [bx+2]\n");
 				} else {
 					/* ABI-direct slot (incoming Kl param or call-
 					 * arg area): slot IS the source storage.  Read
@@ -2404,7 +2619,6 @@ emitins(Ins *i, Fn *fn, FILE *f)
 				}
 			}
 
-			if (needs_es_ld) fprintf(f, "\tpop es\n");
 			if (save_bx_ld) fprintf(f, "\tpop bx\n");
 			kl_restore_axdx(s_ld, f);
 			}
@@ -2459,15 +2673,12 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			int slot_dest_deref = slot_dest
 			                && slot_dest_idx >= 0
 			                && slot_dest_idx >= fn->arg_slot_top;
-			int far_data = (T.memmodel == Mcompact ||
-			                T.memmodel == Mlarge ||
-			                T.memmodel == Mhuge);
+			if (slot_dest_deref && far_data()) {
+				farstore(r0, r1, 4, fn, f);
+				return;
+			}
 			int needs_bx = (rtype(r1) == RTmp || rtype(r1) == RMem
 			                || slot_dest_deref);
-			/* RSlot deref dest needs ES under far-data: the slot holds
-			 * a 4-byte far pointer; segment goes to ES so the
-			 * dereference is `es:[bx]`. */
-			int needs_es = slot_dest_deref && far_data;
 			int save_ax = !src_in_ax && islive(RAX);
 			int save_dx = !src_in_dx && islive(RDX);
 			/* BX is used as the destination-address scratch register; if
@@ -2479,15 +2690,11 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			if (save_ax) fprintf(f, "\tpush ax\n");
 			if (save_dx) fprintf(f, "\tpush dx\n");
 			if (save_bx) fprintf(f, "\tpush bx\n");
-			if (needs_es) fprintf(f, "\tpush es\n");
 
 			if (slot_dest_deref) {
-				/* Spilled-Kl-ptr slot dest: load r0 → AX:DX FIRST
-				 * (in case r0 RTmp aliases BX), then load far
-				 * pointer from slot(r1) into BX:ES.  `mov es, mem`
-				 * is a single-instruction load from memory on the
-				 * 8086, so no scratch register is needed for the
-				 * segment word. */
+				/* Spilled-Kl-ptr slot dest, a near pointer
+				 * (farstore() did the far ones): load r0 → AX:DX
+				 * FIRST, in case r0 RTmp aliases BX. */
 				if (rtype(r0) == RSlot) {
 					/* r0's slot itself: same arg_slot_top check —
 					 * a value-source slot (alloca / spilled non-
@@ -2505,14 +2712,8 @@ emitins(Ins *i, Fn *fn, FILE *f)
 					fprintf(f, "\tcwd\n");
 				}
 				fprintf(f, "\tmov bx, word [bp%+ld]\n", (long)slot(r1, fn));
-				if (far_data) {
-					fprintf(f, "\tmov es, word [bp%+ld]\n", (long)slot(r1, fn) + 2);
-					fprintf(f, "\tmov word ptr es:[bx], ax\n");
-					fprintf(f, "\tmov word ptr es:[bx+2], dx\n");
-				} else {
-					fprintf(f, "\tmov word [bx], ax\n");
-					fprintf(f, "\tmov word [bx+2], dx\n");
-				}
+				fprintf(f, "\tmov word [bx], ax\n");
+				fprintf(f, "\tmov word [bx+2], dx\n");
 			} else {
 				/* RTmp/RMem/RCon dest: existing path —
 				 * capture destination address into BX BEFORE
@@ -2592,7 +2793,6 @@ emitins(Ins *i, Fn *fn, FILE *f)
 				}
 			}
 
-			if (needs_es) fprintf(f, "\tpop es\n");
 			if (save_bx) fprintf(f, "\tpop bx\n");
 			if (save_dx) fprintf(f, "\tpop dx\n");
 			if (save_ax) fprintf(f, "\tpop ax\n");
@@ -3344,347 +3544,26 @@ emitins(Ins *i, Fn *fn, FILE *f)
 	 */
 	switch (i->op) {
 	case Oloadfb:
-		/*
-		 * Load byte through far pointer
-		 * arg[0] = far pointer (32-bit: segment:offset)
-		 * result = byte value (zero-extended to word)
-		 *
-		 * The libstub ABI assumes ES = DS = DGROUP at every call (sprintf
-		 * uses stosb against ES:DI; INT 21h handle writes don't, but ES
-		 * stays caller-visible).  Push/pop ES around the far access so
-		 * the caller's invariant survives.
-		 *
-		 * BX clobber: this handler uses BX as the address scratch; rega
-		 * does not know about that, so a live SSA temp rega placed in BX
-		 * would be silently overwritten.  Save/restore BX around the
-		 * access (the final `mov dst, ax` happens after pop, so a dst=BX
-		 * load still ends up with the loaded word in BX, the save just
-		 * costs a push/pop pair).  Surfaced by huge-mode loops where
-		 * `i` lived in BX across iterations.  See
-		 * [[i8086-farptr-bx-clobber]].
-		 *
-		 * AX clobber: the load lands in AX/AL before any move to dst,
-		 * and the RCon path's load_farptr_con also uses AX to stage the
-		 * segment immediate.  rega has no visibility into this; two
-		 * back-to-back narrow loads whose results both feed the same
-		 * call would alias each other via AX.  Wrap with kl_save_axdx
-		 * (same bracket used by Oloadfl) so any rega-placed live tmp in
-		 * AX survives.  DX save is a wasted push/pop for the b/h/w
-		 * widths (body doesn't touch DX) but keeps the helper signature
-		 * uniform.  See [[i8086-compact-loadfb-aliases-ax]].
-		 */
-		r0 = i->arg[0];
-		{
-		AxDxSave s_loadfb = kl_save_axdx(i->to, f);
-		int bxsv_loadfb;
-		fprintf(f, "\tpush es\n");
-		bxsv_loadfb = farptr_save_bx(i->to, f);
-		/* Load far pointer components into ES:BX */
-		if (rtype(r0) == RSlot) {
-			fprintf(f, "\tmov bx, word [bp%+ld]\n", (long)slot(r0, fn));      /* offset */
-			fprintf(f, "\tmov es, word [bp%+ld]\n", (long)slot(r0, fn) + 2);  /* segment */
-		} else if (rtype(r0) == RCon) {
-			load_farptr_con(&fn->con[r0.val], f);
-		} else if (rtype(r0) == RTmp) {
-			/* Far pointer in DX:AX (segment:offset) */
-			fprintf(f, "\tmov bx, ax\n");  /* offset in AX -> BX */
-			fprintf(f, "\tmov es, dx\n");  /* segment in DX -> ES */
-		}
-		/* Load byte through ES:BX */
-		fprintf(f, "\tmov al, byte ptr es:[bx]\n");
-		fprintf(f, "\txor ah, ah\n");  /* zero-extend to word */
-		restore_reg(RBX, bxsv_loadfb, f);
-		fprintf(f, "\tpop es\n");
-		/* Store result */
-		if (rtype(i->to) == RTmp)
-			{ if (strcmp(rname[i->to.val], "ax") != 0) fprintf(f, "\tmov %s, ax\n", rname[i->to.val]); }
-		else if (rtype(i->to) == RSlot)
-			fprintf(f, "\tmov word [bp%+ld], ax\n", (long)slot(i->to, fn));
-		kl_restore_axdx(s_loadfb, f);
-		}
+		farload(i->to, i->arg[0], 1, fn, f);
 		return;
-
 	case Oloadfh:
 	case Oloadfw:
-		/*
-		 * Load word through far pointer
-		 * arg[0] = far pointer (32-bit: segment:offset)
-		 * result = word value
-		 *
-		 * Push/pop ES + BX around the access — see Oloadfb for rationale.
-		 * AX clobber save bracket too — same shape as Oloadfb.  See
-		 * [[i8086-compact-loadfb-aliases-ax]].
-		 */
-		r0 = i->arg[0];
-		{
-		AxDxSave s_loadfw = kl_save_axdx(i->to, f);
-		int bxsv_loadfw;
-		fprintf(f, "\tpush es\n");
-		bxsv_loadfw = farptr_save_bx(i->to, f);
-		/* Load far pointer components into ES:BX */
-		if (rtype(r0) == RSlot) {
-			fprintf(f, "\tmov bx, word [bp%+ld]\n", (long)slot(r0, fn));      /* offset */
-			fprintf(f, "\tmov es, word [bp%+ld]\n", (long)slot(r0, fn) + 2);  /* segment */
-		} else if (rtype(r0) == RCon) {
-			load_farptr_con(&fn->con[r0.val], f);
-		} else if (rtype(r0) == RTmp) {
-			/* Far pointer in DX:AX (segment:offset) */
-			fprintf(f, "\tmov bx, ax\n");  /* offset in AX -> BX */
-			fprintf(f, "\tmov es, dx\n");  /* segment in DX -> ES */
-		}
-		/* Load word through ES:BX */
-		fprintf(f, "\tmov ax, word ptr es:[bx]\n");
-		restore_reg(RBX, bxsv_loadfw, f);
-		fprintf(f, "\tpop es\n");
-		/* Store result */
-		if (rtype(i->to) == RTmp)
-			{ if (strcmp(rname[i->to.val], "ax") != 0) fprintf(f, "\tmov %s, ax\n", rname[i->to.val]); }
-		else if (rtype(i->to) == RSlot)
-			fprintf(f, "\tmov word [bp%+ld], ax\n", (long)slot(i->to, fn));
-		kl_restore_axdx(s_loadfw, f);
-		}
+		farload(i->to, i->arg[0], 2, fn, f);
 		return;
-
-	case Oloadfs:
-		/*
-		 * Load single-precision float (Ks) through a far pointer.  A Ks
-		 * value is a 32-bit IEEE bit pattern, carried exactly like Kl
-		 * (slot-resident DX:AX pair), so share the Oloadfl handler — the
-		 * load is class-agnostic 32 bits.  See [[storefar-lacks-storefl]]
-		 * extended to Ks ([[softfloat-spike]]).
-		 */
+	case Oloadfs:   /* a Ks is 32 bits, carried like a Kl */
 	case Oloadfl:
-		/*
-		 * Load 32-bit long through far pointer.
-		 * arg[0] = far pointer (Kl, segment:offset)
-		 * result = 32-bit value (Kl)
-		 *
-		 * Both halves load to AX (low) / DX (high); result lands in the
-		 * destination slot per spill.c's Kl-slot-resident invariant.  Use
-		 * kl_save_axdx to preserve any rega-placed live tmps in AX/DX
-		 * (Oloadf{b,h,w} only clobber AX, so they don't need DX-save;
-		 * this handler clobbers both).  Push/pop ES + BX around the
-		 * access — same rationale as Oloadfb.
-		 */
-		r0 = i->arg[0];
-		{
-		AxDxSave s_loadfl = kl_save_axdx(i->to, f);
-		int bxsv_loadfl;
-		fprintf(f, "\tpush es\n");
-		bxsv_loadfl = farptr_save_bx(i->to, f);
-		/* Load far pointer components into ES:BX */
-		if (rtype(r0) == RSlot) {
-			fprintf(f, "\tmov bx, word [bp%+ld]\n", (long)slot(r0, fn));      /* offset */
-			fprintf(f, "\tmov es, word [bp%+ld]\n", (long)slot(r0, fn) + 2);  /* segment */
-		} else if (rtype(r0) == RCon) {
-			load_farptr_con(&fn->con[r0.val], f);
-		} else if (rtype(r0) == RTmp) {
-			/* Defensive: Kl-slot-resident invariant makes this unreachable
-			 * for real workloads, but mirror Oloadf{b,h,w} just in case. */
-			fprintf(f, "\tmov bx, ax\n");  /* offset in AX -> BX */
-			fprintf(f, "\tmov es, dx\n");  /* segment in DX -> ES */
-		}
-		/* Load 32-bit value through ES:BX */
-		fprintf(f, "\tmov ax, word ptr es:[bx]\n");
-		fprintf(f, "\tmov dx, word ptr es:[bx+2]\n");
-		restore_reg(RBX, bxsv_loadfl, f);
-		fprintf(f, "\tpop es\n");
-		/* Store result into destination */
-		if (rtype(i->to) == RSlot) {
-			fprintf(f, "\tmov word [bp%+ld], ax\n", (long)slot(i->to, fn));
-			fprintf(f, "\tmov word [bp%+ld], dx\n", (long)slot(i->to, fn) + 2);
-		} else if (rtype(i->to) == RTmp) {
-			/* Defensive: Kl RTmp shouldn't appear post-spill; write low
-			 * half only (matches the Oload Kl tmp path). */
-			if (strcmp(rname[i->to.val], "ax") != 0)
-				fprintf(f, "\tmov %s, ax\n", rname[i->to.val]);
-		}
-		kl_restore_axdx(s_loadfl, f);
-		}
+		farload(i->to, i->arg[0], 4, fn, f);
 		return;
-
 	case Ostorefb:
-		/*
-		 * Store byte through far pointer
-		 * arg[0] = value to store (word, low byte used)
-		 * arg[1] = far pointer (32-bit: segment:offset)
-		 *
-		 * Push/pop ES + BX around the access — see Oloadfb for rationale.
-		 * CX is also used as the byte-staging scratch (mov cl, ...); save
-		 * it too or any live SSA temp rega placed in CX is silently
-		 * clobbered.  Surfaced by stevie's filetonext: nextra.35 lived
-		 * in CX across the `*screenp = c` storefb, every loop iteration
-		 * corrupted it via the `mov cl, bl` low-byte write.
-		 *
-		 * AX/DX clobber: when r1 is an RCon CAddr destination (a far store
-		 * to a constant global address, e.g. `$g_sink`), load_farptr_con
-		 * stages the segment via `mov ax, seg sym` — clobbering AX, which
-		 * rega does NOT model.  A live SSA temp in AX across the store
-		 * (e.g. a pointer-return value) is silently destroyed.  Wrap with
-		 * kl_save_axdx (outermost, mirroring Oloadf* and Ostorefl) so the
-		 * live value survives.  The value (r0) is staged into CX before
-		 * the far-ptr load runs, so reading r0 from AX still sees the
-		 * original.  See [[minic-far-data-segment]] bug 1.
-		 */
-		r0 = i->arg[0];  /* value */
-		r1 = i->arg[1];  /* far pointer */
-		{
-		AxDxSave s_storefb = kl_save_axdx(i->to, f);
-		int bxsv_storefb, save_cx;
-		fprintf(f, "\tpush es\n");
-		bxsv_storefb = farptr_save_bx(i->to, f);
-		save_cx = save_reg(RCX, f);
-		/* Load value to store into CL (to preserve AX for far pointer).
-		 * Only AX/CX/DX/BX have 8-bit subregister names; for SI/DI/BP/SP
-		 * the rega-placed value lives in a register without a byte form,
-		 * so go through the full-word `mov cx, reg16` and let CL pick up
-		 * the low byte.  Mirror the [[i8086-compact-loadfb-aliases-ax]]
-		 * fix for Oextsb at line ~3574. */
-		if (rtype(r0) == RTmp) {
-			if (r0.val <= RBX)
-				fprintf(f, "\tmov cl, %s\n", rname8[r0.val]);
-			else
-				fprintf(f, "\tmov cx, %s\n", rname[r0.val]);
-		} else if (rtype(r0) == RSlot)
-			fprintf(f, "\tmov cl, byte [bp%+ld]\n", (long)slot(r0, fn));
-		else if (rtype(r0) == RCon)
-			fprintf(f, "\tmov cl, %d\n", (int)(fn->con[r0.val].bits.i & 0xFF));
-		/* Load far pointer into ES:BX */
-		if (rtype(r1) == RSlot) {
-			fprintf(f, "\tmov bx, word [bp%+ld]\n", (long)slot(r1, fn));      /* offset */
-			fprintf(f, "\tmov es, word [bp%+ld]\n", (long)slot(r1, fn) + 2);  /* segment */
-		} else if (rtype(r1) == RCon) {
-			load_farptr_con(&fn->con[r1.val], f);
-		} else if (rtype(r1) == RTmp) {
-			/* Far pointer in DX:AX (segment:offset) */
-			fprintf(f, "\tmov bx, ax\n");  /* offset in AX -> BX */
-			fprintf(f, "\tmov es, dx\n");  /* segment in DX -> ES */
-		}
-		/* Store byte through ES:BX */
-		fprintf(f, "\tmov byte ptr es:[bx], cl\n");
-		restore_reg(RCX, save_cx, f);
-		restore_reg(RBX, bxsv_storefb, f);
-		fprintf(f, "\tpop es\n");
-		kl_restore_axdx(s_storefb, f);
-		}
+		farstore(i->arg[0], i->arg[1], 1, fn, f);
 		return;
-
 	case Ostorefh:
 	case Ostorefw:
-		/*
-		 * Store word through far pointer
-		 * arg[0] = value to store (word)
-		 * arg[1] = far pointer (32-bit: segment:offset)
-		 *
-		 * Push/pop ES + BX around the access — see Oloadfb for rationale.
-		 * CX is the value-staging scratch (mov cx, ...); save it too or
-		 * any live SSA temp rega placed in CX is silently clobbered.
-		 * AX/DX save bracket (kl_save_axdx) for the RCon-CAddr-dest
-		 * load_farptr_con AX clobber — same shape as Ostorefb.  Mirror of
-		 * the Ostorefb fix.  See [[minic-far-data-segment]] bug 1.
-		 */
-		r0 = i->arg[0];  /* value */
-		r1 = i->arg[1];  /* far pointer */
-		{
-		AxDxSave s_storefw = kl_save_axdx(i->to, f);
-		int bxsv_storefw, save_cx;
-		fprintf(f, "\tpush es\n");
-		bxsv_storefw = farptr_save_bx(i->to, f);
-		save_cx = save_reg(RCX, f);
-		/* Load value to store into CX (preserve AX for segment load) */
-		if (rtype(r0) == RTmp)
-			fprintf(f, "\tmov cx, %s\n", rname[r0.val]);
-		else if (rtype(r0) == RSlot)
-			fprintf(f, "\tmov cx, word [bp%+ld]\n", (long)slot(r0, fn));
-		else if (rtype(r0) == RCon)
-			fprintf(f, "\tmov cx, %d\n", (int)(fn->con[r0.val].bits.i & 0xFFFF));
-		/* Load far pointer into ES:BX */
-		if (rtype(r1) == RSlot) {
-			fprintf(f, "\tmov bx, word [bp%+ld]\n", (long)slot(r1, fn));      /* offset */
-			fprintf(f, "\tmov es, word [bp%+ld]\n", (long)slot(r1, fn) + 2);  /* segment */
-		} else if (rtype(r1) == RCon) {
-			load_farptr_con(&fn->con[r1.val], f);
-		} else if (rtype(r1) == RTmp) {
-			/* Far pointer in DX:AX (segment:offset) */
-			fprintf(f, "\tmov bx, ax\n");  /* offset in AX -> BX */
-			fprintf(f, "\tmov es, dx\n");  /* segment in DX -> ES */
-		}
-		/* Store word through ES:BX */
-		fprintf(f, "\tmov word ptr es:[bx], cx\n");
-		restore_reg(RCX, save_cx, f);
-		restore_reg(RBX, bxsv_storefw, f);
-		fprintf(f, "\tpop es\n");
-		kl_restore_axdx(s_storefw, f);
-		}
+		farstore(i->arg[0], i->arg[1], 2, fn, f);
 		return;
-
 	case Ostorefs:
-		/*
-		 * Store single-precision float (Ks) through a far pointer.  A Ks
-		 * value is a 32-bit IEEE bit pattern, written exactly like Kl, so
-		 * share the Ostorefl handler — the store is class-agnostic 32 bits.
-		 * See [[storefar-lacks-storefl]] extended to Ks ([[softfloat-spike]]).
-		 */
 	case Ostorefl:
-		/*
-		 * Store 32-bit long through far pointer.
-		 * arg[0] = value to store (Kl, 32-bit)
-		 * arg[1] = far pointer (Kl, segment:offset)
-		 *
-		 * Staging dance: the value needs DX:AX and the far-ptr load
-		 * (load_farptr_con under RCon) also uses AX as a scratch.  Stage
-		 * the value into DX:AX FIRST, then push it onto the stack, load
-		 * the far ptr into ES:BX (free to clobber AX/DX), pop the value
-		 * back into DX:AX, write through ES:BX.
-		 * Push/pop ES + BX too, per [[i8086-farptr-es-clobber]] +
-		 * [[i8086-farptr-bx-clobber]].
-		 */
-		r0 = i->arg[0];  /* value */
-		r1 = i->arg[1];  /* far pointer */
-		{
-		AxDxSave s_storefl = kl_save_axdx(i->to, f);
-		int bxsv_storefl;
-		fprintf(f, "\tpush es\n");
-		bxsv_storefl = farptr_save_bx(i->to, f);
-		/* Stage value into DX:AX (read source BEFORE far-ptr load may
-		 * clobber AX as scratch). */
-		if (rtype(r0) == RSlot) {
-			fprintf(f, "\tmov ax, word [bp%+ld]\n", (long)slot(r0, fn));
-			fprintf(f, "\tmov dx, word [bp%+ld]\n", (long)slot(r0, fn) + 2);
-		} else if (rtype(r0) == RCon) {
-			load32_axdx_con(&fn->con[r0.val], f);
-		} else if (rtype(r0) == RTmp) {
-			/* Defensive per spill.c Kl-slot-resident invariant. */
-			if (strcmp(rname[r0.val], "ax") != 0)
-				fprintf(f, "\tmov ax, %s\n", rname[r0.val]);
-			fprintf(f, "\tcwd\n");
-		}
-		/* Park value on stack so the far-ptr load can use AX freely. */
-		fprintf(f, "\tpush dx\n");
-		fprintf(f, "\tpush ax\n");
-		/* Load far pointer into ES:BX */
-		if (rtype(r1) == RSlot) {
-			fprintf(f, "\tmov bx, word [bp%+ld]\n", (long)slot(r1, fn));      /* offset */
-			fprintf(f, "\tmov es, word [bp%+ld]\n", (long)slot(r1, fn) + 2);  /* segment */
-		} else if (rtype(r1) == RCon) {
-			load_farptr_con(&fn->con[r1.val], f);
-		} else if (rtype(r1) == RTmp) {
-			/* Defensive: per Kl-slot-resident invariant, a Kl ptr RTmp
-			 * shouldn't appear here.  If it ever does, AX/DX have been
-			 * parked on the stack, so reading r1 from DX:AX is wrong —
-			 * die rather than emit silently broken code. */
-			die("Ostorefl: RTmp far ptr arg unreachable under Kl-slot-resident invariant");
-		}
-		/* Restore value into DX:AX */
-		fprintf(f, "\tpop ax\n");
-		fprintf(f, "\tpop dx\n");
-		/* Store 32-bit value through ES:BX */
-		fprintf(f, "\tmov word ptr es:[bx], ax\n");
-		fprintf(f, "\tmov word ptr es:[bx+2], dx\n");
-		restore_reg(RBX, bxsv_storefl, f);
-		fprintf(f, "\tpop es\n");
-		kl_restore_axdx(s_storefl, f);
-		}
+		farstore(i->arg[0], i->arg[1], 4, fn, f);
 		return;
 
 	case Ofarseg:

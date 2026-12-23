@@ -537,6 +537,15 @@ RUNTIME_TESTS=(
 	"minic/dos/examples/storefb_cx_probe.c:minic/dos/tests/storefb_cx_probe.golden.txt:compact"
 	"minic/dos/examples/storefb_cx_probe.c:minic/dos/tests/storefb_cx_probe.golden.txt:large"
 	"minic/dos/examples/storefb_cx_probe.c:minic/dos/tests/storefb_cx_probe.golden.txt:huge"
+	# A far access takes a free one of BX, SI, DI as its base and leaves ES
+	# changed (emit.c, far_open); the second is built with --libstub, whose
+	# string routines must set ES themselves.
+	"minic/dos/examples/far_base_probe.c:minic/dos/tests/far_base_probe.golden.txt:compact"
+	"minic/dos/examples/far_base_probe.c:minic/dos/tests/far_base_probe.golden.txt:large"
+	"minic/dos/examples/far_base_probe.c:minic/dos/tests/far_base_probe.golden.txt:huge"
+	"minic/dos/examples/es_libstub_probe.c:minic/dos/tests/es_libstub_probe.golden.txt:compact"
+	"minic/dos/examples/es_libstub_probe.c:minic/dos/tests/es_libstub_probe.golden.txt:large"
+	"minic/dos/examples/es_libstub_probe.c:minic/dos/tests/es_libstub_probe.golden.txt:huge"
 	"minic/dos/examples/fprintf_far_probe.c:minic/dos/tests/fprintf_far_probe.golden.txt:compact"
 	"minic/dos/examples/fprintf_far_probe.c:minic/dos/tests/fprintf_far_probe.golden.txt:large"
 	"minic/dos/examples/fprintf_far_probe.c:minic/dos/tests/fprintf_far_probe.golden.txt:huge"
@@ -844,7 +853,7 @@ build_runtime_probe() {
 	esac
 	# §7w: libstub-free is build-example.sh's default, so every codegen probe
 	# builds through newlibc's portable stdio.  The libstub-retirement campaign
-	# is now complete — NO probe pins --libstub anymore:
+	# is complete; only es_libstub_probe, which tests libstub, pins it:
 	#   §7x — setjmp/longjmp got a libstub-free impl (minic/dos/setjmp_rt.asm),
 	#         unpinning setjmp_probe / setjmp_clobber_probe / arr_jmpbuf_probe /
 	#         aoa_extended_probe.
@@ -861,6 +870,7 @@ build_runtime_probe() {
 	#         newlibc's printf_wrappers.c, so their goldens are untouched.
 	# To re-pin a probe to the libstub equivalence anchor, set libstubflag here.
 	libstubflag=""
+	case "$base" in es_libstub_probe) libstubflag="--libstub" ;; esac
 	QBE_FAR_STATIC_DATA="$farstatic" \
 		"$QBE_DIR/tools/build-example.sh" --model="$model" $sfflag $ssflag $ngflag $libstubflag "$QBE_DIR/$src" $extra >/dev/null
 }
@@ -1015,6 +1025,67 @@ SSA
 		echo "$m: dead scratch saved $d times, live $l" >&2
 		[ "$m" = small ] || [ "$d" -eq 0 ] || { echo "a dead register is saved" >&2; return 1; }
 		[ "$l" -gt 0 ] || { echo "a register live in the next block is not saved" >&2; return 1; }
+	done
+}
+
+# Compile-time probe for the far accesses (i8086/emit.c, farload/farstore):
+# with far data ES is scratch and nobody saves it, a base register is pushed
+# only when BX, SI and DI are all live, and a constant is stored directly; with
+# near data an explicit far access leaves ES as it was.
+run_far_access_probe() {
+	ssa=/tmp/far_access.ssa
+	asm=/tmp/far_access.asm
+	cat > "$ssa" <<'SSA'
+export function w $few(l %p, l %q) {
+@start
+	%a =w loadfw %p
+	%b =w loadfb %q
+	storefw 7, %p
+	%c =w add %a, %b
+	storefw %c, %q
+	ret %c
+}
+export function w $many(l %p, w %a, w %b, w %c, w %d) {
+@start
+	%u =w add %a, %b
+	%v =w add %b, %c
+	%x =w add %c, %d
+	%y =w add %a, %d
+	%z =w add %a, %c
+	%t =w add %b, %d
+	storefw %u, %p
+	storefw %v, %p
+	storefw %x, %p
+	storefw %y, %p
+	storefw %z, %p
+	storefw %t, %p
+	%u1 =w xor %u, %v
+	%u2 =w xor %u1, %x
+	%u3 =w xor %u2, %y
+	%u4 =w xor %u3, %z
+	%u5 =w xor %u4, %t
+	ret %u5
+}
+SSA
+	for m in small medium compact large huge; do
+		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/far_access.err \
+			|| { echo "qbe -m $m failed:"; cat /tmp/far_access.err; return 1; }
+		n() {	# n <fn> <regex>: the matching lines in fn
+			awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -cE "$2"
+		}
+		es=$(($(n few 'push es') + $(n many 'push es')))
+		few=$(($(n few 'push (ax|bx|cx|dx|si|di)') - 3))
+		many=$(($(n many 'push (bx|si|di)') - 3))
+		echo "$m: ES saved $es times, a register $few and $many" >&2
+		case $m in
+		small|medium) want=10 ;;
+		*) want=0 ;;
+		esac
+		[ "$es" -eq "$want" ] || { echo "ES saved $es times, want $want" >&2; return 1; }
+		[ "$few" -eq 0 ] || { echo "a register is saved with a free one at hand" >&2; return 1; }
+		[ "$many" -gt 0 ] || { echo "no base saved with all three live" >&2; return 1; }
+		[ "$(n few 'word ptr es:\[(bx|si|di)\], 7$')" -eq 1 ] \
+			|| { echo "a constant is not stored directly" >&2; return 1; }
 	done
 }
 
@@ -1522,6 +1593,9 @@ run "qbe -a 2 (alloc4 2-aligned, alloc8 rounded)" \
 
 run "register saves (live ones only)" \
 	run_live_saves_probe
+
+run "far accesses (ES scratch, a free base)" \
+	run_far_access_probe
 
 run "stevie.exe size (<= ${STEVIE_BUDGET}B)" \
 	run_stevie_size "$STEVIE_BUDGET"
