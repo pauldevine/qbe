@@ -735,10 +735,12 @@ load32_axdx_con(Con *pc, FILE *f)
  * pointer gets here, and ES is left as it was found.
  *
  * The base is whichever of BX, SI and DI holds no value needed later; when
- * all three do, one is pushed. */
+ * all three do, one is pushed.  A Mem is isel's `p + n` (foldfar): p is
+ * loaded and n goes into the operand, es:[bx+n]. */
 
 typedef struct FarBase {
 	int reg;       /* the base register, loaded with the offset */
+	int off;       /* what the access adds to it */
 	int saved;     /* it was pushed */
 	int es_saved;
 } FarBase;
@@ -759,10 +761,12 @@ far_data(void)
 /* The registers an access reads: the stored value's, and DX:AX when the
  * pointer is there. */
 static uint
-far_reads(Ref ptr, Ref val)
+far_reads(Ref ptr, Ref val, Fn *fn)
 {
 	uint u;
 
+	if (rtype(ptr) == RMem)
+		ptr = fn->mem[ptr.val].base;
 	u = isgpr(val) ? GPRBIT(val.val) : 0;
 	if (rtype(ptr) == RTmp)
 		u |= GPRBIT(RAX) | GPRBIT(RDX);
@@ -798,6 +802,11 @@ far_open(Ref ptr, uint live, uint reads, Fn *fn, FILE *f)
 	Con *c;
 	const char *r;
 
+	b.off = 0;
+	if (rtype(ptr) == RMem) {
+		b.off = fn->mem[ptr.val].offset.bits.i;
+		ptr = fn->mem[ptr.val].base;
+	}
 	b.es_saved = !far_data();
 	if (b.es_saved)
 		fprintf(f, "\tpush es\n");
@@ -844,6 +853,21 @@ far_close(FarBase b, FILE *f)
 		fprintf(f, "\tpop es\n");
 }
 
+/* The operand k bytes into the access.  One buffer: one use a printf. */
+static const char *
+far_at(FarBase b, int k)
+{
+	static char s[32];
+	int off;
+
+	off = (b.off + k) & 0xFFFF;
+	if (off)
+		snprintf(s, sizeof s, "es:[%s+%d]", rname[b.reg], off);
+	else
+		snprintf(s, sizeof s, "es:[%s]", rname[b.reg]);
+	return s;
+}
+
 static const int far_tmps[] = { RAX, RCX, RDX };  /* they have byte halves */
 
 /* to = the 1 (zero-extended), 2 or 4 bytes at ptr */
@@ -859,12 +883,12 @@ farload(Ref to, Ref ptr, int size, Fn *fn, FILE *f)
 	live = g_live;
 	if (isgpr(to))
 		live &= ~GPRBIT(to.val);
-	reads = far_reads(ptr, R);
+	reads = far_reads(ptr, R, fn);
 	if (size == 4) {
 		s = kl_save_axdx(to, f);
 		b = far_open(ptr, live, reads, fn, f);
-		fprintf(f, "\tmov ax, word ptr es:[%s]\n", rname[b.reg]);
-		fprintf(f, "\tmov dx, word ptr es:[%s+2]\n", rname[b.reg]);
+		fprintf(f, "\tmov ax, word ptr %s\n", far_at(b, 0));
+		fprintf(f, "\tmov dx, word ptr %s\n", far_at(b, 2));
 		far_close(b, f);
 		if (rtype(to) == RSlot) {
 			fprintf(f, "\tmov word [bp%+ld], ax\n", (long)slot(to, fn));
@@ -884,12 +908,12 @@ farload(Ref to, Ref ptr, int size, Fn *fn, FILE *f)
 		r = far_scratch(far_tmps, 3, live, 0, &saved, f);
 	b = far_open(ptr, live, reads, fn, f);
 	if (size == 1) {
-		fprintf(f, "\tmov %s, byte ptr es:[%s]\n",
-			rname8[r], rname[b.reg]);
+		fprintf(f, "\tmov %s, byte ptr %s\n",
+			rname8[r], far_at(b, 0));
 		fprintf(f, "\txor %ch, %ch\n", rname8[r][0], rname8[r][0]);
 	} else
-		fprintf(f, "\tmov %s, word ptr es:[%s]\n",
-			rname[r], rname[b.reg]);
+		fprintf(f, "\tmov %s, word ptr %s\n",
+			rname[r], far_at(b, 0));
 	far_close(b, f);
 	if (rtype(to) == RSlot)
 		fprintf(f, "\tmov word [bp%+ld], %s\n",
@@ -909,28 +933,28 @@ farstore(Ref val, Ref ptr, int size, Fn *fn, FILE *f)
 	uint reads;
 	int r, saved;
 
-	reads = far_reads(ptr, val);
+	reads = far_reads(ptr, val, fn);
 	c = rtype(val) == RCon ? &fn->con[val.val] : 0;
 	/* an address has no one-byte fixup: its low byte goes through a
 	 * register, below */
 	if (c && !(c->type == CAddr && size == 1)) {
 		b = far_open(ptr, g_live, reads, fn, f);
 		if (c->type == CAddr) {
-			fprintf(f, "\tmov word ptr es:[%s], ", rname[b.reg]);
+			fprintf(f, "\tmov word ptr %s, ", far_at(b, 0));
 			emitaddr(c, f);
 			fputc('\n', f);
 			if (size == 4)
-				fprintf(f, "\tmov word ptr es:[%s+2], seg %s%s\n",
-					rname[b.reg], T.assym, str(c->sym.id));
+				fprintf(f, "\tmov word ptr %s, seg %s%s\n",
+					far_at(b, 2), T.assym, str(c->sym.id));
 		} else if (size == 1)
-			fprintf(f, "\tmov byte ptr es:[%s], %d\n",
-				rname[b.reg], (int)(c->bits.i & 0xFF));
+			fprintf(f, "\tmov byte ptr %s, %d\n",
+				far_at(b, 0), (int)(c->bits.i & 0xFF));
 		else {
-			fprintf(f, "\tmov word ptr es:[%s], %d\n",
-				rname[b.reg], (int)(c->bits.i & 0xFFFF));
+			fprintf(f, "\tmov word ptr %s, %d\n",
+				far_at(b, 0), (int)(c->bits.i & 0xFFFF));
 			if (size == 4)
-				fprintf(f, "\tmov word ptr es:[%s+2], %d\n",
-					rname[b.reg],
+				fprintf(f, "\tmov word ptr %s, %d\n",
+					far_at(b, 2),
 					(int)((c->bits.i >> 16) & 0xFFFF));
 		}
 		far_close(b, f);
@@ -950,8 +974,8 @@ farstore(Ref val, Ref ptr, int size, Fn *fn, FILE *f)
 				fprintf(f, "\tmov ax, %s\n", rname[val.val]);
 			fprintf(f, "\tcwd\n");
 		}
-		fprintf(f, "\tmov word ptr es:[%s], ax\n", rname[b.reg]);
-		fprintf(f, "\tmov word ptr es:[%s+2], dx\n", rname[b.reg]);
+		fprintf(f, "\tmov word ptr %s, ax\n", far_at(b, 0));
+		fprintf(f, "\tmov word ptr %s, dx\n", far_at(b, 2));
 		far_close(b, f);
 		kl_restore_axdx(s, f);
 		return;
@@ -976,11 +1000,11 @@ farstore(Ref val, Ref ptr, int size, Fn *fn, FILE *f)
 	} else if (val.val != r)
 		fprintf(f, "\tmov %s, %s\n", rname[r], rname[val.val]);
 	if (size == 1)
-		fprintf(f, "\tmov byte ptr es:[%s], %s\n",
-			rname[b.reg], rname8[r]);
+		fprintf(f, "\tmov byte ptr %s, %s\n",
+			far_at(b, 0), rname8[r]);
 	else
-		fprintf(f, "\tmov word ptr es:[%s], %s\n",
-			rname[b.reg], rname[r]);
+		fprintf(f, "\tmov word ptr %s, %s\n",
+			far_at(b, 0), rname[r]);
 	far_close(b, f);
 	restore_reg(r, saved, f);
 }
