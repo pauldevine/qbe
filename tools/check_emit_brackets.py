@@ -10,14 +10,17 @@ For each marked region (marker .. next marker/block label) the checker
 symbolically executes the emitted instructions and reports any register in
 the live set — other than the instruction's destination (or the ABI
 caller-save set for calls) — whose final value is not the region-entry
-value.  ES and DS must hold their entry values at the end of EVERY region
-(the DGROUP invariants), live or not.
+value.  DS must hold its entry value at the end of EVERY region (the DGROUP
+invariant), live or not.  So must ES in the near-data models; where data
+pointers are far (compact, large, huge: the file's `; Memory model:` line)
+ES is caller-saved scratch and is not checked.
 
 The simulator is deliberately simple: linear scan (conditional jumps inside
 a region are treated as fallthrough — emit brackets are always straight-
 line), symbolic register values, a push/pop stack, and tracked direct
 [bp+N] memory cells so slot-roundtrip saves are recognized.  Calls clobber
-AX/CX/DX and preserve BX/SI/DI/ES/DS (the inductive cdecl invariant).
+AX/CX/DX and preserve BX/SI/DI/DS, and ES in the near-data models (the
+inductive cdecl invariant).
 
 Usage:  check_emit_brackets.py file.asm [file2.asm ...]
         (or:  QBE_EMIT_CHK=1 qbe -t i8086 -m compact f.ssa | check_emit_brackets.py -)
@@ -35,6 +38,8 @@ SUB8 = {"al": "ax", "ah": "ax", "bl": "bx", "bh": "bx",
 
 CHK_RE = re.compile(r";\s*CHK\s+(\S+)\s+cls=(\d+)\s+to=(\S+)\s+live=(\S+)")
 CHKT_RE = re.compile(r";\s*CHKT\s+(\d+)\s+live=(\S+)")
+MODEL_RE = re.compile(r";\s*Memory model:\s*(\w+)")
+FAR_DATA_MODELS = ("compact", "large", "huge")
 LABEL_RE = re.compile(r"^([A-Za-z_$][\w$.]*):")
 BPMEM_RE = re.compile(r"^\[bp([+-]\d+)\]$")
 
@@ -224,7 +229,7 @@ def step(sim, line):
 
 
 class Region:
-    def __init__(self, kind, op, dest, live, fname, lineno, func):
+    def __init__(self, kind, op, dest, live, fname, lineno, func, segs):
         self.kind = kind          # "ins" | "term"
         self.op = op
         self.dest = dest          # "ax".."di" | "slot" | "-" | "R?"
@@ -232,6 +237,7 @@ class Region:
         self.fname = fname
         self.lineno = lineno
         self.func = func
+        self.segs = segs          # segment registers it must preserve
         self.lines = []
 
 
@@ -264,7 +270,7 @@ def check_region(reg, report):
               and sim.regs[changed[1]] == ("entry", changed[0]))
         if not ok:
             report[("swap", "exchange" if reg.lines else "DROPPED")].append(reg)
-        for r in SEGS:
+        for r in reg.segs:
             if sim.regs[r] != ("entry", r):
                 report[(reg.op, r)].append(reg)
         return
@@ -277,7 +283,7 @@ def check_region(reg, report):
     for r in sorted(reg.live - allowed):
         if r in GPRS and sim.regs[r] != ("entry", r):
             report[(reg.op, r)].append(reg)
-    for r in SEGS:
+    for r in reg.segs:
         if sim.regs[r] != ("entry", r):
             report[(reg.op, r)].append(reg)
     # dest-destroyed rule (the §4x Ocmps CX shape): a non-empty region whose
@@ -297,10 +303,14 @@ def run_file(path, report):
             lines = fh.readlines()
     cur = None
     func = "?"
+    segs = SEGS
     nregions = 0
     for n, raw in enumerate(lines, 1):
         line = raw.rstrip("\n")
         s = line.strip()
+        mm = MODEL_RE.match(s)
+        if mm:
+            segs = ("ds",) if mm.group(1) in FAR_DATA_MODELS else SEGS
         m = CHK_RE.search(s)
         mt = CHKT_RE.search(s) if not m else None
         lbl = LABEL_RE.match(line) if not line.startswith((" ", "\t")) else None
@@ -317,7 +327,7 @@ def run_file(path, report):
                 continue
             if m:
                 cur = Region("ins", m.group(1), m.group(3),
-                             parse_live(m.group(4)), path, n, func)
+                             parse_live(m.group(4)), path, n, func, segs)
             else:
                 if mt.group(2) == "isr":
                     # Interrupt-function ret region: the iret epilogue
@@ -327,7 +337,7 @@ def run_file(path, report):
                     cur = None
                     continue
                 cur = Region("term", "jmp" + mt.group(1), "-",
-                             parse_live(mt.group(2)), path, n, func)
+                             parse_live(mt.group(2)), path, n, func, segs)
             continue
         if cur is not None and s and not s.startswith((";", ".")):
             cur.lines.append(line)
