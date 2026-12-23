@@ -97,10 +97,15 @@ fixarg(Ref *r, int k, Ins *i, Fn *fn)
 	*r = r1;
 }
 
-static void
+/* Select a comparison, and return the one selected.  Its result may be R:
+ * then the flags are, for seljmp(). */
+static int
 selcmp(Ins i, int k, int cmp, Fn *fn)
 {
 	Ins *i0;
+	Con *c;
+	Ref r;
+	int32_t v;
 
 	/* For x86, comparisons work as:
 	 * 1. cmp arg0, arg1  (sets flags)
@@ -112,10 +117,8 @@ selcmp(Ins i, int k, int cmp, Fn *fn)
 	 * fallback (with comment).  TODO: hint or constraint mechanism.
 	 */
 
-	/* 32-bit comparisons use the Oc*l ops; emit.c has multi-step
-	 * handlers (compare high then low, branch on flags) that handle
-	 * RSlot, RCon, and RTmp arg combinations.  16-bit comparisons stay
-	 * with the Oc*w ops and the format-string template. */
+	/* emit.c's emitcmp() takes 32-bit comparisons as Oc*l and 16-bit ones
+	 * as Oc*w, any mix of slot, constant and register. */
 
 	/* 8086 cmp requires reg/mem on the left and immediate on the right;
 	 * `cmp imm, reg` is illegal.  If the operands are flipped, swap them
@@ -134,6 +137,25 @@ selcmp(Ins i, int k, int cmp, Fn *fn)
 		case Ciule: cmp = Ciuge; break;
 		case Ciuge: cmp = Ciule; break;
 		/* Cieq, Cine: swap-symmetric */
+		}
+	}
+	/* A 32-bit order is a subtraction, whose flags give < and >= only:
+	 * a > n is a >= n+1 where n+1 exists, or else n < a. */
+	if (k == Kl && (cmp == Cisgt || cmp == Cisle
+	    || cmp == Ciugt || cmp == Ciule)) {
+		c = rtype(i.arg[1]) == RCon ? &fn->con[i.arg[1].val] : 0;
+		v = c ? (int32_t)c->bits.i : 0;
+		if (c && c->type == CBits
+		 && v != (cmp == Cisgt || cmp == Cisle ? INT32_MAX : -1)) {
+			i.arg[1] = getcon((int64_t)v + 1, fn);
+			cmp = cmp == Cisgt ? Cisge : cmp == Cisle ? Cislt
+			    : cmp == Ciugt ? Ciuge : Ciult;
+		} else {
+			r = i.arg[0];
+			i.arg[0] = i.arg[1];
+			i.arg[1] = r;
+			cmp = cmp == Cisgt ? Cislt : cmp == Cisle ? Cisge
+			    : cmp == Ciugt ? Ciult : Ciuge;
 		}
 	}
 	/* Two-constant cmp (`cmp imm, imm`) is illegal in any register/memory
@@ -199,20 +221,64 @@ selcmp(Ins i, int k, int cmp, Fn *fn)
 		    |= BIT(RSI) | BIT(RDI) | BIT(RBP) | BIT(RSP)
 		    |  BIT(RES) | BIT(RDS);
 	}
+	return cmp;
 }
 
+/* The instruction of b that defines r, if only one instruction or jump
+ * reads r. */
+static Ins *
+defonce(Ref r, Blk *b, Fn *fn)
+{
+	Ins *i;
+
+	if (rtype(r) != RTmp || isreg(r) || fn->tmp[r.val].nuse != 1)
+		return 0;
+	for (i = &b->ins[b->nins]; i != b->ins;)
+		if (req((--i)->to, r))
+			return i;
+	return 0;
+}
+
+/* A comparison of this block that only the jump reads, perhaps through
+ * `xor 1`, moves to the block's end, where the jump reads its flags.  It is
+ * the first thing selected, so that it is the last to run: the address of a
+ * phi's argument, selected after it, may be rounded with an `and`. */
 static void
 seljmp(Blk *b, Fn *fn)
 {
 	Ref r;
+	Ins *i, *x, cmp;
+	Blk *s;
+	int k, c;
 
-	if (b->jmp.type == Jjnz) {
-		/* test reg, reg; jnz label */
-		r = b->jmp.arg;
-		fixarg(&r, Kw, 0, fn);
-		b->jmp.arg = r;
+	if (b->jmp.type != Jjnz)
+		return;
+	x = 0;
+	i = defonce(b->jmp.arg, b, fn);
+	if (i && i->op == Oxor && i->cls == Kw && rtype(i->arg[1]) == RCon
+	 && fn->con[i->arg[1].val].type == CBits
+	 && fn->con[i->arg[1].val].bits.i == 1) {
+		x = i;
+		i = defonce(i->arg[0], b, fn);
 	}
-	/* Other jump types are handled in emit phase */
+	if (i && b->s1 != b->s2 && iscmp(i->op, &k, &c) && c < NCmpI) {
+		cmp = *i;
+		cmp.to = R;
+		*i = (Ins){.op = Onop};
+		if (x) {
+			*x = (Ins){.op = Onop};
+			s = b->s1;
+			b->s1 = b->s2;
+			b->s2 = s;
+		}
+		b->jmp.type = Jjf + selcmp(cmp, k, c, fn);
+		b->jmp.arg = R;
+		return;
+	}
+	/* test reg, reg; jnz label */
+	r = b->jmp.arg;
+	fixarg(&r, Kw, 0, fn);
+	b->jmp.arg = r;
 }
 
 static void
@@ -743,6 +809,9 @@ i8086_isel(Fn *fn)
 		/* Reset instruction buffer for this block */
 		curi = &insb[NIns];
 
+		/* Process jump instruction */
+		seljmp(b, fn);
+
 		/* Process phi nodes */
 		for (sb=(Blk*[3]){b->s1, b->s2, 0}; *sb; sb++)
 			for (p=(*sb)->phi; p; p=p->link) {
@@ -750,9 +819,6 @@ i8086_isel(Fn *fn)
 					assert(n+1 < p->narg);
 				fixarg(&p->arg[n], p->cls, 0, fn);
 			}
-
-		/* Process jump instruction */
-		seljmp(b, fn);
 
 		/* Process regular instructions in reverse */
 		for (i = &b->ins[b->nins]; i != b->ins;)

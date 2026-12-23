@@ -1072,59 +1072,250 @@ load32_dxax(Ref r, Fn *fn, FILE *f)
 	}
 }
 
-/* Compare DX:AX against a 32-bit operand by emitting two cmp instructions:
- *   cmp dx, <high(r)>
- *   cmp ax, <low(r)>
- * The caller decides what jcc to insert between them.  For RTmp, treats
- * the high word as 0 (matching load32_dxax's zero-extension).
- *
- * CAddr handling: NASM accepts `seg sym` and `sym+addend` as relocatable
- * immediates for cmp; omf_link supplies both fixups.  Without this, an
- * earlier `bits.i`-only path silently dropped the segment word — `if
- * (kl_var == (long)&g)` would compare against `addend | 0` and either
- * always-true or always-false depending on whether DGROUP happened to be
- * zero. */
-static void
-cmp32_high(Ref r, Fn *fn, FILE *f)
+/* What names word `hi` (0 the low one) of a comparison's operand: a slot, a
+ * constant or a register, whose value has no high word but 0. */
+enum { WSlot, WImm, WReg };
+
+static int
+cmpkind(Ref r, int hi)
 {
-	Con *pc;
-	int64_t val;
-	if (rtype(r) == RSlot)
-		fprintf(f, "\tcmp dx, word [bp%+ld]\n", (long)slot(r, fn) + 2);
-	else if (rtype(r) == RCon) {
-		pc = &fn->con[r.val];
-		if (pc->type == CAddr) {
-			fprintf(f, "\tcmp dx, seg ");
-			fputs(T.assym, f);
-			fputs(str(pc->sym.id), f);
-			fputc('\n', f);
-		} else {
-			val = pc->bits.i;
-			fprintf(f, "\tcmp dx, %d\n", (int)((val >> 16) & 0xFFFF));
-		}
-	} else if (rtype(r) == RTmp)
-		fprintf(f, "\tcmp dx, 0\n");
+	switch (rtype(r)) {
+	case RSlot:
+		return WSlot;
+	case RCon:
+		return WImm;
+	case RTmp:
+		return hi ? WImm : WReg;
+	}
+	die("i8086: a comparison's operand is no slot, constant or register");
 }
 
 static void
-cmp32_low(Ref r, Fn *fn, FILE *f)
+cmpword(Ref r, int hi, Fn *fn, FILE *f)
 {
-	Con *pc;
-	int64_t val;
-	if (rtype(r) == RSlot)
-		fprintf(f, "\tcmp ax, word [bp%+ld]\n", (long)slot(r, fn));
-	else if (rtype(r) == RCon) {
-		pc = &fn->con[r.val];
-		if (pc->type == CAddr) {
-			fprintf(f, "\tcmp ax, ");
-			emitaddr(pc, f);
-			fputc('\n', f);
-		} else {
-			val = pc->bits.i;
-			fprintf(f, "\tcmp ax, %d\n", (int)(val & 0xFFFF));
-		}
-	} else if (rtype(r) == RTmp)
-		fprintf(f, "\tcmp ax, %s\n", rname[r.val]);
+	Con *c;
+
+	switch (rtype(r)) {
+	case RSlot:
+		fprintf(f, "word [bp%+ld]", (long)slot(r, fn) + (hi ? 2 : 0));
+		break;
+	case RTmp:
+		fprintf(f, "%s", hi ? "0" : rname[r.val]);
+		break;
+	case RCon:
+		c = &fn->con[r.val];
+		if (c->type == CAddr) {
+			if (hi) {
+				fprintf(f, "seg ");
+				fputs(T.assym, f);
+				fputs(str(c->sym.id), f);
+			} else
+				emitaddr(c, f);
+		} else
+			fprintf(f, "%d", (int)(c->bits.i >> (hi ? 16 : 0) & 0xFFFF));
+		break;
+	}
+}
+
+/* 1 when `cmp a, b` is no instruction: the 8086 compares no memory with
+ * memory, and nothing on the left that is a constant. */
+static int
+cmpstaged(Ref a, Ref b, int hi)
+{
+	return cmpkind(a, hi) == WImm
+	    || (cmpkind(a, hi) == WSlot && cmpkind(b, hi) == WSlot);
+}
+
+/* `op a, b` on one word, a first moved to the register s unless s is -1.
+ * The mov leaves the flags alone: sbb reads the carry across it. */
+static void
+cmpstep(const char *op, Ref a, Ref b, int hi, int s, Fn *fn, FILE *f)
+{
+	if (s != -1) {
+		fprintf(f, "\tmov %s, ", rname[s]);
+		cmpword(a, hi, fn, f);
+		fprintf(f, "\n\t%s %s, ", op, rname[s]);
+	} else {
+		fprintf(f, "\t%s ", op);
+		cmpword(a, hi, fn, f);
+		fprintf(f, ", ");
+	}
+	cmpword(b, hi, fn, f);
+	fputc('\n', f);
+}
+
+/* The conditional jump for a comparison code, enum CmpI's. */
+static const char *
+jccname(int c)
+{
+	switch (c) {
+	case Cieq:  return "je";
+	case Cine:  return "jne";
+	case Cislt: return "jl";
+	case Cisge: return "jge";
+	case Cisgt: return "jg";
+	case Cisle: return "jle";
+	case Ciult: return "jb";
+	case Ciuge: return "jae";
+	case Ciugt: return "ja";
+	case Ciule: return "jbe";
+	}
+	die("i8086: no conditional jump for comparison %d", c);
+}
+
+static int
+cmpnot(int c)
+{
+	switch (c) {
+	case Cieq:  return Cine;
+	case Cine:  return Cieq;
+	case Cislt: return Cisge;
+	case Cisge: return Cislt;
+	case Cisgt: return Cisle;
+	case Cisle: return Cisgt;
+	case Ciult: return Ciuge;
+	case Ciuge: return Ciult;
+	case Ciugt: return Ciule;
+	case Ciule: return Ciugt;
+	}
+	die("i8086: no opposite of comparison %d", c);
+}
+
+/* An integer comparison.  With no destination (isel.c's seljmp) the flags
+ * are its result, for the jump that ends the block; otherwise it writes 0
+ * or 1.
+ *
+ * A 32-bit order is `cmp` of the low words and `sbb` of the high ones: the
+ * borrow, sign and overflow are those of the whole subtraction.  The zero
+ * flag is not, so selcmp() leaves only < and >= of the 32-bit orders.  A
+ * low word of 0 on the right borrows nothing, and the high words alone
+ * decide.  32-bit equality compares the high words only when the low ones
+ * are equal, and reaches the end with the zero flag right both ways. */
+static void
+emitcmp(Ins *i, uint id, Fn *fn, FILE *f)
+{
+	static const int regs[] = { RAX, RDX, RCX };
+	Ref a, b;
+	Con *c;
+	uint reads, live;
+	int k, cc, s, saved, lo0, zero, order, stlo, sthi, n;
+
+	iscmp(i->op, &k, &cc);
+	a = i->arg[0];
+	b = i->arg[1];
+	order = cc != Cieq && cc != Cine;
+	if (k == Kl && order && cc != Cislt && cc != Cisge
+	 && cc != Ciult && cc != Ciuge)
+		die("i8086: 32-bit comparison %d was not normalised", cc);
+	c = rtype(b) == RCon ? &fn->con[b.val] : 0;
+	if (c && c->type != CBits)
+		c = 0;
+	lo0 = k == Kl && c && (c->bits.i & 0xFFFF) == 0;
+	zero = lo0 && !order && (c->bits.i >> 16 & 0xFFFF) == 0
+	    && rtype(a) == RSlot;
+
+	stlo = !(lo0 && order) && (zero || cmpstaged(a, b, 0));
+	sthi = k == Kl && !zero
+	    && ((order && !lo0) || cmpstaged(a, b, 1));
+	s = -1;
+	saved = 0;
+	reads = live = 0;
+	if (stlo || sthi) {
+		live = g_live;
+		if (isgpr(i->to))
+			live &= ~GPRBIT(i->to.val);
+		for (n = 0; n < 2; n++)
+			if (isgpr(i->arg[n]))
+				reads |= GPRBIT(i->arg[n].val);
+		s = far_scratch(regs, 3, live, reads, &saved, f);
+	}
+
+	if (zero) {
+		fprintf(f, "\tmov %s, ", rname[s]);
+		cmpword(a, 0, fn, f);
+		fprintf(f, "\n\tor %s, ", rname[s]);
+		cmpword(a, 1, fn, f);
+		fputc('\n', f);
+	} else if (k == Kw)
+		cmpstep("cmp", a, b, 0, stlo ? s : -1, fn, f);
+	else if (order) {
+		if (!lo0)
+			cmpstep("cmp", a, b, 0, stlo ? s : -1, fn, f);
+		cmpstep(lo0 ? "cmp" : "sbb", a, b, 1, sthi ? s : -1, fn, f);
+	} else {
+		cmpstep("cmp", a, b, 0, stlo ? s : -1, fn, f);
+		fprintf(f, "\tjne .Lcmp_ne_%u\n", id);
+		cmpstep("cmp", a, b, 1, sthi ? s : -1, fn, f);
+		fprintf(f, ".Lcmp_ne_%u:\n", id);
+	}
+	/* pop leaves the flags alone, and so does each mov below */
+	if (s != -1)
+		restore_reg(s, saved, f);
+	if (req(i->to, R))
+		return;
+
+	fprintf(f, "\tmov ");
+	cmpword(i->to, 0, fn, f);
+	fprintf(f, ", %d\n", cc != Ciult);
+	if (cc == Ciult || cc == Ciuge) {
+		fprintf(f, "\t%s ", cc == Ciult ? "adc" : "sbb");
+		cmpword(i->to, 0, fn, f);
+		fprintf(f, ", 0\n");
+		return;
+	}
+	fprintf(f, "\t%s .Lcmp_done_%u\n\tmov ", jccname(cc), id);
+	cmpword(i->to, 0, fn, f);
+	fprintf(f, ", 0\n.Lcmp_done_%u:\n", id);
+}
+
+/* The instructions after a comparison whose flags the block's jump reads:
+ * spill.c and rega.c can put only 16-bit moves there, which change no flag.
+ * Anything else would jump on the wrong flags, so it ends the compile. */
+static void
+chkflags(Blk *b, Fn *fn)
+{
+	Ins *i;
+	int k, c;
+
+	for (i = &b->ins[b->nins]; i != b->ins;) {
+		i--;
+		if (req(i->to, R) && iscmp(i->op, &k, &c))
+			return;
+		if (i->op == Onop)
+			continue;
+		if (i->op == Oswap && KBASE(i->cls) == 0
+		 && rtype(i->arg[0]) == RTmp && rtype(i->arg[1]) == RTmp)
+			continue;
+		if (i->cls == Kw && (i->op == Ocopy
+		 || (i->op == Oload && rtype(i->arg[0]) == RSlot)))
+			continue;
+		if (i->cls == Kw && i->op == Ostorew
+		 && rtype(i->arg[1]) == RSlot)
+			continue;
+		die("i8086: %s between a comparison and its jump in $%s @%s",
+			optab[i->op].name, fn->name, b->name);
+	}
+	die("i8086: no comparison before the jump of $%s @%s",
+		fn->name, b->name);
+}
+
+/* Jump to b->s1 if the flags say c, else to b->s2. */
+static void
+emitjcc(int c, Blk *b, FILE *f)
+{
+	Blk *s1, *s2;
+
+	s1 = b->s1;
+	s2 = b->s2;
+	if (s1 == b->link) {
+		s1 = b->s2;
+		s2 = b->s1;
+		c = cmpnot(c);
+	}
+	if (s1->name[0])
+		fprintf(f, "\t%s %s\n", jccname(c), s1->name);
+	if (s2 != b->link && s2->name[0])
+		fprintf(f, "\tjmp %s\n", s2->name);
 }
 
 /* Push a Kl operand as `push hi; push lo` so that after the pair the low
@@ -1793,10 +1984,14 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		return;
 	}
 
+	if (INRANGE(i->op, Ocmpw, Ocmpw1) || INRANGE(i->op, Ocmpl, Ocmpl1)) {
+		emitcmp(i, inslbl, fn, f);
+		return;
+	}
+
 	/* Special handling for 32-bit (Kl) operations on 16-bit hardware.
 	 * Ostorel reaches here even though its result class is Kw (void) —
-	 * the data IS 32-bit, so we need the multi-word path.  Same for
-	 * Oc*l comparisons: result is Kw but the args are 32-bit.
+	 * the data IS 32-bit, so we need the multi-word path.
 	 *
 	 * Oaddr is excluded: the address-of (lea) of a fast-local slot is
 	 * a 16-bit offset (high half is implicitly 0 for DS-relative
@@ -1812,7 +2007,6 @@ emitins(Ins *i, Fn *fn, FILE *f)
 	if ((i->cls == Kl && i->op != Oaddr && i->op != Oloadfl
 	     && i->op != Ostosi && i->op != Ostoui) || i->op == Ostorel
 	    || i->op == Ovargp
-	    || INRANGE(i->op, Oceql, Ocultl)
 	    || (i->cls == Ks && (i->op == Oload || i->op == Ocopy))
 	    || i->op == Ostores) {
 		/*
@@ -2820,211 +3014,6 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			if (save_bx) fprintf(f, "\tpop bx\n");
 			if (save_dx) fprintf(f, "\tpop dx\n");
 			if (save_ax) fprintf(f, "\tpop ax\n");
-			}
-			return;
-
-		/* 32-bit comparison operations.
-		 *
-		 * Each emits load32_dxax (clobbers AX/DX) then cmp32_high/low
-		 * (read AX/DX) and finally writes the boolean 0/1 into AX which
-		 * store_ax_to routes to the destination.  rega doesn't model the
-		 * AX/DX clobber, so live tmps in AX/DX across the compare would
-		 * be silently corrupted — wrap each case with kl_save_axdx /
-		 * kl_restore_axdx (skips push/pop for whichever scratch reg IS
-		 * the destination, since the result must remain there). */
-		case Oceql:
-			{
-			AxDxSave s_ceql = kl_save_axdx(i->to, f);
-			load32_dxax(r0, fn, f);
-			cmp32_high(r1, fn, f);
-			fprintf(f, "\tjne .L_ceql_ne_%u\n", inslbl);
-			cmp32_low(r1, fn, f);
-			fprintf(f, "\tjne .L_ceql_ne_%u\n", inslbl);
-			fprintf(f, "\tmov ax, 1\n");
-			fprintf(f, "\tjmp .L_ceql_done_%u\n", inslbl);
-			fprintf(f, ".L_ceql_ne_%u:\n", inslbl);
-			fprintf(f, "\txor ax, ax\n");
-			fprintf(f, ".L_ceql_done_%u:\n", inslbl);
-			store_ax_to(i->to, fn, f);
-			kl_restore_axdx(s_ceql, f);
-			}
-			return;
-
-		case Ocnel:
-			{
-			AxDxSave s_cnel = kl_save_axdx(i->to, f);
-			load32_dxax(r0, fn, f);
-			cmp32_high(r1, fn, f);
-			fprintf(f, "\tjne .L_cnel_ne_%u\n", inslbl);
-			cmp32_low(r1, fn, f);
-			fprintf(f, "\tjne .L_cnel_ne_%u\n", inslbl);
-			fprintf(f, "\txor ax, ax\n");
-			fprintf(f, "\tjmp .L_cnel_done_%u\n", inslbl);
-			fprintf(f, ".L_cnel_ne_%u:\n", inslbl);
-			fprintf(f, "\tmov ax, 1\n");
-			fprintf(f, ".L_cnel_done_%u:\n", inslbl);
-			store_ax_to(i->to, fn, f);
-			kl_restore_axdx(s_cnel, f);
-			}
-			return;
-
-		case Ocsltl:
-			{
-			AxDxSave s_csltl = kl_save_axdx(i->to, f);
-			load32_dxax(r0, fn, f);
-			cmp32_high(r1, fn, f);
-			fprintf(f, "\tjl .L_csltl_true_%u\n", inslbl);
-			fprintf(f, "\tjg .L_csltl_false_%u\n", inslbl);
-			cmp32_low(r1, fn, f);
-			fprintf(f, "\tjb .L_csltl_true_%u\n", inslbl);
-			fprintf(f, ".L_csltl_false_%u:\n", inslbl);
-			fprintf(f, "\txor ax, ax\n");
-			fprintf(f, "\tjmp .L_csltl_done_%u\n", inslbl);
-			fprintf(f, ".L_csltl_true_%u:\n", inslbl);
-			fprintf(f, "\tmov ax, 1\n");
-			fprintf(f, ".L_csltl_done_%u:\n", inslbl);
-			store_ax_to(i->to, fn, f);
-			kl_restore_axdx(s_csltl, f);
-			}
-			return;
-
-		case Ocslel:
-			{
-			AxDxSave s_cslel = kl_save_axdx(i->to, f);
-			load32_dxax(r0, fn, f);
-			cmp32_high(r1, fn, f);
-			fprintf(f, "\tjl .L_cslel_true_%u\n", inslbl);
-			fprintf(f, "\tjg .L_cslel_false_%u\n", inslbl);
-			cmp32_low(r1, fn, f);
-			fprintf(f, "\tjbe .L_cslel_true_%u\n", inslbl);
-			fprintf(f, ".L_cslel_false_%u:\n", inslbl);
-			fprintf(f, "\txor ax, ax\n");
-			fprintf(f, "\tjmp .L_cslel_done_%u\n", inslbl);
-			fprintf(f, ".L_cslel_true_%u:\n", inslbl);
-			fprintf(f, "\tmov ax, 1\n");
-			fprintf(f, ".L_cslel_done_%u:\n", inslbl);
-			store_ax_to(i->to, fn, f);
-			kl_restore_axdx(s_cslel, f);
-			}
-			return;
-
-		case Ocsgtl:
-			{
-			AxDxSave s_csgtl = kl_save_axdx(i->to, f);
-			load32_dxax(r0, fn, f);
-			cmp32_high(r1, fn, f);
-			fprintf(f, "\tjg .L_csgtl_true_%u\n", inslbl);
-			fprintf(f, "\tjl .L_csgtl_false_%u\n", inslbl);
-			cmp32_low(r1, fn, f);
-			fprintf(f, "\tja .L_csgtl_true_%u\n", inslbl);
-			fprintf(f, ".L_csgtl_false_%u:\n", inslbl);
-			fprintf(f, "\txor ax, ax\n");
-			fprintf(f, "\tjmp .L_csgtl_done_%u\n", inslbl);
-			fprintf(f, ".L_csgtl_true_%u:\n", inslbl);
-			fprintf(f, "\tmov ax, 1\n");
-			fprintf(f, ".L_csgtl_done_%u:\n", inslbl);
-			store_ax_to(i->to, fn, f);
-			kl_restore_axdx(s_csgtl, f);
-			}
-			return;
-
-		case Ocsgel:
-			{
-			AxDxSave s_csgel = kl_save_axdx(i->to, f);
-			load32_dxax(r0, fn, f);
-			cmp32_high(r1, fn, f);
-			fprintf(f, "\tjg .L_csgel_true_%u\n", inslbl);
-			fprintf(f, "\tjl .L_csgel_false_%u\n", inslbl);
-			cmp32_low(r1, fn, f);
-			fprintf(f, "\tjae .L_csgel_true_%u\n", inslbl);
-			fprintf(f, ".L_csgel_false_%u:\n", inslbl);
-			fprintf(f, "\txor ax, ax\n");
-			fprintf(f, "\tjmp .L_csgel_done_%u\n", inslbl);
-			fprintf(f, ".L_csgel_true_%u:\n", inslbl);
-			fprintf(f, "\tmov ax, 1\n");
-			fprintf(f, ".L_csgel_done_%u:\n", inslbl);
-			store_ax_to(i->to, fn, f);
-			kl_restore_axdx(s_csgel, f);
-			}
-			return;
-
-		case Ocultl:
-			{
-			AxDxSave s_cultl = kl_save_axdx(i->to, f);
-			load32_dxax(r0, fn, f);
-			cmp32_high(r1, fn, f);
-			fprintf(f, "\tjb .L_cultl_true_%u\n", inslbl);
-			fprintf(f, "\tja .L_cultl_false_%u\n", inslbl);
-			cmp32_low(r1, fn, f);
-			fprintf(f, "\tjb .L_cultl_true_%u\n", inslbl);
-			fprintf(f, ".L_cultl_false_%u:\n", inslbl);
-			fprintf(f, "\txor ax, ax\n");
-			fprintf(f, "\tjmp .L_cultl_done_%u\n", inslbl);
-			fprintf(f, ".L_cultl_true_%u:\n", inslbl);
-			fprintf(f, "\tmov ax, 1\n");
-			fprintf(f, ".L_cultl_done_%u:\n", inslbl);
-			store_ax_to(i->to, fn, f);
-			kl_restore_axdx(s_cultl, f);
-			}
-			return;
-
-		case Oculel:
-			{
-			AxDxSave s_culel = kl_save_axdx(i->to, f);
-			load32_dxax(r0, fn, f);
-			cmp32_high(r1, fn, f);
-			fprintf(f, "\tjb .L_culel_true_%u\n", inslbl);
-			fprintf(f, "\tja .L_culel_false_%u\n", inslbl);
-			cmp32_low(r1, fn, f);
-			fprintf(f, "\tjbe .L_culel_true_%u\n", inslbl);
-			fprintf(f, ".L_culel_false_%u:\n", inslbl);
-			fprintf(f, "\txor ax, ax\n");
-			fprintf(f, "\tjmp .L_culel_done_%u\n", inslbl);
-			fprintf(f, ".L_culel_true_%u:\n", inslbl);
-			fprintf(f, "\tmov ax, 1\n");
-			fprintf(f, ".L_culel_done_%u:\n", inslbl);
-			store_ax_to(i->to, fn, f);
-			kl_restore_axdx(s_culel, f);
-			}
-			return;
-
-		case Ocugtl:
-			{
-			AxDxSave s_cugtl = kl_save_axdx(i->to, f);
-			load32_dxax(r0, fn, f);
-			cmp32_high(r1, fn, f);
-			fprintf(f, "\tja .L_cugtl_true_%u\n", inslbl);
-			fprintf(f, "\tjb .L_cugtl_false_%u\n", inslbl);
-			cmp32_low(r1, fn, f);
-			fprintf(f, "\tja .L_cugtl_true_%u\n", inslbl);
-			fprintf(f, ".L_cugtl_false_%u:\n", inslbl);
-			fprintf(f, "\txor ax, ax\n");
-			fprintf(f, "\tjmp .L_cugtl_done_%u\n", inslbl);
-			fprintf(f, ".L_cugtl_true_%u:\n", inslbl);
-			fprintf(f, "\tmov ax, 1\n");
-			fprintf(f, ".L_cugtl_done_%u:\n", inslbl);
-			store_ax_to(i->to, fn, f);
-			kl_restore_axdx(s_cugtl, f);
-			}
-			return;
-
-		case Ocugel:
-			{
-			AxDxSave s_cugel = kl_save_axdx(i->to, f);
-			load32_dxax(r0, fn, f);
-			cmp32_high(r1, fn, f);
-			fprintf(f, "\tja .L_cugel_true_%u\n", inslbl);
-			fprintf(f, "\tjb .L_cugel_false_%u\n", inslbl);
-			cmp32_low(r1, fn, f);
-			fprintf(f, "\tjae .L_cugel_true_%u\n", inslbl);
-			fprintf(f, ".L_cugel_false_%u:\n", inslbl);
-			fprintf(f, "\txor ax, ax\n");
-			fprintf(f, "\tjmp .L_cugel_done_%u\n", inslbl);
-			fprintf(f, ".L_cugel_true_%u:\n", inslbl);
-			fprintf(f, "\tmov ax, 1\n");
-			fprintf(f, ".L_cugel_done_%u:\n", inslbl);
-			store_ax_to(i->to, fn, f);
-			kl_restore_axdx(s_cugel, f);
 			}
 			return;
 
@@ -4203,104 +4192,6 @@ end_load_block:
 	(void)0;
 	}
 
-	/* 16-bit comparisons (Oc*w): the 386 sequence is `cmp; setcc; movzx`
-	 * but setcc and movzx are 386-only.  Emit an 8086-compatible
-	 * materialize: cmp, then conditional branch over a `mov dst, 0` so
-	 * dst lands as 0 or 1.  Layout:
-	 *
-	 *   mov dst, 1
-	 *   cmp arg0, arg1
-	 *   j<cc> .Ldone_<id>      ; condition true → keep 1
-	 *   mov dst, 0
-	 * .Ldone_<id>:
-	 */
-	if (INRANGE(i->op, Oceqw, Ocultw)) {
-		const char *jcc;
-		switch (i->op) {
-		case Oceqw:  jcc = "je";  break;
-		case Ocnew:  jcc = "jne"; break;
-		case Ocsltw: jcc = "jl";  break;
-		case Ocsgtw: jcc = "jg";  break;
-		case Ocslew: jcc = "jle"; break;
-		case Ocsgew: jcc = "jge"; break;
-		case Ocultw: jcc = "jb";  break;
-		case Ocugtw: jcc = "ja";  break;
-		case Oculew: jcc = "jbe"; break;
-		case Ocugew: jcc = "jae"; break;
-		default: jcc = "jmp"; break;
-		}
-		/* cmp arg0, arg1 first.  We used to materialize dst=1
-		 * before the cmp, but that's incorrect when dst aliases
-		 * arg0 (e.g. both end up in AX) — the `mov dst, 1` would
-		 * clobber arg0 before the comparison reads it.  `mov`
-		 * doesn't modify flags on 8086, so doing cmp first then
-		 * `mov dst, 1` between cmp and jcc is safe.
-		 *
-		 * 8086 has no mem-mem cmp, so when both args are slots
-		 * stage arg0 through AX (save/restore to preserve any
-		 * live value rega assigned to AX).  AX is safe scratch
-		 * because the immediately following `mov dst, 1` either
-		 * targets a slot or a different register (or AX itself,
-		 * in which case the staged value is dead by then). */
-		{
-		int both_mem = (rtype(i->arg[0]) == RSlot
-		             && rtype(i->arg[1]) == RSlot);
-		int save_ax = 0;
-		if (both_mem) {
-			save_ax = save_reg(RAX, f);
-			fprintf(f, "\tmov ax, word [bp%+ld]\n",
-				(long)slot(i->arg[0], fn));
-		}
-		fprintf(f, "\tcmp ");
-		if (both_mem)
-			fprintf(f, "ax");
-		else if (rtype(i->arg[0]) == RTmp)
-			fprintf(f, "%s", rname[i->arg[0].val]);
-		else if (rtype(i->arg[0]) == RSlot)
-			fprintf(f, "word [bp%+ld]", (long)slot(i->arg[0], fn));
-		else if (rtype(i->arg[0]) == RCon) {
-			Con *pc0 = &fn->con[i->arg[0].val];
-			if (pc0->type == CAddr)
-				emitaddr(pc0, f);
-			else
-				fprintf(f, "%"PRIi64, pc0->bits.i);
-		}
-		fprintf(f, ", ");
-		if (rtype(i->arg[1]) == RTmp)
-			fprintf(f, "%s", rname[i->arg[1].val]);
-		else if (rtype(i->arg[1]) == RSlot)
-			fprintf(f, "word [bp%+ld]", (long)slot(i->arg[1], fn));
-		else if (rtype(i->arg[1]) == RCon) {
-			Con *pc1 = &fn->con[i->arg[1].val];
-			if (pc1->type == CAddr)
-				emitaddr(pc1, f);
-			else
-				fprintf(f, "%"PRIi64, pc1->bits.i);
-		}
-		fprintf(f, "\n");
-		if (both_mem)
-			restore_reg(RAX, save_ax, f);
-		}
-		/* Materialize dst = 1 (assume condition true).  No flag impact. */
-		fprintf(f, "\tmov ");
-		if (rtype(i->to) == RTmp)
-			fprintf(f, "%s", rname[i->to.val]);
-		else if (rtype(i->to) == RSlot)
-			fprintf(f, "word [bp%+ld]", (long)slot(i->to, fn));
-		fprintf(f, ", 1\n");
-		/* j<cc> .Ldone — if condition true, dst stays 1 */
-		fprintf(f, "\t%s .Lcmp_done_%u\n", jcc, inslbl);
-		/* Condition false: clear dst to 0 */
-		fprintf(f, "\tmov ");
-		if (rtype(i->to) == RTmp)
-			fprintf(f, "%s", rname[i->to.val]);
-		else if (rtype(i->to) == RSlot)
-			fprintf(f, "word [bp%+ld]", (long)slot(i->to, fn));
-		fprintf(f, ", 0\n");
-		fprintf(f, ".Lcmp_done_%u:\n", inslbl);
-		return;
-	}
-
 	/* Special handling for Osalloc (stack allocation) */
 	if (i->op == Osalloc) {
 		Con *c;
@@ -4882,74 +4773,15 @@ i8086_emitfn(Fn *fn, FILE *f)
 				        rtype(jr), jr.val);
 				fprintf(f, "\ttest ax, ax\n");
 			}
-			if (b->s1->name[0])
-				fprintf(f, "\tjnz %s\n", b->s1->name);
-			if (b->s2 != b->link && b->s2->name[0])
-				fprintf(f, "\tjmp %s\n", b->s2->name);
+			emitjcc(Cine, b, f);
 			break;
 		}
-		/* Conditional jumps based on flags (from comparison) */
-		case Jjfieq:
-			if (b->s1->name[0])
-				fprintf(f, "\tje %s\n", b->s1->name);
-			if (b->s2 != b->link && b->s2->name[0])
-				fprintf(f, "\tjmp %s\n", b->s2->name);
-			break;
-		case Jjfine:
-			if (b->s1->name[0])
-				fprintf(f, "\tjne %s\n", b->s1->name);
-			if (b->s2 != b->link && b->s2->name[0])
-				fprintf(f, "\tjmp %s\n", b->s2->name);
-			break;
-		case Jjfislt:
-			if (b->s1->name[0])
-				fprintf(f, "\tjl %s\n", b->s1->name);
-			if (b->s2 != b->link && b->s2->name[0])
-				fprintf(f, "\tjmp %s\n", b->s2->name);
-			break;
-		case Jjfisgt:
-			if (b->s1->name[0])
-				fprintf(f, "\tjg %s\n", b->s1->name);
-			if (b->s2 != b->link && b->s2->name[0])
-				fprintf(f, "\tjmp %s\n", b->s2->name);
-			break;
-		case Jjfisle:
-			if (b->s1->name[0])
-				fprintf(f, "\tjle %s\n", b->s1->name);
-			if (b->s2 != b->link && b->s2->name[0])
-				fprintf(f, "\tjmp %s\n", b->s2->name);
-			break;
-		case Jjfisge:
-			if (b->s1->name[0])
-				fprintf(f, "\tjge %s\n", b->s1->name);
-			if (b->s2 != b->link && b->s2->name[0])
-				fprintf(f, "\tjmp %s\n", b->s2->name);
-			break;
-		case Jjfiult:
-			if (b->s1->name[0])
-				fprintf(f, "\tjb %s\n", b->s1->name);
-			if (b->s2 != b->link && b->s2->name[0])
-				fprintf(f, "\tjmp %s\n", b->s2->name);
-			break;
-		case Jjfiugt:
-			if (b->s1->name[0])
-				fprintf(f, "\tja %s\n", b->s1->name);
-			if (b->s2 != b->link && b->s2->name[0])
-				fprintf(f, "\tjmp %s\n", b->s2->name);
-			break;
-		case Jjfiule:
-			if (b->s1->name[0])
-				fprintf(f, "\tjbe %s\n", b->s1->name);
-			if (b->s2 != b->link && b->s2->name[0])
-				fprintf(f, "\tjmp %s\n", b->s2->name);
-			break;
-		case Jjfiuge:
-			if (b->s1->name[0])
-				fprintf(f, "\tjae %s\n", b->s1->name);
-			if (b->s2 != b->link && b->s2->name[0])
-				fprintf(f, "\tjmp %s\n", b->s2->name);
-			break;
 		default:
+			if (INRANGE(b->jmp.type, Jjf, Jjf + NCmpI - 1)) {
+				chkflags(b, fn);
+				emitjcc(b->jmp.type - Jjf, b, f);
+				break;
+			}
 			/* Unsupported jump type */
 			die("i8086: unsupported jump type %d at end of @%s",
 			    b->jmp.type, b->name);
