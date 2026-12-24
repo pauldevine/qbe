@@ -309,6 +309,13 @@ pmgen()
 
 	status = alloc(npm * sizeof status[0]);
 	assert(!npm || status[npm-1] == ToMove);
+	/* The code is made backwards, so the moves to slots, which come
+	 * last here, run first.  On the 8086 one may be a call's 32-bit result:
+	 * it names AX and reads DX too, which another move may write. */
+	for (i=0; i<npm; i++)
+		if (T.wordsz != 2 || rtype(pm[i].dst) != RSlot)
+		if (status[i] == ToMove)
+			pmrec(status, i, (int[]){pm[i].cls});
 	for (i=0; i<npm; i++)
 		if (status[i] == ToMove)
 			pmrec(status, i, (int[]){pm[i].cls});
