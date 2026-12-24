@@ -274,7 +274,7 @@ def(Slice sl, bits msk, Blk *b, Ins *i, Loc *il)
 	while (i > b->ins) {
 		--i;
 		if (killsl(i->to, sl)
-		|| (iscall(i->op) && escapes(sl.ref, curf)))
+		|| ((iscall(i->op) || i->op == Oasm) && escapes(sl.ref, curf)))
 			goto Load;
 		/* A volatile access is a barrier: do not resolve a load by
 		 * reading a value across it (a volatile store's value must not

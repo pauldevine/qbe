@@ -1151,6 +1151,29 @@ SSA
 	done
 }
 
+# Compile-time probe for a load after inline asm (load.c): the asm may have
+# written the memory, so the value from before it is not used again.
+run_asm_load_probe() {
+	ssa=/tmp/asm_load.ssa
+	asm=/tmp/asm_load.asm
+	cat > "$ssa" <<'SSA'
+data $flag = { w 0 }
+export function w $line() {
+@start
+	%a =w loadw $flag
+	asm "int 0x28"
+	%b =w loadw $flag
+	%c =w sub %b, %a
+	ret %c
+}
+SSA
+	"$QBE_DIR/qbe" -t i8086 "$ssa" > "$asm" 2>/tmp/asm_load.err \
+		|| { echo "qbe failed:"; cat /tmp/asm_load.err; return 1; }
+	got=$(grep -c '\[_flag\]' "$asm")
+	echo "$got loads" >&2
+	[ "$got" = 2 ]
+}
+
 # Compile-time probe for held values (i8086/peep.c): a pointer in the frame is
 # loaded into ES:BX once for two accesses, a loop's too, and again after a
 # call or a store to it.  QBE_NOPEEP=1 loads it each time.
@@ -2242,6 +2265,8 @@ run "register saves (live ones only)" \
 run "prologue (saves what the body names)" \
 	run_prologue_probe
 
+run "a load after inline asm" \
+	run_asm_load_probe
 run "held values (a pointer loaded once)" \
 	run_held_probe
 
