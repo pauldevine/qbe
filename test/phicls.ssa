@@ -1,0 +1,27 @@
+# two phis of the same arguments and of two classes
+# are two values: the wide one keeps its high half
+
+export
+function l $f(l %p, l %x, w %c) {
+@start
+	jnz %c, @yes, @no
+@yes
+	jmp @end
+@no
+	jmp @end
+@end
+	%w =w phi @yes %x, @no 0
+	%l =l phi @yes %x, @no 0
+	storew %w, %p
+	ret %l
+}
+
+# >>> driver
+# extern long long f(int *, long long, int);
+# int main() {
+#     int i;
+#     if (f(&i, 0x123456789ll, 1) != 0x123456789ll) return 1;
+#     if (i != 0x23456789) return 2;
+#     return f(&i, 0x123456789ll, 0) != 0 || i != 0;
+# }
+# <<<
