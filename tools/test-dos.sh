@@ -578,6 +578,12 @@ RUNTIME_TESTS=(
 	"minic/dos/examples/mul_const_probe.c:minic/dos/tests/mul_const_probe.golden.txt:compact"
 	"minic/dos/examples/mul_const_probe.c:minic/dos/tests/mul_const_probe.golden.txt:large"
 	"minic/dos/examples/mul_const_probe.c:minic/dos/tests/mul_const_probe.golden.txt:huge"
+	# 32-bit values in register pairs (i8086/pair.c)
+	"minic/dos/examples/pair_probe.c:minic/dos/tests/pair_probe.golden.txt:small"
+	"minic/dos/examples/pair_probe.c:minic/dos/tests/pair_probe.golden.txt:medium"
+	"minic/dos/examples/pair_probe.c:minic/dos/tests/pair_probe.golden.txt:compact"
+	"minic/dos/examples/pair_probe.c:minic/dos/tests/pair_probe.golden.txt:large"
+	"minic/dos/examples/pair_probe.c:minic/dos/tests/pair_probe.golden.txt:huge"
 	"minic/dos/examples/es_libstub_probe.c:minic/dos/tests/es_libstub_probe.golden.txt:compact"
 	"minic/dos/examples/es_libstub_probe.c:minic/dos/tests/es_libstub_probe.golden.txt:large"
 	"minic/dos/examples/es_libstub_probe.c:minic/dos/tests/es_libstub_probe.golden.txt:huge"
@@ -1189,7 +1195,7 @@ SSA
 		n() {	# n <fn> <regex>: the matching lines in fn
 			awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -cE "$2"
 		}
-		adds="$(n fold 'add ax,') $(n past '(add|sub) ax,') $(n wrap 'add ax,') $(n keep '(adc|sbb) dx,')"
+		adds="$(n fold 'add [a-ds][xi], [0-9]') $(n past '(add|sub) [a-ds][xi], [0-9]') $(n wrap 'add [a-ds][xi], [0-9]') $(n keep '(add|adc|sub|sbb) [a-ds][xi], [0-9]')"
 		ofs="$(n fold 'es:\[..\+(4|10|12|65535)\]') $(n past 'es:\[..\+8\]') $(n wrap 'es:\[..\+65534\]') $(n keep 'es:\[..\+4\]') $(n keep 'es:\[..\]')"
 		echo "$m: adds $adds, folded $ofs" >&2
 		if [ $m = huge ]; then
@@ -1197,7 +1203,7 @@ SSA
 				|| { echo "the huge model folds an offset" >&2; return 1; }
 			continue
 		fi
-		[ "$adds" = "0 0 0 2" ] || { echo "adds left: $adds, want 0 0 0 2" >&2; return 1; }
+		[ "$adds" = "0 0 0 3" ] || { echo "adds left: $adds, want 0 0 0 3" >&2; return 1; }
 		[ "$ofs" = "4 1 1 0 2" ] || { echo "folded: $ofs, want 4 1 1 0 2" >&2; return 1; }
 	done
 }
@@ -1333,7 +1339,8 @@ SSA
 # Compile-time probe for a 32-bit add or sub in its operand's slot (i8086/emit.c,
 # emitinplace): a constant is added to memory, only the high word when the low
 # one is 0; another slot's words go through one register; a far pointer's add
-# changes its offset alone.
+# changes its offset alone.  By default %s is in registers (i8086/pair.c), and
+# the rest is emitted by addpair.
 run_add_inplace_probe() {
 	ssa=/tmp/add_inplace.ssa
 	asm=/tmp/add_inplace.asm
@@ -1357,9 +1364,14 @@ export function l $f(l %n, l %k, l %g) {
 	ret %x
 }
 SSA
-	want="add [m], ax;adc [m], ax;sub [m], 2;add [m], 65535;adc [m], 0;add [m], 7;"
-	for m in small medium large; do
-		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/add_inplace.err \
+	for m in small medium large small.nopair medium.nopair large.nopair; do
+		want="sub [m], 2;add [m], 65535;adc [m], 0;add [m], 7;"
+		off=
+		case $m in *.nopair)
+			off=QBE_NOPAIR=1
+			want="add [m], ax;adc [m], ax;$want" ;;
+		esac
+		env $off "$QBE_DIR/qbe" -t i8086 -m ${m%.*} "$ssa" > "$asm" 2>/tmp/add_inplace.err \
 			|| { echo "qbe -m $m failed:"; cat /tmp/add_inplace.err; return 1; }
 		got=$(awk '/^loop:/{p=1;next} /^end:/{p=0} p' "$asm" \
 			| sed -nE 's/^\t(add|adc|sub|sbb) (word )?/\1 /p' \
@@ -1425,6 +1437,44 @@ SSA
 	"$QBE_DIR/qbe" -t i8086 -m large "$ssa" > "$asm" 2>/tmp/shift_zero.err \
 		|| { cat /tmp/shift_zero.err; return 1; }
 	! grep -E '^[[:space:]]*(shl|shr|sar) ' "$asm" >&2
+}
+
+# Compile-time probe for 32-bit values in register pairs (i8086/pair.c): a
+# value read through a pointer that was itself read, and a sum of two, touch no
+# slot below BP; QBE_NOPAIR=1 puts them back.
+run_pair_asm_probe() {
+	ssa=/tmp/pair_asm.ssa
+	asm=/tmp/pair_asm.asm
+	cat > "$ssa" <<'SSA'
+export function w $at(l %self, l %i) {
+@start
+	%f =l add %self, 8
+	%p =l loadl %f
+	%q =l add %p, %i
+	%c =w loadub %q
+	ret %c
+}
+export function l $next(l %p, l %q) {
+@start
+	%a =l loadl %p
+	%b =l add %a, 65537
+	storel %b, %p
+	%c =l loadl %q
+	%d =l sub %c, %b
+	ret %d
+}
+SSA
+	for m in compact large; do
+		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/pair_asm.err \
+			|| { echo "qbe -m $m failed:"; cat /tmp/pair_asm.err; return 1; }
+		if grep '\[bp-' "$asm" | grep -v 'lea sp' >&2; then
+			echo "$m: a 32-bit value is in a slot" >&2
+			return 1
+		fi
+		QBE_NOPAIR=1 "$QBE_DIR/qbe" -t i8086 -m $m "$ssa" \
+			| grep '\[bp-' | grep -qv 'lea sp' || {
+			echo "$m: QBE_NOPAIR=1 changes nothing" >&2; return 1; }
+	done
 }
 
 # Compile-time probe for `volatile` on file-scope GLOBALS (§3j extend phase).
@@ -1953,6 +2003,9 @@ run "32-bit multiplies (by a constant)" \
 
 run "shift by 0 (no instruction)" \
 	run_shift_zero_probe
+
+run "32-bit values (in register pairs)" \
+	run_pair_asm_probe
 
 run "stevie.exe size (<= ${STEVIE_BUDGET}B)" \
 	run_stevie_size "$STEVIE_BUDGET"

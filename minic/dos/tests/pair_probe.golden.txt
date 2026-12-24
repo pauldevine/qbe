@@ -1,0 +1,37 @@
+across 0000a345
+across2 ffff0006
+cells2 fffe8006
+base 00017fff
+base 00018000
+base fffd8017
+node 0 3 251 1
+node 1 4 252 2
+node 2 2 252 3
+node 3 3 253 4
+node 4 4 254 0
+node 5 8 0 4
+three 00008001
+four fffd000a
+cell 00008005
+cell 00027ff5
+cell fffe800d
+cell fffd800b
+cell ffff7fff
+cell fffe800d
+cell fffe0010
+cell fffd8013
+count fff90039
+cell 00008004
+cell 0002fff9
+cell 00018006
+cell ffff0011
+cell fffe8010
+cell fffd001d
+cell fffb002d
+cell fff88040
+halves fedc1234
+cell5 eca71358
+back ffffffec
+cell4 fffe7ffc
+copyn 18 pairs of registers
+fib 06197ecb

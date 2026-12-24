@@ -167,6 +167,9 @@ slot(Ref r, Fn *fn)
 	int s;
 
 	s = rsval(r);
+	if (ispair(r))
+		die("i8086: a register pair in $%s where only a slot can be",
+			fn->name);
 	assert(s <= fn->slot);
 	/* Stack grows down, slots are 2 bytes for 16-bit.  The prologue
 	 * pushes BX, SI, DI (3 callee-save words) AFTER `mov bp, sp`, so
@@ -342,21 +345,44 @@ cmp_kl_high(Ins *i, Fn *fn, FILE *f)
 /* Registers live after the instruction being emitted.  The handlers use
  * AX, BX, CX and DX as scratch that rega knows nothing of, so each saves
  * those that hold a value read later, and only those: save_reg() asks
- * g_live, which i8086_emitfn sets from live_fixpoint()'s exact liveness
+ * g_live, which i8086_emitfn sets from i8086_liveregs()'s exact liveness
  * before each emitins().
  *
  * What makes a skipped save safe is that every register read is seen by
- * live_ins().  A handler that reads a register its instruction does not
+ * i8086_liveins().  A handler that reads a register its instruction does not
  * name (DX beside a 32-bit value in AX) must be listed there. */
-#define ISGPR(v)   ((v) >= RAX && (v) <= RDI)
-#define GPRBIT(v)  (1u << ((v) - RAX))
-#define ALLGPR     (GPRBIT(RDI + 1) - 1)
-
 static uint g_live = ALLGPR;  /* live after this instruction */
 static uint *live_in;         /* per-block live-in masks, by b->id */
 static uint live_nblk;        /* capacity of live_in */
 static uint *live_buf;        /* per-instruction live-after masks */
 static uint live_cap;         /* capacity of live_buf */
+
+/* The registers of the words of a pair that `words` names: 1 the low one, 2
+ * the high one. */
+static uint
+pairbits(Ref r, int words)
+{
+	uint b;
+
+	b = 0;
+	if (ispair(r) && words & 1)
+		b |= GPRBIT(pairreg(r, 0));
+	if (ispair(r) && words & 2)
+		b |= GPRBIT(pairreg(r, 1));
+	return b;
+}
+
+static int
+haspair(Ins *i, Fn *fn)
+{
+	int n;
+
+	for (n = 0; n < 2; n++)
+		if (ispair(i->arg[n]) || (rtype(i->arg[n]) == RMem
+		 && ispair(fn->mem[i->arg[n].val].base)))
+			return 1;
+	return ispair(i->to);
+}
 
 static int
 islive(int r)
@@ -385,10 +411,10 @@ restore_reg(int r, int saved, FILE *f)
 }
 
 /* Exact gen/kill transfer for one instruction (backward). */
-static uint
-live_ins(Ins *i, Fn *fn, uint live)
+uint
+i8086_liveins(Ins *i, Fn *fn, uint live)
 {
-	int a;
+	int a, rd[2];
 	Ref r, bse, idx;
 
 	/* selshift's marker: it holds CX busy in rega, and emits nothing */
@@ -399,14 +425,23 @@ live_ins(Ins *i, Fn *fn, uint live)
 		return ALLGPR;
 	if (rtype(i->to) == RTmp && ISGPR(i->to.val))
 		live &= ~GPRBIT(i->to.val);
+	if (ispair(i->to))
+		live &= ~pairbits(i->to, 3);
 	if (iscall(i->op))
 		live &= ~(GPRBIT(RAX) | GPRBIT(RCX) | GPRBIT(RDX));
+	if (haspair(i, fn) && !i8086_pairop(i, fn, rd))
+		die("i8086: a register pair in a %s of $%s",
+			optab[i->op].name, fn->name);
 	for (a = 0; a < 2; a++) {
 		r = i->arg[a];
 		if (rtype(r) == RTmp && ISGPR(r.val))
 			live |= GPRBIT(r.val);
+		else if (ispair(r))
+			live |= pairbits(r, rd[a]);
 		else if (rtype(r) == RMem) {
 			bse = fn->mem[r.val].base;
+			if (ispair(bse))
+				live |= pairbits(bse, rd[a]);
 			idx = fn->mem[r.val].index;
 			if (rtype(bse) == RTmp && ISGPR(bse.val))
 				live |= GPRBIT(bse.val);
@@ -451,8 +486,8 @@ live_ins(Ins *i, Fn *fn, uint live)
  * return passes its value in.  A near return does not say which: selret
  * makes every one a Jret0, and simpljmp then merges them into one block
  * without the CALL that told them apart. */
-static uint
-live_blkout(Blk *b)
+uint
+i8086_liveout(Blk *b)
 {
 	uint out;
 
@@ -478,8 +513,8 @@ live_blkout(Blk *b)
 	return out;
 }
 
-static void
-live_fixpoint(Fn *fn)
+void
+i8086_liveregs(Fn *fn)
 {
 	Blk *b;
 	Ins *i;
@@ -497,9 +532,9 @@ live_fixpoint(Fn *fn)
 		changed = 0;
 		for (n = fn->nblk; n-- > 0;) {
 			b = fn->rpo[n];
-			in = live_blkout(b);
+			in = i8086_liveout(b);
 			for (i = &b->ins[b->nins]; i != b->ins;)
-				in = live_ins(--i, fn, in);
+				in = i8086_liveins(--i, fn, in);
 			if (in != live_in[b->id]) {
 				live_in[b->id] = in;
 				changed = 1;
@@ -520,10 +555,10 @@ live_block(Blk *b, Fn *fn)
 		if (!live_buf)
 			die("emit: out of memory for liveness");
 	}
-	live = live_blkout(b);
+	live = i8086_liveout(b);
 	for (n = b->nins; n-- > 0;) {
 		live_buf[n] = live;
-		live = live_ins(&b->ins[n], fn, live);
+		live = i8086_liveins(&b->ins[n], fn, live);
 	}
 }
 
@@ -569,7 +604,7 @@ kl_restore_axdx(AxDxSave s, FILE *f)
  * §4x Ocmps CX-dest + Ocast AX).  With QBE_EMIT_CHK=1 in the environment,
  * every emitted IR instruction is preceded by a comment
  *     ; CHK <op> to=<dest> live=<regs>
- * carrying the GPRs live after the instruction (live_ins(), the set the
+ * carrying the GPRs live after the instruction (i8086_liveins(), the set the
  * saves themselves ask), and every block terminator by
  * `; CHKT <type> live=<regs>`.
  * tools/check_emit_brackets.py symbolically executes each marked region and
@@ -599,6 +634,9 @@ chk_mark_ins(Ins *i, FILE *f)
 	fprintf(f, "\t; CHK %s cls=%d to=", optab[i->op].name, i->cls);
 	if (rtype(i->to) == RTmp && ISGPR(i->to.val))
 		fputs(rname[i->to.val], f);
+	else if (ispair(i->to))
+		fprintf(f, "%s,%s", rname[pairreg(i->to, 0)],
+			rname[pairreg(i->to, 1)]);
 	else if (rtype(i->to) == RTmp)
 		fputs("R?", f);
 	else if (rtype(i->to) == RSlot)
@@ -750,8 +788,8 @@ isgpr(Ref r)
 	return rtype(r) == RTmp && ISGPR(r.val);
 }
 
-static int
-far_data(void)
+int
+i8086_fardata(void)
 {
 	return T.memmodel == Mcompact || T.memmodel == Mlarge
 	    || T.memmodel == Mhuge;
@@ -769,7 +807,15 @@ far_reads(Ref ptr, Ref val, Fn *fn)
 	u = isgpr(val) ? GPRBIT(val.val) : 0;
 	if (rtype(ptr) == RTmp)
 		u |= GPRBIT(RAX) | GPRBIT(RDX);
-	return u;
+	/* a pointer in a pair is read before the base is written */
+	return u | pairbits(val, 3);
+}
+
+/* the registers that can be a memory operand's base */
+static int
+isbase(int r)
+{
+	return r == RBX || r == RSI || r == RDI;
 }
 
 /* Pick one of the n registers in v as scratch: one not in `live`, or else
@@ -806,13 +852,24 @@ far_open(Ref ptr, uint live, uint reads, Fn *fn, FILE *f)
 		b.off = fn->mem[ptr.val].offset.bits.i;
 		ptr = fn->mem[ptr.val].base;
 	}
-	b.es_saved = !far_data();
+	b.es_saved = !i8086_fardata();
 	if (b.es_saved)
 		fprintf(f, "\tpush es\n");
+	if (ispair(ptr) && isbase(pairreg(ptr, 0))) {
+		b.reg = pairreg(ptr, 0);
+		b.saved = 0;
+		fprintf(f, "\tmov es, %s\n", rname[pairreg(ptr, 1)]);
+		return b;
+	}
 	b.reg = far_scratch(bases, 3, live, reads, &b.saved, f);
 	r = rname[b.reg];
 	switch (rtype(ptr)) {
 	case RSlot:
+		if (ispair(ptr)) {
+			fprintf(f, "\tmov es, %s\n", rname[pairreg(ptr, 1)]);
+			fprintf(f, "\tmov %s, %s\n", r, rname[pairreg(ptr, 0)]);
+			break;
+		}
 		fprintf(f, "\tles %s, [bp%+ld]\n", r, (long)slot(ptr, fn));
 		break;
 	case RCon:
@@ -1071,8 +1128,8 @@ load32_dxax(Ref r, Fn *fn, FILE *f)
 	}
 }
 
-/* What names word `hi` (0 the low one) of a comparison's operand: a slot, a
- * constant or a register, whose value has no high word but 0. */
+/* What names word `hi` (0 the low one) of an operand: a slot, a constant, a
+ * register pair or a register, whose value has no high word but 0. */
 enum { WSlot, WImm, WReg };
 
 static int
@@ -1080,7 +1137,7 @@ cmpkind(Ref r, int hi)
 {
 	switch (rtype(r)) {
 	case RSlot:
-		return WSlot;
+		return ispair(r) ? WReg : WSlot;
 	case RCon:
 		return WImm;
 	case RTmp:
@@ -1096,7 +1153,11 @@ cmpword(Ref r, int hi, Fn *fn, FILE *f)
 
 	switch (rtype(r)) {
 	case RSlot:
-		fprintf(f, "word [bp%+ld]", (long)slot(r, fn) + (hi ? 2 : 0));
+		if (ispair(r))
+			fprintf(f, "%s", rname[pairreg(r, hi)]);
+		else
+			fprintf(f, "word [bp%+ld]",
+				(long)slot(r, fn) + (hi ? 2 : 0));
 		break;
 	case RTmp:
 		fprintf(f, "%s", hi ? "0" : rname[r.val]);
@@ -1799,15 +1860,442 @@ emitswap(Ins *i, Fn *fn, FILE *f)
 		die("i8086: cannot swap these operands in $%s", fn->name);
 }
 
+/* --- Operations on register pairs -----------------------------------------
+ *
+ * emitpair() emits every operation i8086_pairop() (pair.c) lets touch a pair,
+ * for any registers the pairs may have: the operands' and the result's may
+ * overlap.  What pair.c takes for an emitter's scratch is only its estimate
+ * of the cost.  An operand that is no pair is a slot or a constant, and
+ * cmpword() prints a word of any of them.  An operation that does not know
+ * pairs and meets one ends the compile, in i8086_liveins(). */
+
+static const int anyreg[] = { RCX, RAX, RDX, RBX, RSI, RDI };
+
+/* The register of word hi of r, or -1. */
+static int
+wordreg(Ref r, int hi)
+{
+	return ispair(r) ? pairreg(r, hi) : -1;
+}
+
+static void
+movword(Ref to, int ht, Ref from, int hf, Fn *fn, FILE *f)
+{
+	if (wordreg(to, ht) != -1 && wordreg(to, ht) == wordreg(from, hf))
+		return;
+	fprintf(f, "\tmov ");
+	cmpword(to, ht, fn, f);
+	fprintf(f, ", ");
+	cmpword(from, hf, fn, f);
+	fputc('\n', f);
+}
+
+/* `op r, w` with w word hi of b */
+static void
+opword(const char *op, int r, Ref b, int hi, Fn *fn, FILE *f)
+{
+	fprintf(f, "\t%s %s, ", op, rname[r]);
+	cmpword(b, hi, fn, f);
+	fputc('\n', f);
+}
+
+/* to = from */
+static void
+movpair(Ref to, Ref from, Fn *fn, FILE *f)
+{
+	int hi, s, saved;
+
+	if (cmpkind(to, 0) == WSlot && cmpkind(from, 0) == WSlot) {
+		if (req(to, from))
+			return;
+		s = far_scratch(anyreg, 6, g_live, 0, &saved, f);
+		for (hi = 0; hi < 2; hi++) {
+			opword("mov", s, from, hi, fn, f);
+			fprintf(f, "\tmov ");
+			cmpword(to, hi, fn, f);
+			fprintf(f, ", %s\n", rname[s]);
+		}
+		restore_reg(s, saved, f);
+		return;
+	}
+
+	/* the high word first, if the low one is written over it */
+	hi = wordreg(to, 0) != -1 && wordreg(to, 0) == wordreg(from, 1);
+	if (hi && wordreg(to, 1) == wordreg(from, 0)) {
+		fprintf(f, "\txchg %s, %s\n",
+			rname[wordreg(to, 0)], rname[wordreg(to, 1)]);
+		return;
+	}
+	movword(to, hi, from, hi, fn, f);
+	movword(to, !hi, from, !hi, fn, f);
+}
+
+/* The memory an access reads or writes: through a far pointer, or near. */
+typedef struct MemAt {
+	int far;
+	FarBase b;     /* b.reg is -1 for a constant address */
+	Con *sym;
+	const char *seg;
+} MemAt;
+
+static MemAt
+mem_open(Ref ptr, int far, uint live, uint reads, Fn *fn, FILE *f)
+{
+	static const int bases[] = { RBX, RSI, RDI };
+	MemAt m;
+	Con *c;
+	int r;
+
+	memset(&m, 0, sizeof m);
+	m.far = far;
+	if (far) {
+		m.b = far_open(ptr, live, reads, fn, f);
+		return m;
+	}
+	m.seg = near_seg(ptr, fn);
+	m.b.reg = -1;
+	if (rtype(ptr) == RCon) {
+		c = &fn->con[ptr.val];
+		if (c->type == CAddr)
+			m.sym = c;
+		else
+			m.b.off = c->bits.i;
+		return m;
+	}
+	if (rtype(ptr) == RMem) {
+		c = &fn->mem[ptr.val].offset;
+		if (c->type == CBits)
+			m.b.off = c->bits.i;
+		ptr = fn->mem[ptr.val].base;
+	}
+	r = rtype(ptr) == RTmp ? (int)ptr.val : wordreg(ptr, 0);
+	if (r != -1 && isbase(r)) {
+		m.b.reg = r;
+		return m;
+	}
+	m.b.reg = far_scratch(bases, 3, live, reads, &m.b.saved, f);
+	fprintf(f, "\tmov %s, ", rname[m.b.reg]);
+	cmpword(ptr, 0, fn, f);
+	fputc('\n', f);
+	return m;
+}
+
+static void
+mem_close(MemAt m, FILE *f)
+{
+	if (m.far)
+		far_close(m.b, f);
+	else if (m.b.reg != -1)
+		restore_reg(m.b.reg, m.b.saved, f);
+}
+
+/* Print word hi of the access. */
+static void
+memword(MemAt m, int hi, FILE *f)
+{
+	int off;
+
+	if (m.far) {
+		fprintf(f, "word ptr %s", far_at(m.b, 2*hi));
+		return;
+	}
+	if (m.sym) {
+		fprintf(f, "word [");
+		emitaddr(m.sym, f);
+		fprintf(f, hi ? "+2]" : "]");
+		return;
+	}
+	off = (m.b.off + 2*hi) & 0xFFFF;
+	if (m.b.reg == -1)
+		fprintf(f, "word [%s%d]", m.seg, off);
+	else if (off)
+		fprintf(f, "word [%s%s+%d]", m.seg, rname[m.b.reg], off);
+	else
+		fprintf(f, "word [%s%s]", m.seg, rname[m.b.reg]);
+}
+
+static void
+loadpair(Ref to, Ref ptr, int far, Fn *fn, FILE *f)
+{
+	MemAt m;
+	int n, hi, s, saved;
+
+	m = mem_open(ptr, far, g_live & ~pairbits(to, 3), 0, fn, f);
+	if (ispair(to)) {
+		/* the base is written last */
+		hi = pairreg(to, 0) == m.b.reg;
+		for (n = 0; n < 2; n++, hi = !hi) {
+			fprintf(f, "\tmov %s, ", rname[pairreg(to, hi)]);
+			memword(m, hi, f);
+			fputc('\n', f);
+		}
+	} else {
+		s = far_scratch(anyreg, 6, g_live, GPRBIT(m.b.reg), &saved, f);
+		for (hi = 0; hi < 2; hi++) {
+			fprintf(f, "\tmov %s, ", rname[s]);
+			memword(m, hi, f);
+			fprintf(f, "\n\tmov ");
+			cmpword(to, hi, fn, f);
+			fprintf(f, ", %s\n", rname[s]);
+		}
+		restore_reg(s, saved, f);
+	}
+	mem_close(m, f);
+}
+
+static void
+storepair(Ref val, Ref ptr, int far, Fn *fn, FILE *f)
+{
+	MemAt m;
+	int hi, s, saved;
+
+	m = mem_open(ptr, far, g_live, pairbits(val, 3), fn, f);
+	s = -1;
+	saved = 0;
+	if (cmpkind(val, 0) == WSlot)
+		s = far_scratch(anyreg, 6, g_live, GPRBIT(m.b.reg), &saved, f);
+	for (hi = 0; hi < 2; hi++) {
+		if (s != -1) {
+			fprintf(f, "\tmov %s, ", rname[s]);
+			cmpword(val, hi, fn, f);
+			fputc('\n', f);
+		}
+		fprintf(f, "\tmov ");
+		memword(m, hi, f);
+		fprintf(f, ", ");
+		if (s != -1)
+			fprintf(f, "%s", rname[s]);
+		else
+			cmpword(val, hi, fn, f);
+		fputc('\n', f);
+	}
+	if (s != -1)
+		restore_reg(s, saved, f);
+	mem_close(m, f);
+}
+
+/* A 32-bit add or sub, or a far pointer's (addfo, subfo: the low word alone).
+ * Each word is worked out in the result's own register, unless that still
+ * holds a word to be read; then in a scratch register, moved at the end.  mov,
+ * push and pop leave the carry alone. */
+static void
+addpair(Ins *i, Fn *fn, FILE *f)
+{
+	Ref to, a, b, x, y;
+	Con *c;
+	const char *op;
+	uint busy;
+	int sub, fo, hi, carry, isop, d, w, n, k;
+	int s[2], saved[2], late[2];
+
+	to = i->to;
+	a = i->arg[0];
+	b = i->arg[1];
+	sub = i->op == Osub || i->op == Osubfo;
+	fo = i->op == Oaddfo || i->op == Osubfo;
+	c = rtype(b) == RCon && fn->con[b.val].type == CBits
+		? &fn->con[b.val] : 0;
+	busy = pairbits(to, 3) | pairbits(a, 3) | pairbits(b, 3);
+	op = sub ? "sub" : "add";
+	carry = 0;
+	n = 0;
+	late[0] = late[1] = -1;
+	for (hi = 0; hi < 2; hi++) {
+		isop = !(hi && fo) && (carry || !c
+			|| (c->bits.i >> (hi ? 16 : 0) & 0xFFFF) != 0);
+		x = a;
+		y = b;
+		if (isop && !sub && ((ispair(to)
+		  && wordreg(to, hi) == wordreg(y, hi)
+		  && wordreg(to, hi) != wordreg(x, hi))
+		 || (!ispair(to) && (req(to, y) || (!req(to, x)
+		  && cmpkind(x, hi) != WReg))))) {
+			/* add commutes: work in y's place */
+			x = b;
+			y = a;
+		}
+		d = wordreg(to, hi);
+		if (d == -1 && req(to, x)
+		 && (!isop || cmpkind(y, hi) != WSlot)) {
+			/* in memory */
+			if (isop)
+				cmpstep(op, x, y, hi, -1, fn, f);
+		} else if (d == -1 && !isop && cmpkind(x, hi) != WSlot)
+			movword(to, hi, x, hi, fn, f);
+		else {
+			w = d;
+			if (d == -1) {
+				/* in x's register, if it dies here */
+				w = wordreg(x, hi);
+				if (w != -1 && islive(w))
+					w = -1;
+			} else if ((!hi && (d == wordreg(a, 1)
+			   || (!fo && d == wordreg(b, 1))))
+			  || (isop && d == wordreg(y, hi)
+			   && d != wordreg(x, hi)))
+				w = -1;
+			if (w == -1) {
+				if (n > 0 && late[0] == -1)
+					n--;	/* the low word's is free */
+				else {
+					k = far_scratch(anyreg, 6, g_live,
+						busy, &saved[n], f);
+					s[n] = k;
+					busy |= GPRBIT(k);
+				}
+				w = s[n++];
+				if (d != -1)
+					late[hi] = w;
+			}
+			if (w != wordreg(x, hi))
+				opword("mov", w, x, hi, fn, f);
+			if (isop)
+				opword(op, w, y, hi, fn, f);
+			if (d == -1) {
+				fprintf(f, "\tmov ");
+				cmpword(to, hi, fn, f);
+				fprintf(f, ", %s\n", rname[w]);
+			}
+		}
+		if (isop) {
+			op = sub ? "sbb" : "adc";
+			carry = 1;
+		}
+	}
+	for (hi = 0; hi < 2; hi++)
+		if (late[hi] != -1)
+			fprintf(f, "\tmov %s, %s\n",
+				rname[wordreg(to, hi)], rname[late[hi]]);
+	while (n-- > 0)
+		restore_reg(s[n], saved[n], f);
+}
+
+/* The operations are emitted here with no pair among the operands too: a word
+ * at a time through one free register, where the handlers in emitins() take
+ * AX and DX and push what they hold.  Those are left with the operands
+ * i8086_pairop() refuses, a 16-bit register's among them, and with
+ * QBE_NOPAIR.
+ *
+ * Returns 0 for an access of 8 or 16 bits through a pointer in a pair, which
+ * farload() and farstore() emit. */
+static int
+emitpair(Ins *i, Fn *fn, FILE *f)
+{
+	Ref r0, r1;
+	const char *lo;
+	int hi, s, saved;
+
+	r0 = i->arg[0];
+	r1 = i->arg[1];
+	switch (i->op) {
+	case Oswap:
+		if (!haspair(i, fn))
+			return 0;
+		if (!ispair(r0)) {
+			r0 = i->arg[1];
+			r1 = i->arg[0];
+		}
+		for (hi = 0; hi < 2; hi++) {
+			fprintf(f, "\txchg %s, ", rname[pairreg(r0, hi)]);
+			cmpword(r1, hi, fn, f);
+			fputc('\n', f);
+		}
+		return 1;
+	case Ocopy:
+	case Ocast:
+		if (rtype(r0) == RTmp)
+			r0 = PAIR(RAX, RDX);	/* a call's result */
+		movpair(i->to, r0, fn, f);
+		return 1;
+	case Oload:
+		if (rtype(r0) == RSlot && rsval(r0) < fn->arg_slot_top)
+			movpair(i->to, r0, fn, f);
+		else
+			loadpair(i->to, r0, rtype(r0) == RSlot
+				&& i8086_fardata(), fn, f);
+		return 1;
+	case Ostorel:
+	case Ostores:
+		if (rtype(r1) == RSlot && rsval(r1) < fn->arg_slot_top)
+			movpair(r1, r0, fn, f);
+		else
+			storepair(r0, r1, rtype(r1) == RSlot
+				&& i8086_fardata(), fn, f);
+		return 1;
+	case Oloadfl:
+	case Oloadfs:
+		loadpair(i->to, r0, 1, fn, f);
+		return 1;
+	case Ostorefl:
+	case Ostorefs:
+		storepair(r0, r1, 1, fn, f);
+		return 1;
+	case Oadd:
+	case Osub:
+	case Oaddfo:
+	case Osubfo:
+		addpair(i, fn, f);
+		return 1;
+	case Oaddr:
+		saved = 0;
+		s = wordreg(i->to, 0);
+		if (s == -1)
+			s = far_scratch(anyreg, 6, g_live, 0, &saved, f);
+		lo = rname[s];
+		fprintf(f, "\tlea %s, ", lo);
+		emit_memref(r0, fn, f);
+		fputc('\n', f);
+		if (rtype(r0) == RSlot && rsval(r0) >= 0
+		 && rsval(r0) < fn->nsalign4 && fn->salign4
+		 && fn->salign4[rsval(r0)]) {
+			/* A fast-alloc of 4 bytes or more: its address may
+			 * be used as a tagged pointer (MicroPython's
+			 * mp_obj_t), so its low 2 bits are clear.  BP is only
+			 * 2-byte aligned; isel reserved 2 bytes more.  BP is
+			 * fixed in the call, so every address of the slot
+			 * agrees. */
+			fprintf(f, "\tadd %s, 3\n", lo);
+			fprintf(f, "\tand %s, 0xFFFC\n", lo);
+		}
+		if (!ispair(i->to)) {
+			fprintf(f, "\tmov ");
+			cmpword(i->to, 0, fn, f);
+			fprintf(f, ", %s\n", lo);
+		}
+		restore_reg(s, saved, f);
+		/* the address of a stack slot, which is in SS */
+		fprintf(f, "\tmov ");
+		cmpword(i->to, 1, fn, f);
+		fprintf(f, ", %s\n", i8086_fardata() ? "ss" : "0");
+		return 1;
+	case Ofarseg:
+	case Ofaroff:
+		if (!haspair(i, fn))
+			return 0;
+		hi = i->op == Ofarseg;
+		if (rtype(i->to) == RSlot
+		 || (int)i->to.val != pairreg(r0, hi)) {
+			fprintf(f, "\tmov ");
+			cmpword(i->to, 0, fn, f);
+			fprintf(f, ", %s\n", rname[pairreg(r0, hi)]);
+		}
+		return 1;
+	}
+	return 0;
+}
+
 static void
 emitins(Ins *i, Fn *fn, FILE *f)
 {
-	int o;
+	int o, rd[2];
 	char *fmt;
 	Ref r0, r1;
 	char *shiftop;
 
 	inslbl++;
+
+	if (i8086_pairon() && i8086_pairop(i, fn, rd) && emitpair(i, fn, f))
+		return;
 
 	if (i->op == Oswap) {
 		emitswap(i, fn, f);
@@ -2867,7 +3355,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			int slot_src_deref_ld = slot_src_ld
 			                && slot_src_idx_ld >= 0
 			                && slot_src_idx_ld >= fn->arg_slot_top;
-			if (slot_src_deref_ld && far_data()) {
+			if (slot_src_deref_ld && i8086_fardata()) {
 				farload(i->to, r0, 4, fn, f);
 				return;
 			}
@@ -3005,7 +3493,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			int slot_dest_deref = slot_dest
 			                && slot_dest_idx >= 0
 			                && slot_dest_idx >= fn->arg_slot_top;
-			if (slot_dest_deref && far_data()) {
+			if (slot_dest_deref && i8086_fardata()) {
 				farstore(r0, r1, 4, fn, f);
 				return;
 			}
@@ -4650,7 +5138,8 @@ i8086_emitfn(Fn *fn, FILE *f)
 
 	if (chk_on == -1)
 		chk_on = (getenv("QBE_EMIT_CHK") != 0);
-	live_fixpoint(fn);
+	i8086_pair(fn);
+	i8086_liveregs(fn);
 
 	/* Emit memory model header (once per output file) */
 	emit_model_header(f);
@@ -4760,7 +5249,7 @@ i8086_emitfn(Fn *fn, FILE *f)
 				fprintf(f, "\t; CHKT %d live=isr\n", b->jmp.type);
 			} else {
 				fprintf(f, "\t; CHKT %d live=", b->jmp.type);
-				chk_print_live(live_blkout(b), f);
+				chk_print_live(i8086_liveout(b), f);
 				fputc('\n', f);
 			}
 		}
