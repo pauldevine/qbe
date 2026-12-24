@@ -501,7 +501,8 @@ struct Fn {
 	int klslot;        /* i8086: the slots [klslot, klslot+nklslot) hold
 	                    * the 32-bit temps of spill.c's colorklslots,
 	                    * two a value, and nothing else.  i8086/pair.c
-	                    * moves some of them to registers. */
+	                    * moves some of them to registers.  klslot is
+	                    * set without them too: allocs are below it. */
 	int nklslot;
 	int vararg_off;    /* i8086: BP-relative byte offset of the first
 	                    * variadic argument (= just past the named params,

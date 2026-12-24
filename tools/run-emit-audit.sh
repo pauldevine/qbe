@@ -14,8 +14,10 @@ OUT=build/chk-corpus
 mkdir -p "$OUT"
 MODE="${1:-all}"
 
+# The audit is of each emitter alone, so without i8086/peep.c's second reader,
+# which drops a load because of what an earlier one left.
 gen() { # gen <ssa> <model> <tag>
-	QBE_EMIT_CHK=1 ./qbe -t i8086 -m "$2" "$1" > "$OUT/$3.asm" 2>/dev/null \
+	QBE_NOPEEP=1 QBE_EMIT_CHK=1 ./qbe -t i8086 -m "$2" "$1" > "$OUT/$3.asm" 2>/dev/null \
 		|| { echo "audit: qbe failed on $1 ($2)" >&2; rm -f "$OUT/$3.asm"; }
 }
 

@@ -86,6 +86,7 @@ int i8086_pairop(Ins *, Fn *, int[2]);
 
 /* peep.c */
 uint i8086_named(const char *);
+void i8086_held(char *, Fn *);
 
 /* emit.c */
 #define ISGPR(v)   ((v) >= RAX && (v) <= RDI)

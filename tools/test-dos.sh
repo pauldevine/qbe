@@ -1151,6 +1151,79 @@ SSA
 	done
 }
 
+# Compile-time probe for held values (i8086/peep.c): a pointer in the frame is
+# loaded into ES:BX once for two accesses, a loop's too, and again after a
+# call or a store to it.  QBE_NOPEEP=1 loads it each time.
+run_held_probe() {
+	ssa=/tmp/held.ssa
+	asm=/tmp/held.asm
+	cat > "$ssa" <<'SSA'
+export function w $gchar(l %b) {
+@start
+	%p =l add %b, 4
+	%q =l loadl %p
+	%r =l add %b, 8
+	%o =w loadw %r
+	%c =w loadub %q
+	%d =w add %c, %o
+	ret %d
+}
+export function w $walk(l %b, w %n) {
+@start
+@loop
+	%p =l phi @start %b, @loop %q
+	%m =w phi @start %n, @loop %k
+	%s =w phi @start 0, @loop %t
+	%x =w loadw %p
+	%a =l add %p, 2
+	%y =w loadw %a
+	%z =w add %x, %y
+	%t =w add %s, %z
+	%q =l add %p, 4
+	%k =w sub %m, 1
+	jnz %k, @loop, @end
+@end
+	ret %t
+}
+export function w $call(l %b) {
+@start
+	%x =w loadw %b
+	%y =w call $g(w %x)
+	%z =w loadw %b
+	%t =w add %y, %z
+	ret %t
+}
+export function w $step(l %b, w %n) {
+@start
+@loop
+	%p =l phi @start %b, @loop %q
+	%m =w phi @start %n, @loop %k
+	%s =w phi @start 0, @loop %t
+	%x =w loadw %p
+	%e =l extuw %x
+	%q =l add %p, %e
+	%y =w loadw %q
+	%t =w add %s, %y
+	%k =w sub %m, 1
+	jnz %k, @loop, @end
+@end
+	ret %t
+}
+SSA
+	les() {	# les <fn>: how many far pointers it loads
+		awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -c 'les '
+	}
+	for off in -uQBE_NOPEEP QBE_NOPEEP=1; do
+		env $off "$QBE_DIR/qbe" -t i8086 -m large "$ssa" > "$asm" 2>/tmp/held.err \
+			|| { echo "qbe failed:"; cat /tmp/held.err; return 1; }
+		got="$(les gchar) $(les walk) $(les call) $(les step)"
+		want="1 1 2 2"
+		[ $off = QBE_NOPEEP=1 ] && want="2 2 2 2"
+		echo "$off: $got loads" >&2
+		[ "$got" = "$want" ] || { echo "want $want" >&2; return 1; }
+	done
+}
+
 # Compile-time probe for the far accesses (i8086/emit.c, farload/farstore):
 # with far data ES is scratch and nobody saves it, a base register is pushed
 # only when BX, SI and DI are all live, and a constant is stored directly; with
@@ -2168,6 +2241,9 @@ run "register saves (live ones only)" \
 
 run "prologue (saves what the body names)" \
 	run_prologue_probe
+
+run "held values (a pointer loaded once)" \
+	run_held_probe
 
 run "far accesses (ES scratch, a free base)" \
 	run_far_access_probe

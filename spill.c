@@ -329,6 +329,7 @@ colorklslots(Fn *fn)
 		cidx[t] = (t >= Tmp0
 		    && (tmp[t].cls == Kl || tmp[t].cls == Ks)
 		    && tmp[t].slot == -1) ? nc++ : -1;
+	fn->klslot = locs;
 	if (nc == 0) {
 		free(cidx);
 		return;
@@ -428,7 +429,6 @@ colorklslots(Fn *fn)
 		tmp[cand[c]].slot = locs + 2*col[c];
 	slot8 = 2*(maxcolor+1);
 	slot4 = slot8;
-	fn->klslot = locs;
 	fn->nklslot = slot8;
 
 	if (getenv("QBE_SLOT_DBG"))
