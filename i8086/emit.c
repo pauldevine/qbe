@@ -332,6 +332,8 @@ store_ax_to(Ref to, Fn *fn, FILE *f)
  * amd64 the 32-bit write already zero-extends), so the slot's stale high
  * word otherwise survives into the 32-bit value.  `mov` leaves the flags
  * and every register alone. */
+static void cmpword(Ref, int, Fn *, FILE *);
+
 static void
 cmp_kl_high(Ins *i, Fn *fn, FILE *f)
 {
@@ -339,7 +341,9 @@ cmp_kl_high(Ins *i, Fn *fn, FILE *f)
 
 	if (i->cls != Kl || rtype(i->to) != RSlot || !iscmp(i->op, &k, &c))
 		return;
-	fprintf(f, "\tmov word [bp%+ld], 0\n", (long)slot(i->to, fn) + 2);
+	fprintf(f, "\tmov ");
+	cmpword(i->to, 1, fn, f);
+	fprintf(f, ", 0\n");
 }
 
 /* Registers live after the instruction being emitted.  The handlers use
@@ -1254,11 +1258,11 @@ cmpnot(int c)
 static void
 emitcmp(Ins *i, uint id, Fn *fn, FILE *f)
 {
-	static const int regs[] = { RAX, RDX, RCX };
+	static const int regs[] = { RAX, RDX, RCX, RBX, RSI, RDI };
 	Ref a, b;
 	Con *c;
 	uint reads, live;
-	int k, cc, s, saved, lo0, zero, order, stlo, sthi, n;
+	int k, cc, s, saved, lo0, zero, order, stlo, sthi, n, hi;
 
 	iscmp(i->op, &k, &cc);
 	a = i->arg[0];
@@ -1274,23 +1278,38 @@ emitcmp(Ins *i, uint id, Fn *fn, FILE *f)
 	zero = lo0 && !order && (c->bits.i >> 16 & 0xFFFF) == 0
 	    && rtype(a) == RSlot;
 
-	stlo = !(lo0 && order) && (zero || cmpstaged(a, b, 0));
-	sthi = k == Kl && !zero
-	    && ((order && !lo0) || cmpstaged(a, b, 1));
-	s = -1;
-	saved = 0;
-	reads = live = 0;
-	if (stlo || sthi) {
-		live = g_live;
-		if (isgpr(i->to))
-			live &= ~GPRBIT(i->to.val);
+	live = g_live & ~pairbits(i->to, 3);
+	if (isgpr(i->to))
+		live &= ~GPRBIT(i->to.val);
+	reads = pairbits(a, 3) | pairbits(b, 3);
+	for (n = 0; n < 2; n++)
+		if (isgpr(i->arg[n]))
+			reads |= GPRBIT(i->arg[n].val);
+	hi = -1;
+	if (zero && ispair(a)) {
+		/* or one word into the other, if that one dies here; with no
+		 * register to spare, compare each */
 		for (n = 0; n < 2; n++)
-			if (isgpr(i->arg[n]))
-				reads |= GPRBIT(i->arg[n].val);
-		s = far_scratch(regs, 3, live, reads, &saved, f);
+			if (!(live & GPRBIT(pairreg(a, n))))
+				hi = n;
+		if (hi == -1 && !(ALLGPR & ~(live | reads)))
+			zero = 0;
 	}
 
-	if (zero) {
+	stlo = hi == -1 && !(lo0 && order) && (zero || cmpstaged(a, b, 0));
+	sthi = k == Kl && !zero
+	    && ((order && !lo0) || cmpstaged(a, b, 1));
+	if (sthi && ispair(a) && !(live & GPRBIT(pairreg(a, 1))))
+		sthi = 0;	/* sbb may write it */
+	s = -1;
+	saved = 0;
+	if (stlo || sthi)
+		s = far_scratch(regs, 6, live, reads, &saved, f);
+
+	if (hi != -1)
+		fprintf(f, "\tor %s, %s\n", rname[pairreg(a, hi)],
+			rname[pairreg(a, !hi)]);
+	else if (zero) {
 		fprintf(f, "\tmov %s, ", rname[s]);
 		cmpword(a, 0, fn, f);
 		fprintf(f, "\n\tor %s, ", rname[s]);
@@ -1875,6 +1894,8 @@ static const int anyreg[] = { RCX, RAX, RDX, RBX, RSI, RDI };
 static int
 wordreg(Ref r, int hi)
 {
+	if (rtype(r) == RTmp)
+		return hi ? -1 : (int)r.val;
 	return ispair(r) ? pairreg(r, hi) : -1;
 }
 
@@ -2074,43 +2095,71 @@ storepair(Ref val, Ref ptr, int far, Fn *fn, FILE *f)
 	mem_close(m, f);
 }
 
-/* A 32-bit add or sub, or a far pointer's (addfo, subfo: the low word alone).
- * Each word is worked out in the result's own register, unless that still
- * holds a word to be read; then in a scratch register, moved at the end.  mov,
- * push and pop leave the carry alone. */
+/* An operation done a word at a time: add, sub, a far pointer's (addfo, subfo:
+ * the low word alone), and, or, xor.  Each word is worked out in the result's
+ * own register, unless that still holds a word to be read; then in a scratch
+ * register, moved at the end.  mov, push and pop leave the carry alone. */
 static void
-addpair(Ins *i, Fn *fn, FILE *f)
+binpair(Ins *i, Fn *fn, FILE *f)
 {
 	Ref to, a, b, x, y;
 	Con *c;
 	const char *op;
 	uint busy;
-	int sub, fo, hi, carry, isop, d, w, n, k;
-	int s[2], saved[2], late[2];
+	int sub, fo, hi, carries, carry, isop, d, w, n, k, v, first;
+	int s[2], saved[2], late[2], clash[2], rd[2];
 
+	i8086_pairop(i, fn, rd);
 	to = i->to;
 	a = i->arg[0];
 	b = i->arg[1];
 	sub = i->op == Osub || i->op == Osubfo;
 	fo = i->op == Oaddfo || i->op == Osubfo;
+	carries = sub || fo || i->op == Oadd;
+	if (rtype(a) == RCon && !sub && !fo) {
+		a = i->arg[1];
+		b = i->arg[0];
+		n = rd[0];
+		rd[0] = rd[1];
+		rd[1] = n;
+	}
 	c = rtype(b) == RCon && fn->con[b.val].type == CBits
 		? &fn->con[b.val] : 0;
 	busy = pairbits(to, 3) | pairbits(a, 3) | pairbits(b, 3);
-	op = sub ? "sub" : "add";
+	op = sub ? "sub" : carries ? "add" : optab[i->op].name;
+
+	/* whether writing a word loses the other one of an operand */
+	for (hi = 0; hi < 2; hi++) {
+		d = wordreg(to, hi);
+		clash[hi] = d != -1
+			&& ((rd[0] & 2 >> hi && d == wordreg(a, !hi))
+			 || (rd[1] & 2 >> hi && d == wordreg(b, !hi)));
+	}
+	first = !carries && clash[0] && !clash[1];
+
 	carry = 0;
 	n = 0;
 	late[0] = late[1] = -1;
-	for (hi = 0; hi < 2; hi++) {
-		isop = !(hi && fo) && (carry || !c
-			|| (c->bits.i >> (hi ? 16 : 0) & 0xFFFF) != 0);
+	for (k = 0; k < 2; k++) {
+		hi = k ^ first;
 		x = a;
 		y = b;
+		isop = !(hi && fo);
+		v = c ? c->bits.i >> (hi ? 16 : 0) & 0xFFFF : -1;
+		if (carries)
+			isop &= carry || v != 0;
+		else if (v == 0 || (v == 0xFFFF && i->op != Oxor)) {
+			/* the operand as it is, or the constant */
+			isop = 0;
+			if ((v == 0) == (i->op == Oand))
+				x = b;
+		}
 		if (isop && !sub && ((ispair(to)
 		  && wordreg(to, hi) == wordreg(y, hi)
 		  && wordreg(to, hi) != wordreg(x, hi))
 		 || (!ispair(to) && (req(to, y) || (!req(to, x)
 		  && cmpkind(x, hi) != WReg))))) {
-			/* add commutes: work in y's place */
+			/* these commute: work in y's place */
 			x = b;
 			y = a;
 		}
@@ -2129,19 +2178,17 @@ addpair(Ins *i, Fn *fn, FILE *f)
 				w = wordreg(x, hi);
 				if (w != -1 && islive(w))
 					w = -1;
-			} else if ((!hi && (d == wordreg(a, 1)
-			   || (!fo && d == wordreg(b, 1))))
+			} else if ((k == 0 && clash[hi])
 			  || (isop && d == wordreg(y, hi)
 			   && d != wordreg(x, hi)))
 				w = -1;
 			if (w == -1) {
-				if (n > 0 && late[0] == -1)
-					n--;	/* the low word's is free */
+				if (n > 0 && late[!hi] == -1)
+					n--;	/* the other word's is free */
 				else {
-					k = far_scratch(anyreg, 6, g_live,
+					s[n] = far_scratch(anyreg, 6, g_live,
 						busy, &saved[n], f);
-					s[n] = k;
-					busy |= GPRBIT(k);
+					busy |= GPRBIT(s[n]);
 				}
 				w = s[n++];
 				if (d != -1)
@@ -2157,7 +2204,7 @@ addpair(Ins *i, Fn *fn, FILE *f)
 				fprintf(f, ", %s\n", rname[w]);
 			}
 		}
-		if (isop) {
+		if (carries && isop) {
 			op = sub ? "sbb" : "adc";
 			carry = 1;
 		}
@@ -2170,14 +2217,422 @@ addpair(Ins *i, Fn *fn, FILE *f)
 		restore_reg(s[n], saved[n], f);
 }
 
+static void
+zeroword(Ref to, int hi, Fn *fn, FILE *f)
+{
+	int r;
+
+	r = wordreg(to, hi);
+	if (r != -1)
+		fprintf(f, "\txor %s, %s\n", rname[r], rname[r]);
+	else {
+		fprintf(f, "\tmov ");
+		cmpword(to, hi, fn, f);
+		fprintf(f, ", 0\n");
+	}
+}
+
+/* r = its sign, 0 or -1 */
+static void
+signreg(int r, FILE *f)
+{
+	fprintf(f, "\tshl %s, 1\n\tsbb %s, %s\n", rname[r], rname[r], rname[r]);
+}
+
+/* extsw, extuw: 16 bits to 32.  The high word is made of the low one, so the
+ * operand's register may be the high word's. */
+static void
+extpair(Ins *i, Fn *fn, FILE *f)
+{
+	Ref to, a;
+	int s, r, saved;
+
+	to = i->to;
+	a = i->arg[0];
+	r = wordreg(a, 0);
+	if (ispair(to)) {
+		movword(to, 0, a, 0, fn, f);
+		if (i->op == Oextuw)
+			zeroword(to, 1, fn, f);
+		else if (pairreg(to, 0) == RAX && pairreg(to, 1) == RDX)
+			fprintf(f, "\tcwd\n");
+		else {
+			movword(to, 1, to, 0, fn, f);
+			signreg(pairreg(to, 1), f);
+		}
+		return;
+	}
+	if (i->op == Oextuw && cmpkind(a, 0) != WSlot) {
+		movword(to, 0, a, 0, fn, f);
+		zeroword(to, 1, fn, f);
+		return;
+	}
+	if (i->op == Oextsw && !islive(RAX) && !islive(RDX)) {
+		if (r != RAX)
+			opword("mov", RAX, a, 0, fn, f);
+		fprintf(f, "\tcwd\n");
+		movpair(to, PAIR(RAX, RDX), fn, f);
+		return;
+	}
+	saved = 0;
+	s = r;
+	if (r == -1 || islive(r)) {
+		s = far_scratch(anyreg, 6, g_live, r == -1 ? 0 : GPRBIT(r),
+			&saved, f);
+		opword("mov", s, a, 0, fn, f);
+	}
+	movword(to, 0, TMP(s), 0, fn, f);
+	if (i->op == Oextuw)
+		zeroword(to, 1, fn, f);
+	else {
+		signreg(s, f);
+		movword(to, 1, TMP(s), 0, fn, f);
+	}
+	restore_reg(s, saved, f);
+}
+
+/* Registers taken as scratch, given back in the opposite order. */
+typedef struct Taken {
+	int n;
+	int reg[6];
+	int saved[6];
+} Taken;
+
+static int
+take(Taken *t, const int *v, int n, uint live, uint reads, FILE *f)
+{
+	int r;
+
+	r = far_scratch(v, n, live, reads, &t->saved[t->n], f);
+	t->reg[t->n++] = r;
+	return r;
+}
+
+static void
+giveback(Taken *t, FILE *f)
+{
+	while (t->n-- > 0)
+		restore_reg(t->reg[t->n], t->saved[t->n], f);
+}
+
+/* Two registers to work out `to` in from a, none of them in avoid: the
+ * result's own, a's if they die here, or scratch. */
+static Ref
+workpair(Ref to, Ref a, uint avoid, Taken *t, FILE *f)
+{
+	uint reads;
+	int hi, w[2];
+
+	reads = pairbits(to, 3) | pairbits(a, 3) | avoid;
+	for (hi = 0; hi < 2; hi++) {
+		w[hi] = ispair(to) ? pairreg(to, hi) : wordreg(a, hi);
+		if (w[hi] == -1 || avoid & GPRBIT(w[hi])
+		 || (!ispair(to) && islive(w[hi]))) {
+			w[hi] = take(t, anyreg, 6, g_live, reads, f);
+			reads |= GPRBIT(w[hi]);
+		}
+	}
+	return PAIR(w[0], w[1]);
+}
+
+static const char *const lobyte[] = { "al", "cl", "dl", "bl" };
+static const char *const hibyte[] = { "ah", "ch", "dh", "bh" };
+
+/* Shift the 16-bit register w by n, 0 to 15.  CX is saved if it is in live. */
+static void
+shiftword(int op, int w, int n, uint live, FILE *f)
+{
+	const char *l, *h;
+	int cx;
+
+	if (n >= 8 && w <= RBX && (op != Osar || w == RAX)) {
+		l = lobyte[w-RAX];
+		h = hibyte[w-RAX];
+		if (op == Oshl)
+			fprintf(f, "\tmov %s, %s\n\txor %s, %s\n", h, l, l, l);
+		else if (op == Oshr)
+			fprintf(f, "\tmov %s, %s\n\txor %s, %s\n", l, h, h, h);
+		else
+			fprintf(f, "\tmov al, ah\n\tcbw\n");
+		n -= 8;
+	}
+	if (n <= 8 || w == RCX) {
+		while (n-- > 0)
+			fprintf(f, "\t%s %s, 1\n", optab[op].name, rname[w]);
+		return;
+	}
+	cx = (live & GPRBIT(RCX)) != 0;
+	if (cx)
+		fprintf(f, "\tpush cx\n");
+	fprintf(f, "\tmov cl, %d\n\t%s %s, cl\n", n, optab[op].name, rname[w]);
+	restore_reg(RCX, cx, f);
+}
+
+/* Shift a pair, or a slot, by one. */
+static void
+shiftone(int op, Ref w, Fn *fn, FILE *f)
+{
+	int left;
+
+	left = op == Oshl;
+	fprintf(f, "\t%s ", optab[op].name);
+	cmpword(w, !left, fn, f);
+	fprintf(f, ", 1\n\t%s ", left ? "rcl" : "rcr");
+	cmpword(w, left, fn, f);
+	fprintf(f, ", 1\n");
+}
+
+/* A shift by 16 or more: one word of the operand makes one of the result, and
+ * the other is 0 or the sign. */
+static void
+shiftfar(Ins *i, int n, Fn *fn, FILE *f)
+{
+	Ref to, a;
+	Taken t;
+	int from, w;
+
+	to = i->to;
+	a = i->arg[0];
+	from = i->op != Oshl;	/* the word read; the other is written */
+	n -= 16;
+	if (n > 15) {
+		if (i->op != Osar) {
+			zeroword(to, 0, fn, f);
+			zeroword(to, 1, fn, f);
+			return;
+		}
+		n = 15;
+	}
+	if (n == 0 && i->op != Osar && !ispair(to)
+	 && cmpkind(a, from) != WSlot) {
+		movword(to, !from, a, from, fn, f);
+		zeroword(to, from, fn, f);
+		return;
+	}
+	t.n = 0;
+	w = ispair(to) ? pairreg(to, !from) : wordreg(a, from);
+	if (w == -1 || (!ispair(to) && islive(w)))
+		w = take(&t, anyreg, 6, g_live,
+			pairbits(to, 3) | pairbits(a, 3), f);
+	if (w != wordreg(a, from))
+		opword("mov", w, a, from, fn, f);
+	shiftword(i->op, w, n, g_live & ~pairbits(to, 3), f);
+	if (!ispair(to))
+		movword(to, !from, TMP(w), 0, fn, f);
+	if (i->op != Osar)
+		zeroword(to, from, fn, f);
+	else if (!ispair(to)) {
+		signreg(w, f);
+		movword(to, 1, TMP(w), 0, fn, f);
+	} else if (w == RAX && pairreg(to, 1) == RDX)
+		fprintf(f, "\tcwd\n");
+	else {
+		movword(to, 1, to, 0, fn, f);
+		signreg(pairreg(to, 1), f);
+	}
+	giveback(&t, f);
+}
+
+/* w >>= 8 or w <<= 8, with every word in a register that has halves */
+static void
+shiftbyte(int op, Ref w, FILE *f)
+{
+	const char *b[4];	/* from the lowest */
+	int n;
+
+	for (n = 0; n < 2; n++) {
+		b[2*n] = lobyte[pairreg(w, n) - RAX];
+		b[2*n+1] = hibyte[pairreg(w, n) - RAX];
+	}
+	if (op == Oshl) {
+		for (n = 3; n > 0; n--)
+			fprintf(f, "\tmov %s, %s\n", b[n], b[n-1]);
+		fprintf(f, "\txor %s, %s\n", b[0], b[0]);
+		return;
+	}
+	for (n = 0; n < 3; n++)
+		fprintf(f, "\tmov %s, %s\n", b[n], b[n+1]);
+	if (op == Osar)
+		fprintf(f, "\tshl %s, 1\n\tsbb %s, %s\n", b[3], b[3], b[3]);
+	else
+		fprintf(f, "\txor %s, %s\n", b[3], b[3]);
+}
+
+/* shl, shr, sar by a constant or by CX, a bit at a time but for whole bytes
+ * and words.  More than four bits are a loop. */
+static void
+shiftpair(Ins *i, Fn *fn, FILE *f)
+{
+	Ref to, a, w;
+	Taken t;
+	uint live;
+	int n, cx, loop;
+
+	to = i->to;
+	a = i->arg[0];
+	live = g_live & ~pairbits(to, 3);
+	n = -1;
+	if (rtype(i->arg[1]) == RCon) {
+		n = (int)fn->con[i->arg[1].val].bits.i;
+		if (n <= 0) {
+			movpair(to, a, fn, f);
+			return;
+		}
+		if (n >= 16) {
+			shiftfar(i, n, fn, f);
+			return;
+		}
+		if (n == 1 && !ispair(to) && req(to, a)) {
+			shiftone(i->op, to, fn, f);
+			return;
+		}
+	}
+	t.n = 0;
+	loop = n == -1 || (n > 4 && n < 8) || n > 12;
+	w = workpair(to, a, loop ? GPRBIT(RCX) : 0, &t, f);
+	movpair(w, a, fn, f);
+	if (n >= 8 && pairreg(w, 0) <= RBX && pairreg(w, 1) <= RBX) {
+		shiftbyte(i->op, w, f);
+		n -= 8;
+	}
+	loop = n == -1 || (n > 4 && !(pairbits(w, 3) & GPRBIT(RCX)));
+	if (loop) {
+		cx = (live & GPRBIT(RCX)) != 0;
+		if (cx)
+			fprintf(f, "\tpush cx\n");
+		if (n == -1)
+			fprintf(f, "\tjcxz .L_sh32_done_%u\n", inslbl);
+		else
+			fprintf(f, "\tmov cx, %d\n", n);
+		fprintf(f, ".L_sh32_%u:\n", inslbl);
+		shiftone(i->op, w, fn, f);
+		fprintf(f, "\tloop .L_sh32_%u\n", inslbl);
+		if (n == -1)
+			fprintf(f, ".L_sh32_done_%u:\n", inslbl);
+		restore_reg(RCX, cx, f);
+	} else
+		while (n-- > 0)
+			shiftone(i->op, w, fn, f);
+	movpair(to, w, fn, f);
+	giveback(&t, f);
+}
+
+/* One word of an operand. */
+typedef struct Word {
+	Ref r;
+	int hi;
+} Word;
+
+/* DX:AX = x * y.  Only x may be in AX or DX, and DX is free. */
+static void
+mulword(Word x, Word y, Fn *fn, FILE *f)
+{
+	Word z;
+
+	if (cmpkind(y.r, y.hi) == WImm || wordreg(x.r, x.hi) == RAX) {
+		/* mul takes no constant */
+		z = x;
+		x = y;
+		y = z;
+	}
+	if (wordreg(y.r, y.hi) == RAX) {
+		if (cmpkind(x.r, x.hi) == WImm) {
+			opword("mov", RDX, x.r, x.hi, fn, f);
+			x = (Word){TMP(RDX), 0};
+		}
+		y = x;
+	} else
+		opword("mov", RAX, x.r, x.hi, fn, f);
+	fprintf(f, "\tmul ");
+	cmpword(y.r, y.hi, fn, f);
+	fputc('\n', f);
+}
+
+/* The low 32 bits of a product, of three 16-bit ones:
+ *	a.lo*b.lo + ((a.hi*b.lo + a.lo*b.hi) << 16)
+ * and two if b is a constant whose high word is 0 (an element's size).  mul
+ * works in DX:AX, so a word there that is read after the first one moves out.
+ * At most four words are read, a.hi by the first mul alone, so CX, BX, SI and
+ * DI have room for the others and for the sum. */
+static void
+mulpair(Ins *i, Fn *fn, FILE *f)
+{
+	static const int regs[] = { RCX, RBX, RSI, RDI };
+	Ref to, a, b;
+	Word al, ah, bl, bh, *v[3];
+	Taken t;
+	uint live, reads;
+	int n, m, r, s, two, was[3];
+
+	to = i->to;
+	a = i->arg[0];
+	b = i->arg[1];
+	if (rtype(a) == RCon) {
+		a = i->arg[1];
+		b = i->arg[0];
+	}
+	two = rtype(b) == RCon
+	   && (fn->con[b.val].bits.i >> 16 & 0xFFFF) == 0;
+	al = (Word){a, 0};
+	ah = (Word){a, 1};
+	bl = (Word){b, 0};
+	bh = (Word){b, 1};
+	live = g_live & ~pairbits(to, 3);
+	reads = pairbits(a, 3) | pairbits(b, 3);
+	t.n = 0;
+	for (r = RAX; r <= RDX; r += RDX-RAX)
+		if (live & GPRBIT(r)) {
+			fprintf(f, "\tpush %s\n", rname[r]);
+			t.reg[t.n] = r;
+			t.saved[t.n++] = 1;
+		}
+
+	v[0] = &al;
+	v[1] = &bl;
+	v[2] = &bh;
+	for (n = 0; n < 3; n++) {
+		was[n] = r = wordreg(v[n]->r, v[n]->hi);
+		if (r != RAX && r != RDX)
+			continue;
+		for (m = 0; m < n; m++)
+			if (was[m] == r)
+				break;
+		if (m < n) {
+			*v[n] = *v[m];
+			continue;
+		}
+		s = take(&t, regs, 4, live, reads, f);
+		reads |= GPRBIT(s);
+		fprintf(f, "\tmov %s, %s\n", rname[s], rname[r]);
+		*v[n] = (Word){TMP(s), 0};
+	}
+
+	mulword(ah, bl, fn, f);
+	reads = 0;
+	for (n = 0; n < 3; n++)
+		if ((r = wordreg(v[n]->r, v[n]->hi)) != -1)
+			reads |= GPRBIT(r);
+	s = take(&t, regs, 4, live, reads, f);
+	fprintf(f, "\tmov %s, ax\n", rname[s]);
+	if (!two) {
+		mulword(al, bh, fn, f);
+		fprintf(f, "\tadd %s, ax\n", rname[s]);
+	}
+	mulword(al, bl, fn, f);
+	fprintf(f, "\tadd dx, %s\n", rname[s]);
+	movpair(to, PAIR(RAX, RDX), fn, f);
+	giveback(&t, f);
+}
+
 /* The operations are emitted here with no pair among the operands too: a word
  * at a time through one free register, where the handlers in emitins() take
  * AX and DX and push what they hold.  Those are left with the operands
  * i8086_pairop() refuses, a 16-bit register's among them, and with
  * QBE_NOPAIR.
  *
- * Returns 0 for an access of 8 or 16 bits through a pointer in a pair, which
- * farload() and farstore() emit. */
+ * Returns 0 for what other handlers emit, pairs and all: a comparison
+ * (emitcmp()), and an access of 8 or 16 bits through a pointer in a pair
+ * (farload() and farstore()). */
 static int
 emitpair(Ins *i, Fn *fn, FILE *f)
 {
@@ -2234,7 +2689,22 @@ emitpair(Ins *i, Fn *fn, FILE *f)
 	case Osub:
 	case Oaddfo:
 	case Osubfo:
-		addpair(i, fn, f);
+	case Oand:
+	case Oor:
+	case Oxor:
+		binpair(i, fn, f);
+		return 1;
+	case Oextsw:
+	case Oextuw:
+		extpair(i, fn, f);
+		return 1;
+	case Oshl:
+	case Oshr:
+	case Osar:
+		shiftpair(i, fn, f);
+		return 1;
+	case Omul:
+		mulpair(i, fn, f);
 		return 1;
 	case Oaddr:
 		saved = 0;
