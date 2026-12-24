@@ -6,43 +6,43 @@
 
 Test 1: PSP Structure
 ---------------------
-  PSP segment:       0192
+  PSP segment:       XXXX
   INT 20h at PSP:0:  20CD (correct)
   Memory paragraphs: 9FFF (639 KB)
-  Environment seg:   0188
+  Environment seg:   XXXX
   PASS: PSP structure valid
 
 Test 2: Segment Layout
 ----------------------
-  Code segment (CS): 01A2
-  Data segment (DS): 0EAF
-  Stack segment(SS): 0EAF
-  Extra segment(ES): 0EAF
+  Code segment (CS): XXXX
+  Data segment (DS): XXXX
+  Stack segment(SS): XXXX
+  Extra segment(ES): XXXX
   Model: Medium (CS != DS, DS == SS)
   PASS: Segment layout valid
 
 Test 3: Stack Information
 -------------------------
-  Stack segment:     0EAF
-  Stack pointer:     558C
+  Stack segment:     XXXX
+  Stack pointer:     XXXX
   Stack top:         ~FFFE
-  Stack used:        43634 bytes
-  Stack remaining:   21900 bytes
+  Stack used:        N bytes
+  Stack remaining:   N bytes
   PASS: Adequate stack space
 
 Test 4: Heap Information
 ------------------------
-  Heap start:        15E4
-  malloc(100):       0x1980 (OK)
+  Heap start:        XXXX
+  malloc(100):       0xXXXX (OK)
   Heap available:    ~4096 bytes
   PASS: Heap functional
 
 Test 5: Heap/Stack Separation
 -----------------------------
-  Heap allocation:   25E8
-  Heap end (approx): 29E8
-  Stack pointer:     557C
-  Gap:               11156 bytes
+  Heap allocation:   XXXX
+  Heap end (approx): XXXX
+  Stack pointer:     XXXX
+  Gap:               N bytes
   PASS: Heap and stack separated
 
 Test 6: Conventional Memory
