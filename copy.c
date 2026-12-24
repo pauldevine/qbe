@@ -130,6 +130,20 @@ min(int v1, int v2)
 	return v1 < v2 ? v1 : v2;
 }
 
+/* the phis dwl() marked, and what their marks were */
+typedef struct Mark Mark;
+
+struct Mark {
+	Phi *phi;
+	int visit;
+};
+
+static Mark *marks;
+static uint nmark;
+
+/* a phi's mark assumes that it is narrow, for
+ * the phis that depend on it; so do the marks
+ * set after it */
 static int
 dwl(Fn *fn, Ref r, int w)
 {
@@ -160,6 +174,8 @@ dwl(Fn *fn, Ref r, int w)
 		assert(p);
 		if (p->visit && p->visit <= w)
 			return 1;
+		vgrow(&marks, ++nmark);
+		marks[nmark-1] = (Mark){p, p->visit};
 		p->visit = w;
 		for (n=0; n<p->narg; n++)
 			if (!dwl(fn, p->arg[n], w))
@@ -187,10 +203,15 @@ dwl(Fn *fn, Ref r, int w)
 	if (iscmp(i->op, &x, &x))
 		return w >= 1;
 	if (i->op == Oand) {
-		if (dwl(fn, i->arg[0], w)
-		|| dwl(fn, i->arg[1], w))
+		n = nmark;
+		if (dwl(fn, i->arg[0], w))
 			return 1;
-		return 0;
+		/* the assumptions were wrong */
+		while (nmark > n) {
+			nmark--;
+			marks[nmark].phi->visit = marks[nmark].visit;
+		}
+		return dwl(fn, i->arg[1], w);
 	}
 	if (i->op == Oor || i->op == Oxor) {
 		if (dwl(fn, i->arg[0], w)
@@ -212,6 +233,9 @@ dwl(Fn *fn, Ref r, int w)
 static int
 defwidthle(Fn *fn, Ref r, int w)
 {
+	if (!marks)
+		marks = vnew(0, sizeof marks[0], PHeap);
+	nmark = 0;
 	return visit(fn, r, w, dwl);
 }
 

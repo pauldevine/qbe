@@ -1,0 +1,28 @@
+# the mask of %i is no copy: that %v1 & 3 is narrow
+# says nothing of %v1, which the other edge brings
+
+export
+function w $f(w %x, w %n, w %m) {
+@start
+	%v =w and %x, 4660
+	jnz %n, @a, @b
+@a
+	jmp @b
+@b
+	%v1 =w phi @start %x, @a %v
+	jnz %m, @c, @d
+@c
+	%v3 =w and %v1, 3
+@d
+	%v2 =w phi @c %v3, @b %v1
+	%i =w and %v2, 31
+	ret %i
+}
+
+# >>> driver
+# extern int f(int, int, int);
+# int main() {
+#     if (f(0x1234, 1, 0) != 0x14) return 1;
+#     return f(0x1237, 1, 1) != 0;
+# }
+# <<<
