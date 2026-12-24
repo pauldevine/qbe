@@ -122,6 +122,8 @@ struct Target {
 	char asloc[4];
 	char assym[4];
 	uint cansel:1;
+	uint anyload:1; /* a load of any address is safe, so one may go
+	                 * where the program has none (load.c) */
 };
 
 #define BIT(n) ((bits)1 << (n))
