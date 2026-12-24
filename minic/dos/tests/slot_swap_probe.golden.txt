@@ -1,0 +1,25 @@
+0
+swap2 77777788
+ring3 77757788
+twice fffffffe
+words 45
+1
+swap2 88888878
+ring3 888e8888
+twice 0000fffe
+words -45
+2
+swap2 77777788
+ring3 77717776
+twice 0001ffff
+words 45
+3
+swap2 88888878
+ring3 77757788
+twice 0002ffff
+words -45
+4
+swap2 77777788
+ring3 888e8888
+twice 00040000
+words 45

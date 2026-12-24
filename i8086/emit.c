@@ -1707,6 +1707,44 @@ loadaddr(Con *c, char *rn, FILE *f)
  * label to the preceding non-local label. */
 static unsigned inslbl;
 
+/* rega's pmgen resolves a cycle of moves at a block's edge with Oswaps: `to`
+ * is R and the arguments are the two places to exchange.  Each is a register
+ * or a slot: a loop that swaps two 32-bit variables, or two spilled words,
+ * swaps slots.  xchg takes one operand in memory, so two slots go through AX,
+ * a word at a time.  None of it changes the flags. */
+static void
+emitswap(Ins *i, Fn *fn, FILE *f)
+{
+	Ref r0, r1;
+	long s0, s1;
+	int n, saved;
+
+	r0 = i->arg[0];
+	r1 = i->arg[1];
+	if (rtype(r0) == RSlot) {
+		r0 = i->arg[1];
+		r1 = i->arg[0];
+	}
+	n = i->cls == Kw ? 1 : 2;
+	if (rtype(r1) == RTmp && rtype(r0) == RTmp)
+		fprintf(f, "\txchg %s, %s\n", rname[r0.val], rname[r1.val]);
+	else if (rtype(r1) == RSlot && rtype(r0) == RTmp && n == 1)
+		fprintf(f, "\txchg %s, word [bp%+ld]\n",
+			rname[r0.val], (long)slot(r1, fn));
+	else if (rtype(r1) == RSlot && rtype(r0) == RSlot) {
+		s0 = slot(r0, fn);
+		s1 = slot(r1, fn);
+		saved = save_reg(RAX, f);
+		for (; n>0; n--, s0+=2, s1+=2) {
+			fprintf(f, "\tmov ax, word [bp%+ld]\n", s0);
+			fprintf(f, "\txchg ax, word [bp%+ld]\n", s1);
+			fprintf(f, "\tmov word [bp%+ld], ax\n", s0);
+		}
+		restore_reg(RAX, saved, f);
+	} else
+		die("i8086: cannot swap these operands in $%s", fn->name);
+}
+
 static void
 emitins(Ins *i, Fn *fn, FILE *f)
 {
@@ -1716,6 +1754,11 @@ emitins(Ins *i, Fn *fn, FILE *f)
 	char *shiftop;
 
 	inslbl++;
+
+	if (i->op == Oswap) {
+		emitswap(i, fn, f);
+		return;
+	}
 
 	/* Handle inline assembly */
 	if (i->op == Oasm) {
@@ -3076,18 +3119,6 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			return;
 		}
 
-		case Oswap:
-			/* rega emits Oswap to resolve parallel moves at block
-			 * boundaries.  rega doesn't allocate pairs for Kl, so
-			 * the temp lives in a single register (low half).  Swap
-			 * just that register; the implicit high half (0 for
-			 * pointers, sign-extended for longs) follows the value
-			 * via the Oadd/Osub Kl handlers' xor/cwd. */
-			if (rtype(i->arg[0]) == RTmp && rtype(i->arg[1]) == RTmp)
-				fprintf(f, "\txchg %s, %s\n",
-				    rname[i->arg[0].val], rname[i->arg[1].val]);
-			return;
-
 		case Odiv:
 		case Oudiv:
 		case Orem:
@@ -3944,21 +3975,6 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			die("invalid far call target type");
 		}
 
-		return;
-	}
-
-	/* Oswap: rega's pmgen emits Oswap with `to = R` and both args set to
-	 * the two registers to exchange (resolves cycles in parallel moves at
-	 * block boundaries).  The optab format `xchg %=, %0` would emit
-	 * `xchg , ax` for these, so handle them explicitly here.  Without
-	 * this, the swap is silently dropped and rega's parallel-move
-	 * resolution produces incorrect code (e.g., screenp not migrating
-	 * to its new register at l29→l33 in stevie's filetonext). */
-	if (i->op == Oswap && req(i->to, R)) {
-		if (rtype(i->arg[0]) == RTmp && rtype(i->arg[1]) == RTmp) {
-			fprintf(f, "\txchg %s, %s\n",
-				rname[i->arg[0].val], rname[i->arg[1].val]);
-		}
 		return;
 	}
 

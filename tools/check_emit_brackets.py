@@ -52,6 +52,7 @@ class Sim:
         self.regs = {r: ("entry", r) for r in TRACKED}
         self.stack = []          # list of symbolic values
         self.mem = {}            # "[bp+N]" -> symbolic value
+        self.mem_entry = True    # an absent cell still has its entry value
 
     def fresh(self, why=""):
         self.fresh_n += 1
@@ -64,8 +65,8 @@ class Sim:
         if op in SUB8:
             return self.fresh("sub8:" + op)   # half a reg: not the full value
         m = BPMEM_RE.match(op)
-        if m and op in self.mem:
-            return self.mem[op]
+        if m and (op in self.mem or self.mem_entry):
+            return self.mem.setdefault(op, ("entry", op))
         return self.fresh("src:" + op)
 
     def write_reg(self, reg, val):
@@ -80,6 +81,7 @@ class Sim:
 
     def mem_invalidate(self):
         self.mem.clear()
+        self.mem_entry = False
 
 
 def split_operands(rest):
@@ -121,8 +123,13 @@ def step(sim, line):
         return
     if mn == "xchg":
         ops = split_operands(rest)
-        if len(ops) == 2 and ops[0] in TRACKED and ops[1] in TRACKED:
-            sim.regs[ops[0]], sim.regs[ops[1]] = sim.regs[ops[1]], sim.regs[ops[0]]
+        if len(ops) == 2 and all(o in TRACKED or norm_mem(o) for o in ops):
+            vals = [sim.value_of(o) for o in ops]
+            for o, v in zip(ops, reversed(vals)):
+                if o in TRACKED:
+                    sim.regs[o] = v
+                else:
+                    sim.mem[o] = v
         else:
             for o in ops:
                 sim.write_reg(o, sim.fresh("xchg"))
@@ -261,13 +268,17 @@ def check_region(reg, report):
         step(sim, ln)
     if reg.op == "swap":
         # rega's cycle-resolving exchange: the correct outcome is exactly
-        # two GPRs holding each other's entry values.  Anything else —
-        # including an EMPTY region (a silently dropped slot swap, the
-        # §4w Oswap limitation) — is flagged.
-        changed = [r for r in GPRS if sim.regs[r] != ("entry", r)]
-        ok = (len(changed) == 2
-              and sim.regs[changed[0]] == ("entry", changed[1])
-              and sim.regs[changed[1]] == ("entry", changed[0]))
+        # two places (two words each for a 32-bit swap) holding each
+        # other's entry values: GPRs, slots or one of each.  A dead GPR may
+        # be left with anything.  An EMPTY region is a dropped swap.
+        now = {r: sim.regs[r] for r in GPRS}
+        now.update(sim.mem)
+        moved = {p: v for p, v in now.items() if v != ("entry", p)}
+        pairs = [p for p, v in moved.items()
+                 if v[0] == "entry" and moved.get(v[1]) == ("entry", p)]
+        ok = (len(pairs) in (2, 4)
+              and all(p in pairs or (p in GPRS and p not in reg.live)
+                      for p in moved))
         if not ok:
             report[("swap", "exchange" if reg.lines else "DROPPED")].append(reg)
         for r in reg.segs:

@@ -19,8 +19,8 @@
  *   ok2  a chain of short disjoint Kl lifetimes (these DO share — the
  *        values must still be independent);
  *   ok3  a loop-carried long swap cycle (phi web; pins the phi-dest /
- *        phi-arg no-share rule — rega's pmgen would otherwise need a
- *        slot<->slot Oswap that i8086 emit does not implement);
+ *        phi-arg no-share rule, without which rega's pmgen makes more
+ *        slot<->slot swaps);
  *   ok4  loop-carried longs live across calls in the loop body;
  *   ok5  pointer ping-pong walk (far Kl pointers under compact, near
  *        Kw under medium; one golden serves both).
