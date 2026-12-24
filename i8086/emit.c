@@ -172,8 +172,8 @@ slot(Ref r, Fn *fn)
 			fn->name);
 	assert(s <= fn->slot);
 	/* Stack grows down, slots are 2 bytes for 16-bit.  The prologue
-	 * pushes BX, SI, DI (3 callee-save words) AFTER `mov bp, sp`, so
-	 * locals/slots live BELOW that 6-byte block — shift offsets by -6
+	 * keeps 3 words for BX, SI and DI below BP, whether it saves them or
+	 * not, so locals/slots live BELOW that 6-byte block — shift offsets by -6
 	 * so slot 0 lands at [bp - 6 - 2*fn->slot] (still adjacent to SP). */
 	if (s < 0)
 		return 2 * -s;
@@ -5600,11 +5600,83 @@ uniqlabels(Fn *fn)
 		}
 }
 
-void
-i8086_emitfn(Fn *fn, FILE *f)
+/* The callee-saved registers, in the order they are pushed. */
+static const int calleesave[] = { RBX, RSI, RDI };
+
+/* The line that stands for an epilogue until the saves are known. */
+#define EPILOGUE '\1'
+
+/* BX, SI and DI must be preserved across calls: rega keeps live values in
+ * them there (i8086_rclob in targ.c).  A function saves those in `save`.  The
+ * word of one it does not save is part of the frame, where slot() expects it. */
+static void
+prologue(uint save, Fn *fn, FILE *f)
 {
+	int k, frame;
+
+	fprintf(f, "\tpush bp\n");
+	fprintf(f, "\tmov bp, sp\n");
+	frame = 2 * fn->slot;
+	for (k = 0; k < 3; k++)
+		if (save & GPRBIT(calleesave[k]))
+			fprintf(f, "\tpush %s\n", rname[calleesave[k]]);
+		else
+			frame += 2;
+	if (fn->slot > 0)
+		fprintf(f, "\tsub sp, %d\n", frame);
+}
+
+/* Undo prologue().  SP is where it left it unless `moved`. */
+static void
+epilogue(uint save, int moved, Fn *fn, FILE *f)
+{
+	int k, n;
+
+	n = 0;
+	for (k = 0; k < 3; k++)
+		if (save & GPRBIT(calleesave[k]))
+			n += 2;
+	if (fn->slot > 0 || moved) {
+		if (n)
+			fprintf(f, "\tlea sp, [bp-%d]\n", n);
+		else
+			fprintf(f, "\tmov sp, bp\n");
+	}
+	for (k = 2; k >= 0; k--)
+		if (save & GPRBIT(calleesave[k]))
+			fprintf(f, "\tpop %s\n", rname[calleesave[k]]);
+	fprintf(f, "\tpop bp\n");
+}
+
+/* The text written to t, which is rewound for the next function. */
+static char *
+readback(FILE *t)
+{
+	char *s;
+	long n;
+
+	n = ftell(t);
+	if (n < 0 || ferror(t))
+		die("i8086: cannot write a function's text");
+	s = emalloc(n + 1);
+	rewind(t);
+	if (fread(s, 1, n, t) != (size_t)n)
+		die("i8086: cannot read a function's text");
+	s[n] = 0;
+	rewind(t);
+	return s;
+}
+
+void
+i8086_emitfn(Fn *fn, FILE *out)
+{
+	static FILE *body;
+	FILE *f;
 	Blk *b;
 	Ins *i;
+	char *text, *s;
+	uint save;
+	int hasasm, moved;
 
 	if (chk_on == -1)
 		chk_on = (getenv("QBE_EMIT_CHK") != 0);
@@ -5612,11 +5684,11 @@ i8086_emitfn(Fn *fn, FILE *f)
 	i8086_liveregs(fn);
 
 	/* Emit memory model header (once per output file) */
-	emit_model_header(f);
+	emit_model_header(out);
 	uniqlabels(fn);
 
 	/* Function header */
-	fprintf(f, "\n");
+	fprintf(out, "\n");
 	if (fn->lnk.isr) {
 		/* Interrupt handler: emit two CS-addressable data words ahead
 		 * of the entry label, inside the same `.text` region so
@@ -5636,14 +5708,14 @@ i8086_emitfn(Fn *fn, FILE *f)
 		 *
 		 * Both live in the code segment: real-mode RAM is writable and
 		 * cs: reaches them from the handler regardless of model. */
-		fprintf(f, ".text\n");
-		fprintf(f, "_qbe_isr_es_%s:\n\tdw 0\n", fn->name);
-		fprintf(f, "_qbe_isr_dg_%s:\n\tdw DGROUP\n", fn->name);
+		fprintf(out, ".text\n");
+		fprintf(out, "_qbe_isr_es_%s:\n\tdw 0\n", fn->name);
+		fprintf(out, "_qbe_isr_dg_%s:\n\tdw DGROUP\n", fn->name);
 		if (fn->lnk.export)
-			fprintf(f, ".globl %s%s\n", T.assym, fn->name);
-		fprintf(f, "%s%s:\n", T.assym, fn->name);
+			fprintf(out, ".globl %s%s\n", T.assym, fn->name);
+		fprintf(out, "%s%s:\n", T.assym, fn->name);
 	} else {
-		emitfnlnk(fn->name, &fn->lnk, f);
+		emitfnlnk(fn->name, &fn->lnk, out);
 	}
 
 	/* MASM `proc far/near` directive removed.  emitfnlnk above already
@@ -5652,18 +5724,9 @@ i8086_emitfn(Fn *fn, FILE *f)
 	 * directive.  NASM (and OMF linkers) don't need or want it.  RETF
 	 * is emitted explicitly at the epilogue. */
 
-	/* Function prologue.  Save callee-save registers per cdecl/8086:
-	 * BX, SI, DI must be preserved across calls.  rega treats them as
-	 * non-clobbered (per i8086_rclob in targ.c), so it freely keeps
-	 * live values in them across function calls — which requires that
-	 * EACH function save them at entry and restore at exit.  Without
-	 * this, a callee that touches BX corrupts the caller's live value.
-	 *
-	 * We always emit the saves rather than tracking actual usage; the
-	 * extra 3 push/pop pairs are tiny relative to the call overhead. */
 	if (fn->lnk.isr) {
 		/* Interrupt-handler prologue, wrapped OUTSIDE the standard
-		 * frame so the [bp-2/-4/-6] callee-save layout is unchanged:
+		 * frame, which saves BX, SI and DI:
 		 *   1. ES -> static memory FIRST (never stacked — Victor BIOS
 		 *      ROM handlers corrupt ES; see the header words above).
 		 *   2. Save every caller-visible register the body or its
@@ -5672,22 +5735,20 @@ i8086_emitfn(Fn *fn, FILE *f)
 		 *   3. DS = ES = DGROUP from the CS-local selector word; the
 		 *      interrupted DS/ES are arbitrary (BIOS, DOS, far ops),
 		 *      and generated code assumes both point at DGROUP. */
-		fprintf(f, "\tmov [cs:_qbe_isr_es_%s], es\n", fn->name);
-		fprintf(f, "\tpush ax\n");
-		fprintf(f, "\tpush cx\n");
-		fprintf(f, "\tpush dx\n");
-		fprintf(f, "\tpush ds\n");
-		fprintf(f, "\tmov ds, [cs:_qbe_isr_dg_%s]\n", fn->name);
-		fprintf(f, "\tmov ax, ds\n");
-		fprintf(f, "\tmov es, ax\n");
+		fprintf(out, "\tmov [cs:_qbe_isr_es_%s], es\n", fn->name);
+		fprintf(out, "\tpush ax\n");
+		fprintf(out, "\tpush cx\n");
+		fprintf(out, "\tpush dx\n");
+		fprintf(out, "\tpush ds\n");
+		fprintf(out, "\tmov ds, [cs:_qbe_isr_dg_%s]\n", fn->name);
+		fprintf(out, "\tmov ax, ds\n");
+		fprintf(out, "\tmov es, ax\n");
 	}
-	fprintf(f, "\tpush bp\n");
-	fprintf(f, "\tmov bp, sp\n");
-	fprintf(f, "\tpush bx\n");
-	fprintf(f, "\tpush si\n");
-	fprintf(f, "\tpush di\n");
-	if (fn->slot > 0)
-		fprintf(f, "\tsub sp, %d\n", 2 * fn->slot);
+	/* The body goes to a buffer: which registers to save is read from it. */
+	if (!body && !(body = tmpfile()))
+		die("i8086: cannot make a temporary file");
+	f = body;
+	hasasm = moved = 0;
 
 	/* Emit blocks */
 	for (b = fn->start; b; b = b->link) {
@@ -5701,6 +5762,8 @@ i8086_emitfn(Fn *fn, FILE *f)
 			g_live = live_buf[i - b->ins];
 			if (chk_on)
 				chk_mark_ins(i, f);
+			hasasm |= i->op == Oasm;
+			moved |= i->op == Oasm || i->op == Osalloc;
 			emitins(i, fn, f);
 			cmp_kl_high(i, fn, f);
 		}
@@ -5739,17 +5802,13 @@ i8086_emitfn(Fn *fn, FILE *f)
 		case Jretf0:
 		case Jretfw:
 		case Jretfl:
+			fprintf(f, "%c\n", EPILOGUE);
 			if (fn->lnk.isr) {
 				/* Interrupt-handler epilogue: unwind the standard
 				 * frame, then the outer ISR save set, then restore
 				 * ES from static memory LAST (cs: override — DS is
 				 * already the interrupted value) and iret.  Both
 				 * near- and far-ret IR forms end in iret. */
-				fprintf(f, "\tlea sp, [bp-6]\n");
-				fprintf(f, "\tpop di\n");
-				fprintf(f, "\tpop si\n");
-				fprintf(f, "\tpop bx\n");
-				fprintf(f, "\tpop bp\n");
 				fprintf(f, "\tpop ds\n");
 				fprintf(f, "\tpop dx\n");
 				fprintf(f, "\tpop cx\n");
@@ -5759,11 +5818,6 @@ i8086_emitfn(Fn *fn, FILE *f)
 				fprintf(f, "\tiret\n");
 				break;
 			}
-			fprintf(f, "\tlea sp, [bp-6]\n");
-			fprintf(f, "\tpop di\n");
-			fprintf(f, "\tpop si\n");
-			fprintf(f, "\tpop bx\n");
-			fprintf(f, "\tpop bp\n");
 			if (b->jmp.type == Jretf0 || b->jmp.type == Jretfw
 			    || b->jmp.type == Jretfl)
 				/* RETF pops both IP and CS (4 bytes total) —
@@ -5833,6 +5887,21 @@ i8086_emitfn(Fn *fn, FILE *f)
 			    b->jmp.type, b->name);
 		}
 	}
+
+	/* An interrupt handler interrupts code that saved nothing, and inline
+	 * asm may write what it does not name (`int`). */
+	text = readback(body);
+	save = i8086_named(text);
+	if (fn->lnk.isr || hasasm)
+		save = GPRBIT(RBX) | GPRBIT(RSI) | GPRBIT(RDI);
+	prologue(save, fn, out);
+	for (s = text; *s; s++)
+		if (*s == EPILOGUE && s[1] == '\n') {
+			epilogue(save, moved, fn, out);
+			s++;
+		} else
+			fputc(*s, out);
+	free(text);
 
 	/* MASM `endp` directive removed (not used by NASM). */
 }
