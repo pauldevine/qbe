@@ -183,6 +183,7 @@ global _malloc
 _malloc:
     push bp
     mov bp, sp
+    push bx                     ; callee-saved
     mov ax, [bp+4]
     add ax, 1
     and ax, 0xFFFE              ; word-align the size
@@ -207,11 +208,13 @@ _malloc:
     mov [_heap_ptr], cx
     mov ax, bx                  ; offset into DGROUP
     xor dx, dx                  ; segment relative to DS = 0
+    pop bx
     pop bp
     ret
 .fail:
     xor ax, ax
     xor dx, dx
+    pop bx
     pop bp
     ret
 
