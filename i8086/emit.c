@@ -1268,6 +1268,61 @@ emitcmp(Ins *i, uint id, Fn *fn, FILE *f)
 	fprintf(f, ", 0\n.Lcmp_done_%u:\n", id);
 }
 
+/* A 32-bit add or sub, or a far pointer's (addfo, subfo: the low word alone),
+ * whose result has its operand's slot (spill.c, mergephis): done in memory.
+ * Only another slot's words need a register, one at a time; the mov between
+ * the two instructions leaves the carry alone.  A low word of 0 carries
+ * nothing.  Returns 0 when the result is somewhere else. */
+static int
+emitinplace(Ins *i, Fn *fn, FILE *f)
+{
+	static const int regs[] = { RAX, RDX, RCX, RBX, RSI, RDI };
+	const char *op;
+	Con *c;
+	Ref b;
+	int sub, fo, hi, carry, s, saved;
+
+	sub = i->op == Osub || i->op == Osubfo;
+	fo = i->op == Oaddfo || i->op == Osubfo;
+	if (rtype(i->to) != RSlot)
+		return 0;
+	if (req(i->arg[0], i->to))
+		b = i->arg[1];
+	else if (i->op == Oadd && req(i->arg[1], i->to))
+		b = i->arg[0];
+	else
+		return 0;
+	c = rtype(b) == RCon ? &fn->con[b.val] : 0;
+	if (c && c->type == CAddr && fo)
+		die("i8086: a far pointer's offset is an address");
+	if (c && c->type != CBits)
+		c = 0;
+
+	s = -1;
+	saved = 0;
+	if (rtype(b) == RSlot)
+		s = far_scratch(regs, 6, g_live, 0, &saved, f);
+	op = sub ? "sub" : "add";
+	carry = 0;
+	for (hi = 0; hi < 2 - fo; hi++) {
+		if (!carry && c && (c->bits.i >> (hi ? 16 : 0) & 0xFFFF) == 0)
+			continue;
+		if (s != -1) {
+			fprintf(f, "\tmov %s, ", rname[s]);
+			cmpword(b, hi, fn, f);
+			fprintf(f, "\n\t%s ", op);
+			cmpword(i->to, hi, fn, f);
+			fprintf(f, ", %s\n", rname[s]);
+		} else
+			cmpstep(op, i->to, b, hi, -1, fn, f);
+		op = sub ? "sbb" : "adc";
+		carry = 1;
+	}
+	if (s != -1)
+		restore_reg(s, saved, f);
+	return 1;
+}
+
 /* The instructions after a comparison whose flags the block's jump reads:
  * spill.c and rega.c can put only 16-bit moves there, which change no flag.
  * Anything else would jump on the wrong flags, so it ends the compile. */
@@ -2064,6 +2119,9 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		r0 = i->arg[0];
 		r1 = i->arg[1];
 
+		if ((i->op == Oadd || i->op == Osub || i->op == Oaddfo
+		  || i->op == Osubfo) && emitinplace(i, fn, f))
+			return;
 		switch (i->op) {
 		case Oadd:
 			/*
