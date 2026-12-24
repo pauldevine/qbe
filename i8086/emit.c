@@ -1920,7 +1920,6 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			/* Count 0: result is the value unchanged; just ensure
 			 * the value is in the destination. */
 			if (need_val_load) emit_shift_val(dstname, r0, fn, f);
-			else fprintf(f, "\t%s %s, 0\n", shiftop, dstname);
 		} else if (imm_cnt > 1 && imm_cnt <= 8) {
 			/* Small immediate count: unroll into repeated
 			 * `shl dst, 1`.  This avoids touching CX/CL entirely,

@@ -1408,6 +1408,25 @@ SSA
 	done
 }
 
+# Compile-time probe for a shift by a constant 0, which `udiv %x, 1` becomes:
+# no instruction (the 8086 has no `shr ax, 0`).
+run_shift_zero_probe() {
+	ssa=/tmp/shift_zero.ssa
+	asm=/tmp/shift_zero.asm
+	cat > "$ssa" <<'SSA'
+export function w $f(w %a, w %b) {
+@start
+	%x =w add %a, %b
+	%y =w udiv %x, 1
+	%z =w xor %y, %b
+	ret %z
+}
+SSA
+	"$QBE_DIR/qbe" -t i8086 -m large "$ssa" > "$asm" 2>/tmp/shift_zero.err \
+		|| { cat /tmp/shift_zero.err; return 1; }
+	! grep -E '^[[:space:]]*(shl|shr|sar) ' "$asm" >&2
+}
+
 # Compile-time probe for `volatile` on file-scope GLOBALS (§3j extend phase).
 # A global has no alloc, so markvol can't reach it; minic emits the QBE
 # `volatile` keyword directly on the global's load/store.  Checked at MEDIUM
@@ -1931,6 +1950,9 @@ run "32-bit adds (in their operand's slot)" \
 
 run "32-bit multiplies (by a constant)" \
 	run_mul_const_probe
+
+run "shift by 0 (no instruction)" \
+	run_shift_zero_probe
 
 run "stevie.exe size (<= ${STEVIE_BUDGET}B)" \
 	run_stevie_size "$STEVIE_BUDGET"
