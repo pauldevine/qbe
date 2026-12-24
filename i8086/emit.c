@@ -5891,6 +5891,8 @@ i8086_emitfn(Fn *fn, FILE *out)
 	/* An interrupt handler interrupts code that saved nothing, and inline
 	 * asm may write what it does not name (`int`). */
 	text = readback(body);
+	if (!hasasm)
+		i8086_held(text, fn);
 	save = i8086_named(text);
 	if (fn->lnk.isr || hasasm)
 		save = GPRBIT(RBX) | GPRBIT(RSI) | GPRBIT(RDI);
