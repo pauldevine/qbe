@@ -4,7 +4,8 @@
  * A pair must live through a call, be a far access's base and be read after
  * it, and give way when more values are live than there are registers; the
  * 16-bit values beside it must keep theirs; and the operation that ends one
- * pair may write another over its two halves, in any order.
+ * pair may write another over its two halves, in any order.  Comparisons,
+ * masks, shifts, products and widened values take pairs too.
  *
  * The golden is the host compiler's: cc -DHOST.
  */
@@ -189,6 +190,108 @@ fib(W n)
 	return a;
 }
 
+/* comparisons whose operands die, and live on */
+static UL
+order(UL *p, W n)
+{
+	UL lo, hi, v;
+	W i, zeros;
+	lo = 0xffffffff;
+	hi = 0;
+	zeros = 0;
+	for (i = 0; i < n; i++) {
+		v = p[i];
+		if (v < lo)
+			lo = v;
+		if (v >= hi)
+			hi = v;
+		if (v == 0)
+			zeros = zeros + 1;
+		if (v == 0xfffe)
+			zeros = zeros + 16;
+		if ((v & 0xffff0000) != 0)
+			zeros = zeros + 256;
+	}
+	return hi - lo + (UW)zeros;
+}
+
+/* a comparison's result is a 32-bit value */
+static UL
+bits32(UL a, UL b)
+{
+	UL r;
+	r = (UL)(a < b);
+	r = r + r + (UL)(a == b);
+	r = r + r + (UL)(b != 0);
+	return r + r + (UL)(a >= 0x10000);
+}
+
+/* one word of a mask is all ones, or nothing */
+static UL
+masks(UL *p)
+{
+	UL a, b, c;
+	a = p[0];
+	b = p[1];
+	c = (a & 0xffff) | (b & 0xffff0000);
+	p[2] = (a ^ b) & 0xff00ff;
+	p[3] = c | 0xffff;
+	a = a ^ 0xffff0000;
+	return (a | 0x8000) ^ (c & b);
+}
+
+/* by whole words, whole bytes, a few bits and many, and by a variable */
+static UL
+shifts(UL *p, W n)
+{
+	UL a, r;
+	a = p[0] ^ p[1];
+	r = a << 1;
+	r = r ^ (a >> 3);
+	r = r + (a << 8);
+	r = r ^ (a >> 13);
+	r = r + (a << 16);
+	r = r ^ (a >> 20);
+	r = r + (a << 31);
+	r = r ^ (a << n);
+	return r + (a >> (n + 9));
+}
+
+#ifdef HOST
+typedef int L;
+#else
+typedef long L;
+#endif
+
+static UL
+sars(L a, W n)
+{
+	L r;
+	r = a >> 1;
+	r = r ^ (a >> 8);
+	r = r + (a >> 16);
+	r = r ^ (a >> 23);
+	r = r + (a >> 31);
+	return (UL)(r ^ (a >> n));
+}
+
+/* products whose operands are wanted again, and 16 bits widened */
+static UL
+products(UL *p, W n)
+{
+	UL a, b, r;
+	W w;
+	a = p[0] ^ 0x10007;
+	b = p[1] + n;
+	r = a * b;
+	r = r + a * 12;
+	r = r ^ b * 0x30005;
+	w = (W)(r * r);
+	r = r + (UL)(UW)w;
+	r = r ^ (UL)(L)(W)(w - 0x4000);
+	return r - a + b;
+}
+
 static void
 fill(void)
 {
@@ -239,5 +342,21 @@ main(void)
 	printf("copyn %d", (int)copyn(text, "pairs of registers", 20));
 	printf(" %s\n", text);
 	show("fib", fib(40));
+	fill();
+	show("order", order(cells, 8));
+	cells[4] = 0;
+	show("order", order(cells, 8));
+	show("bits32", bits32(cells[1], cells[2]));
+	show("bits32", bits32(cells[3], cells[3]));
+	show("bits32", bits32(cells[0], cells[4]));
+	show("masks", masks(cells));
+	show("cell2", cells[2]);
+	show("cell3", cells[3]);
+	fill();
+	for (i = 0; i < 4; i++) {
+		show("shifts", shifts(&cells[i], i * 5));
+		show("sars", sars((L)cells[i], i * 9));
+		show("products", products(&cells[i], i));
+	}
 	return 0;
 }

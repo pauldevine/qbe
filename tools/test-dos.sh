@@ -1339,8 +1339,8 @@ SSA
 # Compile-time probe for a 32-bit add or sub in its operand's slot (i8086/emit.c,
 # emitinplace): a constant is added to memory, only the high word when the low
 # one is 0; another slot's words go through one register; a far pointer's add
-# changes its offset alone.  By default %s is in registers (i8086/pair.c), and
-# the rest is emitted by addpair.
+# changes its offset alone.  By default %s and %i are in registers (i8086/pair.c),
+# and the rest is emitted by binpair.
 run_add_inplace_probe() {
 	ssa=/tmp/add_inplace.ssa
 	asm=/tmp/add_inplace.asm
@@ -1365,11 +1365,11 @@ export function l $f(l %n, l %k, l %g) {
 }
 SSA
 	for m in small medium large small.nopair medium.nopair large.nopair; do
-		want="sub [m], 2;add [m], 65535;adc [m], 0;add [m], 7;"
+		want="add [m], 65535;adc [m], 0;add [m], 7;"
 		off=
 		case $m in *.nopair)
 			off=QBE_NOPAIR=1
-			want="add [m], ax;adc [m], ax;$want" ;;
+			want="add [m], ax;adc [m], ax;sub [m], 2;$want" ;;
 		esac
 		env $off "$QBE_DIR/qbe" -t i8086 -m ${m%.*} "$ssa" > "$asm" 2>/tmp/add_inplace.err \
 			|| { echo "qbe -m $m failed:"; cat /tmp/add_inplace.err; return 1; }
@@ -1528,7 +1528,8 @@ SSA
 
 # Compile-time probe for 32-bit values in register pairs (i8086/pair.c): a
 # value read through a pointer that was itself read, and a sum of two, touch no
-# slot below BP; QBE_NOPAIR=1 puts them back.
+# slot below BP; QBE_NOPAIR=1 puts them back.  Nor do a mask, a shift, a
+# comparison, a product and a widened value.
 run_pair_asm_probe() {
 	ssa=/tmp/pair_asm.ssa
 	asm=/tmp/pair_asm.asm
@@ -1548,6 +1549,30 @@ export function l $next(l %p, l %q) {
 	storel %b, %p
 	%c =l loadl %q
 	%d =l sub %c, %b
+	ret %d
+}
+export function l $mask(l %p, l %q) {
+@start
+	%a =l loadl %p
+	%b =l and %a, 16711935
+	%c =l shl %b, 3
+	%d =l xor %c, 65536
+	%e =w cultl %d, 131071
+	jnz %e, @one, @two
+@one
+	storel %d, %q
+	ret %d
+@two
+	%f =l mul %d, 12
+	ret %f
+}
+export function l $widen(l %p) {
+@start
+	%a =w loadw %p
+	%b =l extsw %a
+	%c =l or %b, 256
+	storel %c, %p
+	%d =l shr %c, 16
 	ret %d
 }
 SSA

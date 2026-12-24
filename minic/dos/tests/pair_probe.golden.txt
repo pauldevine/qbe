@@ -35,3 +35,23 @@ back ffffffec
 cell4 fffe7ffc
 copyn 18 pairs of registers
 fib 06197ecb
+order ffff8513
+order ffff8418
+bits32 00000002
+bits32 00000007
+bits32 00000000
+masks ffff7ffe
+cell2 000000ff
+cell3 0000ffff
+shifts 007f913c
+sars 000080fe
+products 7fea47a8
+shifts 009615b0
+sars 000040c0
+products ffe7c080
+shifts 218a2f04
+sars 00000002
+products fff34018
+shifts 40889d1f
+sars 00003f83
+products 8007c050

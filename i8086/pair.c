@@ -110,18 +110,50 @@ address(Ref r, int far, Fn *fn)
 	return -1;
 }
 
+/* The words an operand of `and` or `or` is read of, when the other is r: a
+ * constant's 0 or 0xFFFF may give the result's word alone. */
+static int
+maskwords(int op, Ref r, Fn *fn)
+{
+	Con *c;
+	int v, hi, w;
+
+	c = &fn->con[r.val];
+	if (rtype(r) != RCon || c->type != CBits)
+		return 3;
+	w = 0;
+	for (hi = 0; hi < 2; hi++) {
+		v = c->bits.i >> (hi ? 16 : 0) & 0xFFFF;
+		if (v != (op == Oand ? 0 : 0xFFFF))
+			w |= 1 << hi;
+	}
+	return w;
+}
+
 /* Whether the instruction may read and write its 32-bit values in pairs, and
  * the words it reads of each argument, 1 the low one and 2 the high one. */
 int
 i8086_pairop(Ins *i, Fn *fn, int rd[2])
 {
 	Ref r0, r1;
-	int far;
+	Con *c;
+	int far, k, cc, v;
 
 	rd[0] = rd[1] = 0;
 	r0 = i->arg[0];
 	r1 = i->arg[1];
 	far = i8086_fardata();
+	c = rtype(r1) == RCon && fn->con[r1.val].type == CBits
+		? &fn->con[r1.val] : 0;
+	if (iscmp(i->op, &k, &cc)) {
+		if (cc >= NCmpI)
+			return 0;
+		rd[0] = rd[1] = k == Kl ? 3 : 1;
+		if (k == Kl && cc != Cieq && cc != Cine
+		 && c && (c->bits.i & 0xFFFF) == 0)
+			rd[0] = 2;
+		return 1;
+	}
 	switch (i->op) {
 	case Oswap:
 		rd[0] = rd[1] = 3;
@@ -180,6 +212,43 @@ i8086_pairop(Ins *i, Fn *fn, int rd[2])
 		return i->cls == Kl && rtype(i->to) == RSlot
 		    && (rtype(r0) == RSlot || rtype(r0) == RCon)
 		    && (rtype(r1) == RSlot || rtype(r1) == RCon);
+	case Oand:
+	case Oor:
+	case Oxor:
+	case Omul:
+		rd[0] = rd[1] = 3;
+		if (i->op == Oand || i->op == Oor) {
+			rd[0] = maskwords(i->op, r1, fn);
+			rd[1] = maskwords(i->op, r0, fn);
+		}
+		if (rtype(r0) == RCon && rtype(r1) == RCon)
+			return 0;
+		if (i->op == Omul)
+			for (k = 0; k < 2; k++)
+				if (rtype(i->arg[k]) == RCon
+				 && fn->con[i->arg[k].val].type != CBits)
+					return 0;
+		return i->cls == Kl && rtype(i->to) == RSlot
+		    && (rtype(r0) == RSlot || rtype(r0) == RCon)
+		    && (rtype(r1) == RSlot || rtype(r1) == RCon);
+	case Oextsw:
+	case Oextuw:
+		rd[0] = 1;
+		return i->cls == Kl && rtype(i->to) == RSlot
+		    && (rtype(r0) == RSlot || rtype(r0) == RCon
+		     || rtype(r0) == RTmp);
+	case Oshl:
+	case Oshr:
+	case Osar:
+		if (i->cls != Kl || rtype(i->to) != RSlot
+		 || (rtype(r0) != RSlot && rtype(r0) != RCon)
+		 || !(c || (rtype(r1) == RTmp && r1.val == RCX)))
+			return 0;
+		rd[0] = 3;
+		v = c ? (int)c->bits.i : 0;
+		if (v >= 16)
+			rd[0] = i->op == Oshl ? 1 : 2;
+		return 1;
 	case Oaddr:
 		return i->cls == Kl && rtype(i->to) == RSlot;
 	case Ofarseg:
@@ -201,6 +270,10 @@ readslow(Ins *i, int n)
 		return 0;
 	switch (i->op) {
 	case Ocopy:
+	case Oextsb:
+	case Oextub:
+	case Oextsh:
+	case Oextuh:
 		return i->cls == Kw;
 	case Ostoreb:
 	case Ostoreh:
@@ -258,7 +331,7 @@ scratch(Ins *i, Fn *fn, uint used)
 	const uint bases = GPRBIT(RBX) | GPRBIT(RSI) | GPRBIT(RDI);
 	Ref p;
 	uint s;
-	int a, n, k, c, wide, rd[2];
+	int a, n, k, c, wide, order, lo0, rd[2];
 
 	if (i->op == Ocopy && req(i->to, R))
 		return 0;
@@ -306,15 +379,45 @@ scratch(Ins *i, Fn *fn, uint used)
 			if (!iscmp(i->op, &k, &c) || k != Kl)
 				return s;
 		}
-	if (iscmp(i->op, &k, &c) && k == Kl)
-		return firstfree(ax | dx | cx, used);
+	if (iscmp(i->op, &k, &c) && k == Kl) {
+		p = i->arg[0];
+		order = c != Cieq && c != Cine;
+		lo0 = rtype(i->arg[1]) == RCon
+		   && fn->con[i->arg[1].val].type == CBits
+		   && (fn->con[i->arg[1].val].bits.i & 0xFFFF) == 0;
+		if (ispair(p) && (!order || lo0
+		 || !(used & GPRBIT(pairreg(p, 1)))))
+			return 0;
+		if (rtype(p) == RSlot && rtype(i->arg[1]) != RSlot
+		 && order && lo0)
+			return 0;
+		return firstfree(ALLGPR, used);
+	}
+	if (i->op == Omul)
+		return ax | dx | firstfree(cx | bases, used);
+	if (i->op == Oshl || i->op == Oshr || i->op == Osar) {
+		n = rtype(i->arg[1]) == RCon
+			? (int)fn->con[i->arg[1].val].bits.i : 0;
+		s = (n > 4 && n < 8) || (n > 12 && n < 16) ? cx : 0;
+		if (!ispair(i->to) && !ispair(i->arg[0])
+		 && !(n == 1 && req(i->to, i->arg[0]))) {
+			s |= firstfree(ALLGPR, used | s);
+			if (n < 16)
+				s |= firstfree(ALLGPR, used | s | cx);
+		}
+		return s;
+	}
+	if ((i->op == Oextsw || i->op == Oextuw) && !ispair(i->to))
+		return i->op == Oextsw || rtype(i->arg[0]) == RSlot
+			? firstfree(ALLGPR, used) : 0;
 	for (n = 0; n < 2; n++)
 		if (ispair(i->arg[n]))
 			break;
 	if ((n < 2 || ispair(i->to)) && i8086_pairop(i, fn, rd))
 		return 0;
 	if ((i->op == Oadd || i->op == Osub || i->op == Oaddfo
-	  || i->op == Osubfo) && req(i->to, i->arg[0]))
+	  || i->op == Osubfo || i->op == Oand || i->op == Oor
+	  || i->op == Oxor) && req(i->to, i->arg[0]))
 		return rtype(i->arg[1]) == RCon ? 0 : firstfree(ALLGPR, used);
 	switch (i->op) {
 	case Ofarseg:
@@ -329,19 +432,14 @@ scratch(Ins *i, Fn *fn, uint used)
 		return rtype(i->arg[0]) != RSlot ? 0 : firstfree(ALLGPR, used);
 	case Oaddr:
 		return firstfree(ALLGPR, used);
-	case Omul:
-		return ax | dx | cx | GPRBIT(RBX);
 	case Oadd:
 	case Osub:
 	case Oaddfo:
 	case Osubfo:
-		return firstfree(ALLGPR, used);
 	case Oand:
 	case Oor:
 	case Oxor:
-	case Oextsw:
-	case Oextuw:
-		return ax | dx;
+		return firstfree(ALLGPR, used);
 	}
 	return ax | cx | dx;
 }
@@ -649,16 +747,23 @@ round1(Fn *fn)
 			web[w].cost += 2*f;
 			if (!ok)
 				web[w].ban = 1;
-			if (i->op == Ocopy && rtype(i->arg[0]) == RTmp) {
+			if ((i->op == Oextsw || i->op == Oextuw)
+			 && isreg(i->arg[0]))
+				web[w].pref[0][i->arg[0].val-RAX] += f;
+			if ((i->op == Ocopy && rtype(i->arg[0]) == RTmp)
+			 || i->op == Omul) {
 				web[w].pref[0][RAX-RAX] += f;
 				web[w].pref[1][RDX-RAX] += f;
 			}
 			if (i->op == Ocopy || i->op == Ocast || i->op == Oadd
 			 || i->op == Osub || i->op == Oaddfo
-			 || i->op == Osubfo)
+			 || i->op == Osubfo || i->op == Oand
+			 || i->op == Oor || i->op == Oxor || i->op == Oshl
+			 || i->op == Oshr || i->op == Osar)
 				for (k = 0; k < 2; k++) {
 					if (op[k] == -1 || (k == 1
-					 && i->op != Oadd))
+					 && i->op != Oadd && i->op != Oand
+					 && i->op != Oor && i->op != Oxor))
 						continue;
 					addhint(w, op[k], 2*f);
 					addhint(op[k], w, 2*f);
