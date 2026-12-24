@@ -1174,6 +1174,251 @@ SSA
 	[ "$got" = 2 ]
 }
 
+# Compile-time probe for a load only a rare path of a loop needs (load.c): it is
+# done before the loop and at the end of that path, at its own offset, and the
+# usual pass has none.  These stay: a volatile load, one that two paths need, one
+# whose rare path also goes elsewhere, one past the limit, one outside a loop.
+run_cold_load_probe() {
+	ssa=/tmp/cold_load.ssa
+	asm=/tmp/cold_load.asm
+	cat > "$ssa" <<'SSA'
+export function w $call(l %p, w %n) {
+@start
+	%q =l add %p, 8
+@call_top
+	%i =w phi @start 0, @call_end %j
+	%s =w phi @start 0, @call_end %t
+	%x =w loadw %q
+	%c =w ceqw %x, 5
+	jnz %c, @call_cold, @call_end
+@call_cold
+	call $g(l %p)
+@call_end
+	%y =w copy %x
+	%t =w add %s, %y
+	%j =w add %i, 1
+	%d =w cultw %j, %n
+	jnz %d, @call_top, @call_out
+@call_out
+	ret %t
+}
+export function w $byte(l %p, w %n) {
+@start
+	%q =l add %p, 3
+@byte_top
+	%i =w phi @start 0, @byte_end %j
+	%s =w phi @start 0, @byte_end %t
+	%x =w loadub %q
+	%c =w ceqw %x, 5
+	jnz %c, @byte_cold, @byte_end
+@byte_cold
+	call $g(l %p)
+@byte_end
+	%y =w copy %x
+	%t =w add %s, %y
+	%j =w add %i, 1
+	%d =w cultw %j, %n
+	jnz %d, @byte_top, @byte_out
+@byte_out
+	ret %t
+}
+export function w $long(l %p, w %n) {
+@start
+	%q =l add %p, 6
+@long_top
+	%i =w phi @start 0, @long_end %j
+	%s =w phi @start 0, @long_end %t
+	%x =l loadl %q
+	%c =w ceql %x, 5
+	jnz %c, @long_cold, @long_end
+@long_cold
+	call $g(l %p)
+@long_end
+	%y =w copy %x
+	%t =w add %s, %y
+	%j =w add %i, 1
+	%d =w cultw %j, %n
+	jnz %d, @long_top, @long_out
+@long_out
+	ret %t
+}
+export function w $store(l %p, w %n) {
+@start
+	%q =l add %p, 8
+	%e =l extuw %n
+@store_top
+	%i =w phi @start 0, @store_end %j
+	%s =w phi @start 0, @store_end %t
+	%x =w loadw %q
+	%c =w ceqw %x, 5
+	jnz %c, @store_cold, @store_end
+@store_cold
+	%z =l add %p, %e
+	storew 7, %z
+	storew %i, %q
+@store_end
+	%y =w copy %x
+	%t =w add %s, %y
+	%j =w add %i, 1
+	%d =w cultw %j, %n
+	jnz %d, @store_top, @store_out
+@store_out
+	ret %t
+}
+export function w $vol(l %p, w %n) {
+@start
+	%q =l add %p, 8
+@vol_top
+	%i =w phi @start 0, @vol_end %j
+	%s =w phi @start 0, @vol_end %t
+	%x =w loadw volatile %q
+	%c =w ceqw %x, 5
+	jnz %c, @vol_cold, @vol_end
+@vol_cold
+	call $g(l %p)
+@vol_end
+	%y =w copy %x
+	%t =w add %s, %y
+	%j =w add %i, 1
+	%d =w cultw %j, %n
+	jnz %d, @vol_top, @vol_out
+@vol_out
+	ret %t
+}
+export function w $asm(l %p, w %n) {
+@start
+	%q =l add %p, 8
+@asm_top
+	%i =w phi @start 0, @asm_end %j
+	%s =w phi @start 0, @asm_end %t
+	%x =w loadw %q
+	%c =w ceqw %x, 5
+	jnz %c, @asm_cold, @asm_end
+@asm_cold
+	asm "int 0x28"
+@asm_end
+	%y =w copy %x
+	%t =w add %s, %y
+	%j =w add %i, 1
+	%d =w cultw %j, %n
+	jnz %d, @asm_top, @asm_out
+@asm_out
+	ret %t
+}
+export function w $two(l %p, w %n) {
+@start
+@two_top
+	%i =w phi @start 0, @two_end %j
+	%x =w loadw %p
+	jnz %x, @two_a, @two_b
+@two_a
+	call $g(l %p)
+	jmp @two_end
+@two_b
+	call $h(l %p)
+@two_end
+	%j =w add %i, 1
+	%d =w cultw %j, %n
+	jnz %d, @two_top, @two_out
+@two_out
+	ret %j
+}
+export function w $once(l %p, w %n) {
+@start
+	%x =w loadw %p
+	jnz %n, @once_a, @once_b
+@once_a
+	call $g(l %p)
+@once_b
+	%y =w loadw %p
+	%t =w add %x, %y
+	ret %t
+}
+export function w $three(l %p, w %n) {
+@start
+@three_top
+	%i =w phi @start 0, @three_end %j
+	%x =w loadw %p
+	jnz %x, @three_a, @three_end
+@three_a
+	jnz %i, @three_cold, @three_d
+@three_cold
+	call $g(l %p)
+	jmp @three_end
+@three_d
+	call $h(l %p)
+@three_end
+	%j =w add %i, 1
+	%d =w cultw %j, %n
+	jnz %d, @three_top, @three_out
+@three_out
+	ret %j
+}
+export function w $edge(l %p, w %n) {
+@start
+@edge_top
+	%i =w phi @start 0, @edge_end %j
+	%x =w loadw %p
+	jnz %x, @edge_cold, @edge_end
+@edge_cold
+	%r =w call $g(l %p)
+	jnz %r, @edge_out, @edge_end
+@edge_end
+	%j =w add %i, 1
+	%d =w cultw %j, %n
+	jnz %d, @edge_top, @edge_out
+@edge_out
+	ret %i
+}
+export function w $many(l %p, w %n) {
+@start
+@many_top
+	%i =w phi @start 0, @many_end %j
+	%x =w loadw %p
+	%m0 =w and %x, 1
+	jnz %m0, @many_0, @many_0j
+@many_0
+	call $g(l %p)
+@many_0j
+	%m1 =w and %i, 2
+	jnz %m1, @many_1, @many_1j
+@many_1
+	call $g(l %p)
+@many_1j
+	%m2 =w and %i, 4
+	jnz %m2, @many_2, @many_2j
+@many_2
+	call $g(l %p)
+@many_2j
+	%m3 =w and %i, 8
+	jnz %m3, @many_3, @many_3j
+@many_3
+	call $g(l %p)
+@many_3j
+@many_end
+	%j =w add %i, 1
+	%d =w cultw %j, %n
+	jnz %d, @many_top, @many_out
+@many_out
+	ret %j
+}
+SSA
+	"$QBE_DIR/qbe" -t i8086 -m large "$ssa" > "$asm" 2>/tmp/cold_load.err \
+		|| { echo "qbe failed:"; cat /tmp/cold_load.err; return 1; }
+	at() {	# at <label>: the offsets its block loads
+		awk -v l="$1:" '$0==l{p=1;next} /^[A-Za-z_].*:$/{p=0} p' "$asm" |
+			sed -n 's/.*mov [a-z]*, [a-z]* ptr es:\[[a-z]*+*\([0-9]*\)\]/@\1/p' | tr -d '\n'
+	}
+	got=
+	for f in call byte long store vol asm two three edge many; do
+		got="$got $f=$(at _$f)/$(at ${f}_top)/$(at ${f}_cold)"
+	done
+	got="$got once=$(at _once)/$(at once_b)"
+	echo "$got" >&2
+	want=" call=@8//@8 byte=@3//@3 long=@6@8//@6@8 store=@8// vol=/@8/ asm=@8//@8 two=/@/ three=/@/ edge=/@/ many=/@/ once=@/@"
+	[ "$got" = "$want" ] || { echo "want $want" >&2; return 1; }
+}
+
 # Compile-time probe for held values (i8086/peep.c): a pointer in the frame is
 # loaded into ES:BX once for two accesses, a loop's too, and again after a
 # call or a store to it.  QBE_NOPEEP=1 loads it each time.
@@ -2267,6 +2512,10 @@ run "prologue (saves what the body names)" \
 
 run "a load after inline asm" \
 	run_asm_load_probe
+
+run "a load only a rare path needs" \
+	run_cold_load_probe
+
 run "held values (a pointer loaded once)" \
 	run_held_probe
 

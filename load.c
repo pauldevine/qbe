@@ -42,6 +42,18 @@ static uint inum;    /* current insertion number */
 static Insert *ilog; /* global insertion log */
 static uint nlog;    /* number of entries in the log */
 
+/* A load in a loop that only some paths need (T.anyload): where one way
+ * into a block lacks the value and another has it, the value is loaded at
+ * the end of the one, and the usual pass of the loop keeps it. */
+enum { MaxPut = 3 };  /* loads put in for one taken out */
+static int inloop;    /* the load being resolved is in a loop */
+static int nput;      /* loads put in for it so far */
+static uint curload;  /* its number */
+static struct {       /* by block: the last slice not found at its head, */
+	uint load;    /* and the load it was for */
+	Slice sl;
+} *nodef;
+
 int
 loadsz(Ins *l)
 {
@@ -135,7 +147,7 @@ load(Slice sl, bits msk, Loc *l)
 {
 	Alias *a;
 	Ref r, r1;
-	int ld, cls, all;
+	int ld, cls, cls1, all;
 	Con c;
 
 	ld = (int[]){
@@ -144,6 +156,8 @@ load(Slice sl, bits msk, Loc *l)
 		[4] = Oloaduw,
 		[8] = Oload
 	}[sl.sz];
+	if (sl.sz == 2 * T.wordsz)
+		ld = Oload;
 	all = msk == MASK(sl.sz);
 	if (all)
 		cls = sl.cls;
@@ -162,17 +176,20 @@ load(Slice sl, bits msk, Loc *l)
 		case AEsc:
 		case AUnk:
 			r = TMP(a->base);
-			if (!a->offset)
+			/* rebase() has moved the offset to the slice */
+			if (!(a->offset + sl.off))
 				break;
-			r1 = getcon(a->offset, curf);
-			r = iins(Kl, Oadd, r, r1, l);
+			r1 = getcon(a->offset + sl.off, curf);
+			/* a near address is a Kw on i8086 */
+			cls1 = T.wordsz == 2 ? curf->tmp[r.val].cls : Kl;
+			r = iins(cls1, Oadd, r, r1, l);
 			break;
 		case ACon:
 		case ASym:
 			memset(&c, 0, sizeof c);
 			c.type = CAddr;
 			c.sym = a->u.sym;
-			c.bits.i = a->offset;
+			c.bits.i = a->offset + sl.off;
 			r = newcon(&c, curf);
 			break;
 		}
@@ -218,6 +235,19 @@ killsl(Ref r, Slice sl)
 	}
 }
 
+/* can a load go at the end of b, for the block after it? */
+static int
+canput(Blk *b)
+{
+	return T.anyload && inloop && !b->s2 && nput < MaxPut;
+}
+
+static int
+sameslice(Slice *a, Slice *b)
+{
+	return req(a->ref, b->ref) && a->off == b->off && a->sz == b->sz;
+}
+
 /* returns a ref containing the contents of the slice
  * passed as argument, all the bits set to 0 in the
  * mask argument are zeroed in the result;
@@ -232,7 +262,8 @@ def(Slice sl, bits msk, Blk *b, Ins *i, Loc *il)
 	Blk *bp;
 	bits msk1, msks;
 	int off, cls, cls1, op, sz, ld;
-	uint np, oldl, oldt;
+	uint np, lack, nhave, oldl, oldt;
+	int oldp;
 	Ref r, r1;
 	Phi *p;
 	Insert *ist;
@@ -247,12 +278,16 @@ def(Slice sl, bits msk, Blk *b, Ins *i, Loc *il)
 	 * -3- if il->type != LNoLoad, then b
 	 *     postdominates il->blk (and by 2, the
 	 *     original load)
+	 * (canput() needs none of 2 and 3: where T.anyload
+	 * is set a load is safe anywhere)
 	 */
 	assert(dom(b, il->blk));
 	oldl = nlog;
 	oldt = curf->ntmp;
+	oldp = nput;
 	if (0) {
 	Load:
+		nput = oldp;
 		curf->ntmp = oldt;
 		nlog = oldl;
 		if (il->type != LLoad)
@@ -366,9 +401,7 @@ def(Slice sl, bits msk, Blk *b, Ins *i, Loc *il)
 
 	for (ist=ilog; ist<&ilog[nlog]; ++ist)
 		if (ist->isphi && ist->bid == b->id)
-		if (req(ist->new.phi.m.ref, sl.ref))
-		if (ist->new.phi.m.off == sl.off)
-		if (ist->new.phi.m.sz == sl.sz) {
+		if (sameslice(&ist->new.phi.m, &sl)) {
 			r = ist->new.phi.p->to;
 			if (msk != msks)
 				mask(cls, &r, msk, il);
@@ -387,7 +420,7 @@ def(Slice sl, bits msk, Blk *b, Ins *i, Loc *il)
 		goto Load;
 	if (b->npred == 1) {
 		bp = b->pred[0];
-		assert(bp->loop >= il->blk->loop);
+		assert(T.anyload || bp->loop >= il->blk->loop);
 		l = *il;
 		if (bp->s2)
 			l.type = LNoLoad;
@@ -396,6 +429,10 @@ def(Slice sl, bits msk, Blk *b, Ins *i, Loc *il)
 			goto Load;
 		return r1;
 	}
+
+	if (nodef[b->id].load == curload)
+	if (sameslice(&nodef[b->id].sl, &sl))
+		goto Load;
 
 	r = newtmp("ld", sl.cls, curf);
 	p = alloc(sizeof *p);
@@ -411,9 +448,12 @@ def(Slice sl, bits msk, Blk *b, Ins *i, Loc *il)
 	p->narg = b->npred;
 	p->arg = vnew(p->narg, sizeof p->arg[0], PFn);
 	p->blk = vnew(p->narg, sizeof p->blk[0], PFn);
+	lack = b->npred;
+	nhave = 0;
 	for (np=0; np<b->npred; ++np) {
 		bp = b->pred[np];
-		if (!bp->s2
+		if (!T.anyload
+		&& !bp->s2
 		&& il->type != LNoLoad
 		&& bp->loop < il->blk->loop)
 			l.type = LLoad;
@@ -422,11 +462,28 @@ def(Slice sl, bits msk, Blk *b, Ins *i, Loc *il)
 		l.blk = bp;
 		l.off = bp->nins;
 		r1 = def(sl, msks, bp, 0, &l);
-		if (req(r1, R))
-			goto Load;
+		if (req(r1, R)) {
+			if (lack != b->npred || !canput(bp))
+				goto NoDef;
+			lack = np;
+		} else if (!req(r1, r))
+			nhave++;
 		p->arg[np] = r1;
 		p->blk[np] = bp;
 		/* XXX - multiplicity in predecessors!!! */
+	}
+	if (lack != b->npred) {
+		/* canput() again: the others may have used it up */
+		bp = b->pred[lack];
+		if (nhave == 0 || !canput(bp)) {
+		NoDef:
+			nodef[b->id].load = curload;
+			nodef[b->id].sl = sl;
+			goto Load;
+		}
+		nput++;
+		l = (Loc){LLoad, bp->nins, bp};
+		p->arg[lack] = load(sl, msks, &l);
 	}
 	if (msk != msks)
 		mask(cls, &r, msk, il);
@@ -473,6 +530,10 @@ loadopt(Fn *fn)
 	ilog = vnew(0, sizeof ilog[0], PHeap);
 	nlog = 0;
 	inum = 0;
+	curload = 0;
+	nodef = emalloc(fn->nblk * sizeof nodef[0]);
+	if (T.anyload)
+		fillloop(fn);
 	for (b=fn->start; b; b=b->link)
 		for (i=b->ins; i<&b->ins[b->nins]; ++i) {
 			if (!isload(i->op))
@@ -485,6 +546,9 @@ loadopt(Fn *fn)
 			sl = (Slice){i->arg[0], 0, sz, i->cls};
 			l = (Loc){LRoot, i-b->ins, b};
 			rebase(&sl);
+			inloop = b->loop > 1;
+			nput = 0;
+			curload++;
 			i->arg[1] = def(sl, MASK(sz), b, i, &l);
 		}
 	qsort(ilog, nlog, sizeof ilog[0], icmp);
@@ -539,6 +603,7 @@ loadopt(Fn *fn)
 		idup(b, ib, nt);
 	}
 	vfree(ib);
+	free(nodef);
 	vfree(ilog);
 	if (debug['M']) {
 		fprintf(stderr, "\n> After load elimination:\n");

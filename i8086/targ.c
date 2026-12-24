@@ -45,6 +45,7 @@ Target T_i8086 = {
 	.retregs = i8086_retregs,
 	.argregs = i8086_argregs,
 	.memargs = i8086_memargs,
+	.anyload = 1,        /* real mode: no address faults */
 	.abi0 = elimsb,
 	.abi1 = i8086_abi,
 	.isel = i8086_isel,
