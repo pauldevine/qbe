@@ -1439,6 +1439,93 @@ SSA
 	! grep -E '^[[:space:]]*(shl|shr|sar) ' "$asm" >&2
 }
 
+# Compile-time probe for a call's 32-bit result (rega.c, pmgen): the copy that
+# stores it names AX and reads DX too, so no other move may write DX before it.
+# With this many 16-bit values around the call, one did.
+run_call_dx_asm_probe() {
+	ssa=/tmp/call_dx.ssa
+	asm=/tmp/call_dx.asm
+	cat > "$ssa" <<'SSA'
+export function l $f(w %b, l %p0, l %p1) {
+@start
+	%v1 =l add %p1, 1
+	%q0 =w add %b, 0
+	%w1 =w copy %p0
+	%w2 =w copy %p0
+	%w3 =w copy %p0
+	%w4 =w copy %p0
+	%a3 =w add %q0, 2
+	%v0 =l loadl %a3
+	%x5 =l and %v0, 31
+	%x5_p =w copy %x5
+	%a4 =w add %b, %x5_p
+	%w0 =w loadw %a4
+	%i6 =w copy 2
+@l6
+	%c8 =w culew %w1, %w0
+	jnz %c8, @yes7, @no7
+@yes7
+	%a9 =w add %q0, 1
+	%w3 =w loadw %a9
+	%v1 =l call $h(l 65537, l %v1)
+	%c12 =w cnew %w4, 255
+	jnz %c12, @yes11, @no11
+@yes11
+	storel %v1, %q0
+	%w2 =w shl %w2, 7
+	%n14_l =l and %v0, 31
+	%n14 =w copy %n14_l
+	%v1 =l sar %v1, %n14
+	jmp @j11
+@no11
+	%t15 =l copy %v1
+	%v0 =l copy %t15
+	%x17 =l and %v0, 31
+	%x17_p =w copy %x17
+	%a16 =w add %b, %x17_p
+	storeh %w0, %a16
+@j11
+	jmp @j7
+@no7
+	%x20 =l and %v0, 31
+	%x20_p =w copy %x20
+	%a19 =w add %b, %x20_p
+	%v0 =l loadl %a19
+@j7
+	%v1 =l xor %v1, %v1
+	%i6 =w sub %i6, 1
+	jnz %i6, @l6, @x6
+@x6
+	%x25 =l and %v0, 31
+	%x25_p =w copy %x25
+	%a24 =w add %b, %x25_p
+	storeh %w3, %a24
+	%i26 =w copy 4
+@l26
+	%i26 =w sub %i26, 1
+	jnz %i26, @l26, @x26
+@x26
+	%h =l copy 1
+	%h =l xor %h, %v1
+	%h =l mul %h, 31
+	%z =l extuw %w4
+	%h =l add %h, %z
+	ret %h
+}
+SSA
+	for nopair in "" 1; do
+		env ${nopair:+QBE_NOPAIR=1} "$QBE_DIR/qbe" -t i8086 -m small "$ssa" \
+			> "$asm" 2>/tmp/call_dx.err \
+			|| { echo "qbe failed:"; cat /tmp/call_dx.err; return 1; }
+		awk '/call _h/ { p = 1; next }
+			p && /mov (dx|dl|dh),|xchg.*dx/ { exit }
+			p && /, dx$/ { ok = 1; exit }
+			END { exit !ok }' "$asm" || {
+			echo "DX is written before the result's high word is stored" >&2
+			return 1; }
+	done
+}
+
 # Compile-time probe for 32-bit values in register pairs (i8086/pair.c): a
 # value read through a pointer that was itself read, and a sum of two, touch no
 # slot below BP; QBE_NOPAIR=1 puts them back.
@@ -2004,6 +2091,8 @@ run "32-bit multiplies (by a constant)" \
 run "shift by 0 (no instruction)" \
 	run_shift_zero_probe
 
+run "a call's 32-bit result (DX read before it is written)" \
+	run_call_dx_asm_probe
 run "32-bit values (in register pairs)" \
 	run_pair_asm_probe
 
