@@ -428,6 +428,8 @@ colorklslots(Fn *fn)
 		tmp[cand[c]].slot = locs + 2*col[c];
 	slot8 = 2*(maxcolor+1);
 	slot4 = slot8;
+	fn->klslot = locs;
+	fn->nklslot = slot8;
 
 	if (getenv("QBE_SLOT_DBG"))
 		fprintf(stderr, "SLOTDBG %s: kl=%d colors=%d slot8=%d locs=%d\n",

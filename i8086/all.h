@@ -60,5 +60,36 @@ void i8086_abi(Fn *);
 /* isel.c */
 void i8086_isel(Fn *);
 
+/* pair.c */
+/* A 32-bit value kept in two registers.  It is named as a slot is, by a
+ * number past any frame's: an emitter that does not know pairs asks slot()
+ * for its offset, which ends the compile. */
+enum { PairBase = 1 << 24 };
+#define PAIR(lo, hi) SLOT(PairBase + 8*(lo) + (hi))
+
+static inline int
+ispair(Ref r)
+{
+	return rtype(r) == RSlot && rsval(r) >= PairBase;
+}
+
+/* word 0 (low) or 1 (high) of a pair */
+static inline int
+pairreg(Ref r, int hi)
+{
+	return hi ? rsval(r) & 7 : (rsval(r) - PairBase) >> 3;
+}
+
+void i8086_pair(Fn *);
+int i8086_pairon(void);
+int i8086_pairop(Ins *, Fn *, int[2]);
+
 /* emit.c */
+#define ISGPR(v)   ((v) >= RAX && (v) <= RDI)
+#define GPRBIT(v)  (1u << ((v) - RAX))
+#define ALLGPR     (GPRBIT(RDI + 1) - 1)
+int i8086_fardata(void);
+void i8086_liveregs(Fn *);
+uint i8086_liveout(Blk *);
+uint i8086_liveins(Ins *, Fn *, uint);
 void i8086_emitfn(Fn *, FILE *);

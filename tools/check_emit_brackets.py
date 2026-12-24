@@ -239,7 +239,7 @@ class Region:
     def __init__(self, kind, op, dest, live, fname, lineno, func, segs):
         self.kind = kind          # "ins" | "term"
         self.op = op
-        self.dest = dest          # "ax".."di" | "slot" | "-" | "R?"
+        self.dest = dest          # "ax".."di" | "bx,cx" | "slot" | "-" | "R?"
         self.live = live          # set of reg names
         self.fname = fname
         self.lineno = lineno
@@ -287,10 +287,9 @@ def check_region(reg, report):
         return
     if reg.kind == "ins" and (reg.op.startswith("call") or reg.op == "vacall"):
         allowed = {"ax", "cx", "dx"}
-    elif reg.dest in GPRS:
-        allowed = {reg.dest}
     else:
-        allowed = set()
+        # a register, or the two of a 32-bit value (i8086/pair.c): "bx,cx"
+        allowed = set(reg.dest.split(",")) & set(GPRS)
     for r in sorted(reg.live - allowed):
         if r in GPRS and sim.regs[r] != ("entry", r):
             report[(reg.op, r)].append(reg)

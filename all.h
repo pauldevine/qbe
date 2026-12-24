@@ -498,6 +498,11 @@ struct Fn {
 	                    * Used by i8086/emit.c Ostorel/Oload Kl to
 	                    * pick "direct slot" vs "deref through slot"
 	                    * semantics.  See [[huge-phase-b-storel-gap]]. */
+	int klslot;        /* i8086: the slots [klslot, klslot+nklslot) hold
+	                    * the 32-bit temps of spill.c's colorklslots,
+	                    * two a value, and nothing else.  i8086/pair.c
+	                    * moves some of them to registers. */
+	int nklslot;
 	int vararg_off;    /* i8086: BP-relative byte offset of the first
 	                    * variadic argument (= just past the named params,
 	                    * recorded by selpar).  Used by the Ovargp op
