@@ -572,6 +572,12 @@ RUNTIME_TESTS=(
 	"minic/dos/examples/add_inplace_probe.c:minic/dos/tests/add_inplace_probe.golden.txt:compact"
 	"minic/dos/examples/add_inplace_probe.c:minic/dos/tests/add_inplace_probe.golden.txt:large"
 	"minic/dos/examples/add_inplace_probe.c:minic/dos/tests/add_inplace_probe.golden.txt:huge"
+	# 32-bit multiplies by constants, with and without a high word
+	"minic/dos/examples/mul_const_probe.c:minic/dos/tests/mul_const_probe.golden.txt:small"
+	"minic/dos/examples/mul_const_probe.c:minic/dos/tests/mul_const_probe.golden.txt:medium"
+	"minic/dos/examples/mul_const_probe.c:minic/dos/tests/mul_const_probe.golden.txt:compact"
+	"minic/dos/examples/mul_const_probe.c:minic/dos/tests/mul_const_probe.golden.txt:large"
+	"minic/dos/examples/mul_const_probe.c:minic/dos/tests/mul_const_probe.golden.txt:huge"
 	"minic/dos/examples/es_libstub_probe.c:minic/dos/tests/es_libstub_probe.golden.txt:compact"
 	"minic/dos/examples/es_libstub_probe.c:minic/dos/tests/es_libstub_probe.golden.txt:large"
 	"minic/dos/examples/es_libstub_probe.c:minic/dos/tests/es_libstub_probe.golden.txt:huge"
@@ -1363,6 +1369,45 @@ SSA
 	done
 }
 
+# Compile-time probe for a 32-bit multiply (i8086/emit.c, Omul): two 16-bit
+# ones by a constant whose high word is 0, on either side, else three.
+run_mul_const_probe() {
+	ssa=/tmp/mul_const.ssa
+	asm=/tmp/mul_const.asm
+	cat > "$ssa" <<'SSA'
+export function l $small(l %a) {
+@start
+	%x =l mul %a, 12
+	ret %x
+}
+export function l $left(l %a) {
+@start
+	%x =l mul 12, %a
+	ret %x
+}
+export function l $big(l %a) {
+@start
+	%x =l mul %a, 65548
+	ret %x
+}
+export function l $var(l %a, l %b) {
+@start
+	%x =l mul %a, %b
+	ret %x
+}
+SSA
+	for m in small medium large; do
+		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/mul_const.err \
+			|| { echo "qbe -m $m failed:"; cat /tmp/mul_const.err; return 1; }
+		n() {	# n <fn>: its multiplies
+			awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -cE '^[[:space:]]*mul '
+		}
+		got="$(n small) $(n left) $(n big) $(n var)"
+		echo "$m: multiplies $got" >&2
+		[ "$got" = "2 2 3 3" ] || { echo "want 2 2 3 3" >&2; return 1; }
+	done
+}
+
 # Compile-time probe for `volatile` on file-scope GLOBALS (§3j extend phase).
 # A global has no alloc, so markvol can't reach it; minic emits the QBE
 # `volatile` keyword directly on the global's load/store.  Checked at MEDIUM
@@ -1883,6 +1928,9 @@ run "phis (in their argument's slot)" \
 
 run "32-bit adds (in their operand's slot)" \
 	run_add_inplace_probe
+
+run "32-bit multiplies (by a constant)" \
+	run_mul_const_probe
 
 run "stevie.exe size (<= ${STEVIE_BUDGET}B)" \
 	run_stevie_size "$STEVIE_BUDGET"

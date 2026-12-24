@@ -682,17 +682,16 @@ klmul_movax(Ref r, int hi, Fn *fn, FILE *f)
 		die("i8086: Omul Kl operand is not slot/const");
 }
 
+/* mul by one word of a slot, or by BX, where the handler has put a
+ * constant's word. */
 static void
 klmul_byword(Ref r, int hi, Fn *fn, FILE *f)
 {
-	int64_t v;
 	if (rtype(r) == RSlot)
 		fprintf(f, "\tmul word [bp%+ld]\n", (long)slot(r, fn) + (hi ? 2 : 0));
-	else if (rtype(r) == RCon) {
-		v = fn->con[r.val].bits.i;
-		fprintf(f, "\tmov bx, %d\n", (int)((hi ? (v >> 16) : v) & 0xFFFF));
+	else if (rtype(r) == RCon)
 		fprintf(f, "\tmul bx\n");
-	} else
+	else
 		die("i8086: Omul Kl operand is not slot/const");
 }
 
@@ -2352,27 +2351,42 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			 * mul writes DX:AX, and we use CX (plus BX for a const
 			 * multiplier) as scratch; rega models none of these, so
 			 * preserve AX/DX (kl_save_axdx) and push/pop CX (+BX).
+			 * A constant whose high word is 0 (an element's size)
+			 * has no a_lo*b_hi, so two multiplies do.
 			 */
 			{
 			int dst_in_dx_mul = (rtype(i->to) == RTmp && i->to.val == RDX);
 			int save_cx, save_bx;
+			uint32_t k;
 			AxDxSave s_mul;
 
 			if ((rtype(r0) == RCon && fn->con[r0.val].type == CAddr)
 			 || (rtype(r1) == RCon && fn->con[r1.val].type == CAddr))
 				die("i8086: Omul Kl with CAddr arg — pointer multiplication is not a valid C operation");
 
+			if (rtype(r0) == RCon) {
+				r0 = i->arg[1];
+				r1 = i->arg[0];
+			}
+			k = rtype(r1) == RCon ? fn->con[r1.val].bits.i : 0;
 			s_mul = kl_save_axdx(i->to, f);
 			save_cx = save_reg(RCX, f);
 			save_bx = rtype(r1) == RCon && save_reg(RBX, f);
 
-			/* cx = (a_hi*b_lo + a_lo*b_hi) low 16 — the high cross sum */
+			/* cx = (a_lo*b_hi + a_hi*b_lo) low 16 — the high cross sum */
+			if (rtype(r1) != RCon || k >> 16) {
+				if (rtype(r1) == RCon)
+					fprintf(f, "\tmov bx, %d\n", (int)(k >> 16));
+				klmul_movax(r0, 0, fn, f);   /* ax = a_lo */
+				klmul_byword(r1, 1, fn, f);  /* dx:ax = a_lo*b_hi */
+				fprintf(f, "\tmov cx, ax\n");
+			}
+			if (rtype(r1) == RCon)
+				fprintf(f, "\tmov bx, %d\n", (int)(k & 0xFFFF));
 			klmul_movax(r0, 1, fn, f);   /* ax = a_hi */
 			klmul_byword(r1, 0, fn, f);  /* dx:ax = a_hi*b_lo */
-			fprintf(f, "\tmov cx, ax\n");
-			klmul_movax(r0, 0, fn, f);   /* ax = a_lo */
-			klmul_byword(r1, 1, fn, f);  /* dx:ax = a_lo*b_hi */
-			fprintf(f, "\tadd cx, ax\n");
+			fprintf(f, "\t%s cx, ax\n",
+				rtype(r1) != RCon || k >> 16 ? "add" : "mov");
 			/* dx:ax = a_lo*b_lo (full low product) */
 			klmul_movax(r0, 0, fn, f);
 			klmul_byword(r1, 0, fn, f);
