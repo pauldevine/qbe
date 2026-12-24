@@ -566,6 +566,12 @@ RUNTIME_TESTS=(
 	"minic/dos/examples/phi_slot_probe.c:minic/dos/tests/phi_slot_probe.golden.txt:compact"
 	"minic/dos/examples/phi_slot_probe.c:minic/dos/tests/phi_slot_probe.golden.txt:large"
 	"minic/dos/examples/phi_slot_probe.c:minic/dos/tests/phi_slot_probe.golden.txt:huge"
+	# 32-bit adds and subs in their operand's slot (i8086/emit.c, emitinplace)
+	"minic/dos/examples/add_inplace_probe.c:minic/dos/tests/add_inplace_probe.golden.txt:small"
+	"minic/dos/examples/add_inplace_probe.c:minic/dos/tests/add_inplace_probe.golden.txt:medium"
+	"minic/dos/examples/add_inplace_probe.c:minic/dos/tests/add_inplace_probe.golden.txt:compact"
+	"minic/dos/examples/add_inplace_probe.c:minic/dos/tests/add_inplace_probe.golden.txt:large"
+	"minic/dos/examples/add_inplace_probe.c:minic/dos/tests/add_inplace_probe.golden.txt:huge"
 	"minic/dos/examples/es_libstub_probe.c:minic/dos/tests/es_libstub_probe.golden.txt:compact"
 	"minic/dos/examples/es_libstub_probe.c:minic/dos/tests/es_libstub_probe.golden.txt:large"
 	"minic/dos/examples/es_libstub_probe.c:minic/dos/tests/es_libstub_probe.golden.txt:huge"
@@ -1318,6 +1324,45 @@ SSA
 	done
 }
 
+# Compile-time probe for a 32-bit add or sub in its operand's slot (i8086/emit.c,
+# emitinplace): a constant is added to memory, only the high word when the low
+# one is 0; another slot's words go through one register; a far pointer's add
+# changes its offset alone.
+run_add_inplace_probe() {
+	ssa=/tmp/add_inplace.ssa
+	asm=/tmp/add_inplace.asm
+	cat > "$ssa" <<'SSA'
+export function l $f(l %n, l %k, l %g) {
+@start
+@loop
+	%i =l phi @start 0, @loop %i1
+	%s =l phi @start 0, @loop %s1
+	%t =l phi @start %k, @loop %t1
+	%u =l phi @start %g, @loop %u1
+	%s1 =l add %n, %s
+	%i1 =l sub %i, 131072
+	%t1 =l add %t, 65535
+	%u1 =l addfo %u, 7
+	%c =w cultl %i1, %n
+	jnz %c, @loop, @end
+@end
+	%x =l xor %s1, %t1
+	%x =l xor %x, %u1
+	ret %x
+}
+SSA
+	want="add [m], ax;adc [m], ax;sub [m], 2;add [m], 65535;adc [m], 0;add [m], 7;"
+	for m in small medium large; do
+		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/add_inplace.err \
+			|| { echo "qbe -m $m failed:"; cat /tmp/add_inplace.err; return 1; }
+		got=$(awk '/^loop:/{p=1;next} /^end:/{p=0} p' "$asm" \
+			| sed -nE 's/^\t(add|adc|sub|sbb) (word )?/\1 /p' \
+			| sed -E 's/\[bp[-+][0-9]+\]/[m]/' | grep '\[m\],' | tr '\n' ';')
+		echo "$m: $got" >&2
+		[ "$got" = "$want" ] || { echo "want $want" >&2; return 1; }
+	done
+}
+
 # Compile-time probe for `volatile` on file-scope GLOBALS (§3j extend phase).
 # A global has no alloc, so markvol can't reach it; minic emits the QBE
 # `volatile` keyword directly on the global's load/store.  Checked at MEDIUM
@@ -1835,6 +1880,9 @@ run "comparisons (the jump reads their flags)" \
 
 run "phis (in their argument's slot)" \
 	run_phi_slot_probe
+
+run "32-bit adds (in their operand's slot)" \
+	run_add_inplace_probe
 
 run "stevie.exe size (<= ${STEVIE_BUDGET}B)" \
 	run_stevie_size "$STEVIE_BUDGET"
