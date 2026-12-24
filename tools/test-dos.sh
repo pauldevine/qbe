@@ -741,6 +741,7 @@ MANIFEST="$BATCH_DIR/manifest.tsv"
 CASE_DESC=()
 CASE_GOLDEN=()
 CASE_OUT=()
+CASE_FILTER=()
 ncases=0
 
 # prep <desc> <build-cmd...> — build-phase wrapper: [built] on success (the
@@ -770,6 +771,8 @@ prep() {
 
 stage_runtime_case() {
 	desc="$1"; exe="$2"; golden="$3"; stdin="${4:-}"
+	# Optional 5th arg = a filter the output goes through before the diff.
+	CASE_FILTER[$ncases]="${5:-cat}"
 	staged="$BATCH_DIR/c$ncases.${exe##*.}"
 	cp "$exe" "$staged"
 	# Optional 4th arg = host file fed as DOS stdin (3rd manifest field);
@@ -779,6 +782,17 @@ stage_runtime_case() {
 	CASE_GOLDEN[$ncases]="$golden"
 	CASE_OUT[$ncases]="$BATCH_DIR/c$ncases.out"
 	ncases=$((ncases + 1))
+}
+
+# test_memory_layout prints where DOS loaded it and where its stack and heap
+# landed.  Those move with the size of the generated code, so the golden holds
+# XXXX for an address and N for a byte count.  Only a value of the expected
+# form is masked: a missing or malformed one still fails the diff.
+mask_layout() {
+	sed -E \
+		-e 's/^(  (PSP segment|Environment seg|(Code|Data|Stack|Extra) segment ?(\([CDSE]S\))?|Stack pointer|Heap start|Heap allocation|Heap end \(approx\)): *)[0-9A-F]{4}$/\1XXXX/' \
+		-e 's/^(  malloc\(100\): *0x)[0-9a-fA-F]{4} \(OK\)$/\1XXXX (OK)/' \
+		-e 's/^(  (Stack used|Stack remaining|Gap): *)[0-9]+ bytes$/\1N bytes/'
 }
 
 flush_runtime_batch() {
@@ -798,7 +812,7 @@ flush_runtime_batch() {
 			echo "[FAIL]"
 			echo "    no output captured (an earlier hang/crash aborted the batch; see /tmp/test-dos-batch.log)"
 			fail=$((fail + 1))
-		elif printf '%s\n' "$(cat "$outf")" \
+		elif printf '%s\n' "$(cat "$outf")" | "${CASE_FILTER[$i]}" \
 				| diff -u "${CASE_GOLDEN[$i]}" - >/tmp/test-dos.out 2>&1; then
 			echo "[ok]"
 			pass=$((pass + 1))
@@ -1557,14 +1571,15 @@ fi
 # poke Victor MMIO (CRTC / 7201 / VIA) that DOSBox lacks — they hang or diverge
 # there — and belong on MAME victor9k (run-victor-sasi.sh), a separate on-target
 # gate.  Built --no-libstub (the §7w real-program default; supplies the
-# __heap_start the test reads for heap-start).  The address/segment lines are
-# DOSBox-loader-derived (run-stable; re-capture on a layout change — the §6v
-# pattern), the PASS verdicts robust.
+# __heap_start the test reads for heap-start).  The address/segment lines move
+# with the code's size, so mask_layout masks them; the PASS verdicts and the
+# other values are compared as printed.
 if prep "dos_test (test_memory_layout)" \
 	build_newlibc_test test_memory_layout --no-libstub; then
 	stage_runtime_case "dos_test (test_memory_layout)" \
 		"$QBE_DIR/build/newlibc-tests/test_memory_layout/test_memory_layout.exe" \
-		"$QBE_DIR/minic/dos/tests/dos_test_memory_layout.golden.txt"
+		"$QBE_DIR/minic/dos/tests/dos_test_memory_layout.golden.txt" \
+		"" mask_layout
 fi
 
 # §6n: the keyboard-input tests — getchar/fgets (stdin_test) and scanf
