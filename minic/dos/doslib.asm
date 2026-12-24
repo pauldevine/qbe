@@ -123,9 +123,11 @@ global _dos_close
 _dos_close:
     push bp
     mov bp, sp
+    push bx                     ; callee-saved
     mov bx, [bp+4]      ; File handle
     mov ah, 3Eh         ; DOS function 3Eh - close file
     int 21h
+    pop bx
     pop bp
     ret
 
@@ -137,16 +139,19 @@ global _dos_read
 _dos_read:
     push bp
     mov bp, sp
+    push bx                     ; callee-saved
     mov bx, [bp+4]      ; File handle
     mov dx, [bp+6]      ; Buffer pointer
     mov cx, [bp+8]      ; Byte count
     mov ah, 3Fh         ; DOS function 3Fh - read from file
     int 21h
     jc .error
+    pop bx
     pop bp
     ret
 .error:
     mov ax, -1
+    pop bx
     pop bp
     ret
 
@@ -158,16 +163,19 @@ global _dos_write
 _dos_write:
     push bp
     mov bp, sp
+    push bx                     ; callee-saved
     mov bx, [bp+4]      ; File handle
     mov dx, [bp+6]      ; Buffer pointer
     mov cx, [bp+8]      ; Byte count
     mov ah, 40h         ; DOS function 40h - write to file
     int 21h
     jc .error
+    pop bx
     pop bp
     ret
 .error:
     mov ax, -1
+    pop bx
     pop bp
     ret
 
@@ -298,15 +306,18 @@ global _dos_malloc
 _dos_malloc:
     push bp
     mov bp, sp
+    push bx                     ; callee-saved
     mov bx, [bp+4]      ; Number of paragraphs
     mov ah, 48h         ; DOS function 48h - allocate memory
     int 21h
     jc .error
     ; AX contains segment address
+    pop bx
     pop bp
     ret
 .error:
     xor ax, ax          ; Return 0 on error
+    pop bx
     pop bp
     ret
 
