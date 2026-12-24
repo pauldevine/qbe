@@ -1074,13 +1074,80 @@ SSA
 	for m in small medium large; do
 		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/live_saves.err \
 			|| { echo "qbe -m $m failed:"; cat /tmp/live_saves.err; return 1; }
-		pushes() {	# pushes <fn>: AX to DX pushed, the prologue's BX among them
-			awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -c 'push [abcd]x'
+		pushes() {	# pushes <fn>: AX to DX pushed after the prologue
+			awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} !p{next}
+				/mov bp, sp/{p=2;next} p==2&&/push/{next} p==2{p=3} p==3' "$asm" \
+				| grep -c 'push [abcd]x'
 		}
-		d=$(($(pushes dead) - 1)); l=$(($(pushes live) - 1))
+		d=$(pushes dead); l=$(pushes live)
 		echo "$m: dead scratch saved $d times, live $l" >&2
 		[ "$m" = small ] || [ "$d" -eq 0 ] || { echo "a dead register is saved" >&2; return 1; }
 		[ "$l" -gt 0 ] || { echo "a register live in the next block is not saved" >&2; return 1; }
+	done
+}
+
+# Compile-time probe for the prologue (i8086/peep.c): a function saves the
+# ones of BX, SI and DI that its body names, all three with inline asm and in
+# an interrupt handler, and the frame's size makes up for those it does not.
+run_prologue_probe() {
+	ssa=/tmp/prologue.ssa
+	asm=/tmp/prologue.asm
+	cat > "$ssa" <<'SSA'
+export function w $none(w %a) {
+@start
+	%b =w add %a, 1
+	ret %b
+}
+export function w $frame(w %a) {
+@start
+	%b =w call $g(w %a)
+	%c =w add %b, 1
+	ret %c
+}
+export function w $one(w %a) {
+@start
+	%b =w call $g(w 1)
+	%c =w add %a, %b
+	ret %c
+}
+export function l $all(l %p, l %q) {
+@start
+	%a =l loadl %p
+	%b =l loadl %q
+	%c =l add %a, %b
+	storel %c, %p
+	%d =l xor %c, %a
+	storel %d, %q
+	%e =l sub %d, %b
+	ret %e
+}
+export function w $asm(w %a) {
+@start
+	asm "int 0x10"
+	ret %a
+}
+interrupt function $isr() {
+@start
+	call $g(w 1)
+	ret
+}
+SSA
+	# the marks of QBE_EMIT_CHK=1 name registers, and change nothing
+	for chk in -uQBE_EMIT_CHK QBE_EMIT_CHK=1; do
+		env $chk "$QBE_DIR/qbe" -t i8086 -m large "$ssa" > "$asm" 2>/tmp/prologue.err \
+			|| { echo "qbe failed:"; cat /tmp/prologue.err; return 1; }
+		frame() {	# frame <fn> <its frame, from `mov bp, sp` to `pop bp`>
+			got=$(awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} !p{next}
+				/mov bp, sp/{p=2;next} p==2&&/(push|pop|sub sp|lea sp|mov sp)/{
+					gsub(/[\t,]/," "); $1=$1; printf "%s; ", $0 } /pop bp/{p=0}' "$asm")
+			[ "$got" = "$2" ] || { echo "$1: got  $got" >&2; echo "$1: want $2" >&2; return 1; }
+		}
+		frame none "pop bp; " || return 1
+		frame frame "sub sp 8; mov sp bp; pop bp; " || return 1
+		frame one "push bx; sub sp 6; lea sp [bp-2]; pop bx; pop bp; " || return 1
+		frame asm "push bx; push si; push di; lea sp [bp-6]; pop di; pop si; pop bx; pop bp; " || return 1
+		frame isr "push bx; push si; push di; sub sp 2; lea sp [bp-6]; pop di; pop si; pop bx; pop bp; " || return 1
+		frame all "push bx; push si; push di; sub sp 16; lea sp [bp-6]; pop di; pop si; pop bx; pop bp; " || return 1
 	done
 }
 
@@ -1130,8 +1197,11 @@ SSA
 			awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -cE "$2"
 		}
 		es=$(($(n few 'push es') + $(n many 'push es')))
-		few=$(($(n few 'push (ax|bx|cx|dx|si|di)') - 3))
-		many=$(($(n many 'push (bx|si|di)') - 3))
+		# less the prologue's, which are as many as the epilogue pops
+		saves() { awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} !p{next}
+			/pop (bx|si|di)/{k++;next} /pop bp/{print k+0;exit} {k=0}' "$asm"; }
+		few=$(($(n few 'push (ax|bx|cx|dx|si|di)') - $(saves few)))
+		many=$(($(n many 'push (bx|si|di)') - $(saves many)))
 		echo "$m: ES saved $es times, a register $few and $many" >&2
 		case $m in
 		small|medium) want=10 ;;
@@ -2095,6 +2165,9 @@ run "qbe -a 2 (alloc4 2-aligned, alloc8 rounded)" \
 
 run "register saves (live ones only)" \
 	run_live_saves_probe
+
+run "prologue (saves what the body names)" \
+	run_prologue_probe
 
 run "far accesses (ES scratch, a free base)" \
 	run_far_access_probe
