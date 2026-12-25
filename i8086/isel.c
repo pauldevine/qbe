@@ -397,13 +397,13 @@ hint_addr_avoid_clobber(Ref r, Fn *fn)
 }
 
 /* Far-data models (compact/large/huge): an address that is a pointer value
- * -- a Kl temp other than a fast local, or a symbol's address -- is a far
- * `seg:off`, and the plain load/store emitters read it as a near or slot
- * operand (`loadub %p` with %p spilled read the spill slot's own byte).
- * selfar() rewrites such an access to the explicit far op a far-data
- * frontend would write (loadf[bhwls], storef[bhwls]), so plain IL means
- * the same in every model.  A fast local keeps its SS-relative [bp+x]
- * access (fixarg's Oaddr). */
+ * -- a Kl temp other than a fast local, a symbol's address, or a number
+ * (0x00400084 is 0040:0084) -- is a far `seg:off`, and the plain load/store
+ * emitters read it as a near or slot operand (`loadub %p` with %p spilled
+ * read the spill slot's own byte).  selfar() rewrites such an access to the
+ * explicit far op a far-data frontend would write (loadf[bhwls],
+ * storef[bhwls]), so plain IL means the same in every model.  A fast local
+ * keeps its SS-relative [bp+x] access (fixarg's Oaddr). */
 static int
 far_data_model(void)
 {
@@ -415,7 +415,7 @@ static int
 far_addr(Ref r, Fn *fn)
 {
 	if (rtype(r) == RCon)
-		return fn->con[r.val].type == CAddr;
+		return fn->con[r.val].type != CUndef;
 	if (rtype(r) == RMem)
 		return 1;  /* foldfar()'s, the only ones here */
 	if (rtype(r) != RTmp || isreg(r) || r.val < Tmp0)

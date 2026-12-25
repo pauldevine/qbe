@@ -401,6 +401,11 @@ RUNTIME_TESTS=(
 	"minic/dos/examples/float_narrow_probe.c:minic/dos/tests/float_narrow_probe.golden.txt:huge"
 	"minic/dos/examples/const_addr_probe.c:minic/dos/tests/const_addr_probe.golden.txt:small"
 	"minic/dos/examples/const_addr_probe.c:minic/dos/tests/const_addr_probe.golden.txt:medium"
+	"minic/dos/examples/const_addr_far_probe.c:minic/dos/tests/const_addr_far_probe.golden.txt:small"
+	"minic/dos/examples/const_addr_far_probe.c:minic/dos/tests/const_addr_far_probe.golden.txt:medium"
+	"minic/dos/examples/const_addr_far_probe.c:minic/dos/tests/const_addr_far_probe.golden.txt:compact"
+	"minic/dos/examples/const_addr_far_probe.c:minic/dos/tests/const_addr_far_probe.golden.txt:large"
+	"minic/dos/examples/const_addr_far_probe.c:minic/dos/tests/const_addr_far_probe.golden.txt:huge"
 	"minic/dos/examples/sized_str_array_probe.c:minic/dos/tests/sized_str_array_probe.golden.txt:small"
 	"minic/dos/examples/sized_str_array_probe.c:minic/dos/tests/sized_str_array_probe.golden.txt:medium"
 	"minic/dos/examples/sized_str_array_probe.c:minic/dos/tests/sized_str_array_probe.golden.txt:compact"
@@ -1556,6 +1561,80 @@ SSA
 	done
 }
 
+# Compile-time probe for a number as the address of a plain load or store (Rust's
+# `0x0040_0084 as *const u8`): in the far-data models it is a seg:off like any
+# other pointer (i8086/isel.c, far_addr), in the near ones a DS offset, always
+# in brackets.  minic writes the far ops itself, so its programs do not show it.
+run_fixed_addr_probe() {
+	ssa=/tmp/fixed_addr.ssa
+	asm=/tmp/fixed_addr.asm
+	cat > "$ssa" <<'SSA'
+export function w $lub() {
+@start
+	%x =w loadub 4194436
+	ret %x
+}
+export function w $lsb() {
+@start
+	%x =w loadsb 4194436
+	ret %x
+}
+export function w $luh() {
+@start
+	%x =w loaduh 4194436
+	ret %x
+}
+export function w $lw() {
+@start
+	%x =w loadw 4194436
+	ret %x
+}
+export function l $ll() {
+@start
+	%x =l loadl 4194436
+	ret %x
+}
+export function $stb(w %v) {
+@start
+	storeb %v, 4194436
+	ret
+}
+export function $sth() {
+@start
+	storeh 7, 4194436
+	ret
+}
+export function $stw(w %v) {
+@start
+	storew %v, 4194436
+	ret
+}
+export function $stl(l %v) {
+@start
+	storel %v, 4194436
+	ret
+}
+SSA
+	for m in small medium compact large huge; do
+		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/fixed_addr.err \
+			|| { echo "qbe -m $m failed:"; cat /tmp/fixed_addr.err; return 1; }
+		for fn in lub lsb luh lw ll stb sth stw stl; do
+			body=$(awk -v f="_$fn:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm")
+			case $m in
+			small|medium)
+				echo "$body" | grep -qF '[132]' ;;
+			*)
+				echo "$body" | grep -qE 'mov (bx|si|di), 64$' &&
+				echo "$body" | grep -qE 'mov (bx|si|di), 132$' &&
+				echo "$body" | grep -qE 'es:\[(bx|si|di)\]' &&
+				! echo "$body" | grep -qF '[132]' ;;
+			esac && ! echo "$body" | grep -qF 4194436 \
+				|| { echo "-m $m: $fn does not access the fixed address:" >&2
+				     echo "$body" >&2; return 1; }
+		done
+	done
+}
+
 # Compile-time probe for `p + n` in a far access (i8086/isel.c, foldfar): n from
 # 0 to 65535 goes into the operand and the add goes; a step that could carry or
 # borrow stays an add (gvn has merged keep's two into p - 8), unless a later one
@@ -2521,6 +2600,9 @@ run "held values (a pointer loaded once)" \
 
 run "far accesses (ES scratch, a free base)" \
 	run_far_access_probe
+
+run "loads and stores at a fixed address" \
+	run_fixed_addr_probe
 
 run "far accesses (p + n in the operand)" \
 	run_far_offset_probe

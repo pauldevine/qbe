@@ -278,8 +278,9 @@ emit_memref(Ref r, Fn *fn, FILE *f)
 			fputc('[', f);
 			emitaddr(pc, f);
 			fputc(']', f);
-		} else
-			fprintf(f, "%"PRIi64, pc->bits.i);
+		} else  /* a literal address, bracketed as %M does */
+			fprintf(f, "[%s%d]", near_seg(r, fn),
+				(int)(pc->bits.i & 0xFFFF));
 	} else if (rtype(r) == RMem) {
 		Mem *m = &fn->mem[r.val];
 		int has_offset = (m->offset.type != CUndef);
@@ -1804,7 +1805,8 @@ emitf(char *s, Ins *i, Fn *fn, FILE *f)
 					 * number made a load read the immediate and a
 					 * store assemble as `mov word 0, _e` (nasm
 					 * error; gcc.dg torture/pr69117). */
-					fprintf(f, "[%s%"PRIi64"]", near_seg(r, fn), pc->bits.i);
+					fprintf(f, "[%s%d]", near_seg(r, fn),
+						(int)(pc->bits.i & 0xFFFF));
 				}
 				break;
 			case RTmp:
