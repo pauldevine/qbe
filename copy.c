@@ -453,9 +453,11 @@ phicopyref(Fn *fn, Blk *b, Phi *p)
 	}
 
 	/* can be replaced by a
-	 * dominating jnz arg */
+	 * dominating jnz arg; the arg
+	 * is a w, so not a wider phi */
 	d = b->idom;
 	if (p->narg != 2
+	|| p->cls != Kw
 	|| d->jmp.type != Jjnz
 	|| !isw1(fn, d->jmp.arg))
 		return R;

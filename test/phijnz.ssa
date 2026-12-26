@@ -1,0 +1,29 @@
+# a wide phi of 1 and 0 is not a copy of the jnz
+# argument that selects it, which is a w
+
+export
+function l $f(w %x, l %y, l %p) {
+@start
+	%c =w cnew %x, 0
+	jnz %c, @one, @zero
+@one
+	jmp @end
+@zero
+	jmp @end
+@end
+	%l =l phi @one 1, @zero 0
+	storel %l, %p
+	%r =l add %l, %y
+	ret %r
+}
+
+# >>> driver
+# extern long long f(int, long long, long long *);
+# int main() {
+#     long long l;
+#     l = -1;
+#     if (f(7, 0x100000000ll, &l) != 0x100000001ll || l != 1) return 1;
+#     l = -1;
+#     return f(0, 0x100000000ll, &l) != 0x100000000ll || l != 0;
+# }
+# <<<
