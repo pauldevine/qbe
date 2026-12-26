@@ -155,6 +155,13 @@ RUNTIME_TESTS=(
 	"minic/dos/examples/fold_w16_probe.c:minic/dos/tests/fold_w16_probe.golden.txt:medium"
 	"minic/dos/examples/fold_w16_probe.c:minic/dos/tests/fold_w16_probe.golden.txt:compact"
 	"minic/dos/examples/fold_w16_probe.c:minic/dos/tests/fold_w16_probe.golden.txt:small"
+	# GVN took a long that is 1 or 0 by a branch for the branch's 16-bit
+	# condition (copy.c, phicopyref): its high half was garbage, `return s`
+	# included.  Found by rustc_codegen_qbe (f64 as f32, inlined).
+	"minic/dos/examples/phi_jnz_class_probe.c:minic/dos/tests/phi_jnz_class_probe.golden.txt:small"
+	"minic/dos/examples/phi_jnz_class_probe.c:minic/dos/tests/phi_jnz_class_probe.golden.txt:medium"
+	"minic/dos/examples/phi_jnz_class_probe.c:minic/dos/tests/phi_jnz_class_probe.golden.txt:compact"
+	"minic/dos/examples/phi_jnz_class_probe.c:minic/dos/tests/phi_jnz_class_probe.golden.txt:large"
 	# Extern/multi-decl sized-array declarators (§4z): a BARE-NUM dimension
 	# (extern char a[65024];) reduces through ext_decllist as an op-B node
 	# the EXTERN walkers treated as a SCALAR — references then LOADED the
