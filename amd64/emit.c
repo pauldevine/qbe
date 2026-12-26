@@ -176,7 +176,8 @@ slot(Ref r, E *e)
 			return 4*-s;
 	}
 	else if (e->fp == RSP)
-		return 4*s + e->nclob*8;
+		/* slots are aligned from their end */
+		return 4*(s + (-e->fn->slot & 3)) + e->nclob*8;
 	else if (e->fn->vararg) {
 		if (T.windows)
 			return -4 * (e->fn->slot - s);
