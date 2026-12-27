@@ -1,0 +1,40 @@
+# the slots of a leaf function are aligned
+# even if their total size is not a multiple of 16
+
+export
+function l $f1() {
+@start
+	%a =l alloc4 12
+	%b =l alloc16 16
+	%x =l and %a, 3
+	%y =l and %b, 15
+	%r =l or %x, %y
+	ret %r
+}
+
+export
+function l $f2() {
+@start
+	%a =l alloc8 8
+	%b =l alloc16 16
+	%x =l and %a, 7
+	%y =l and %b, 15
+	%r =l or %x, %y
+	ret %r
+}
+
+export
+function l $f3() {
+@start
+	%a =l alloc4 4
+	%b =l alloc8 8
+	%x =l and %a, 3
+	%y =l and %b, 7
+	%r =l or %x, %y
+	ret %r
+}
+
+# >>> driver
+# extern long f1(void), f2(void), f3(void);
+# int main() { return f1() || f2() || f3(); }
+# <<<
