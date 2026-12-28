@@ -778,7 +778,8 @@ load32_axdx_con(Con *pc, FILE *f)
  *
  * The base is whichever of BX, SI and DI holds no value needed later; when
  * all three do, one is pushed.  A Mem is isel's `p + n` (foldfar): p is
- * loaded and n goes into the operand, es:[bx+n]. */
+ * loaded and n goes into the operand, es:[bx+n].  A Mem's index, a 16-bit
+ * register, is added to the loaded base. */
 
 typedef struct FarBase {
 	int reg;       /* the base register, loaded with the offset */
@@ -807,9 +808,12 @@ far_reads(Ref ptr, Ref val, Fn *fn)
 {
 	uint u;
 
-	if (rtype(ptr) == RMem)
-		ptr = fn->mem[ptr.val].base;
 	u = isgpr(val) ? GPRBIT(val.val) : 0;
+	if (rtype(ptr) == RMem) {
+		if (isgpr(fn->mem[ptr.val].index))
+			u |= GPRBIT(fn->mem[ptr.val].index.val);
+		ptr = fn->mem[ptr.val].base;
+	}
 	if (rtype(ptr) == RTmp)
 		u |= GPRBIT(RAX) | GPRBIT(RDX);
 	/* a pointer in a pair is read before the base is written */
@@ -851,15 +855,61 @@ far_open(Ref ptr, uint live, uint reads, Fn *fn, FILE *f)
 	FarBase b;
 	Con *c;
 	const char *r;
+	Ref x;
+	uint lo;
 
 	b.off = 0;
+	x = R;
 	if (rtype(ptr) == RMem) {
 		b.off = fn->mem[ptr.val].offset.bits.i;
+		x = fn->mem[ptr.val].index;
 		ptr = fn->mem[ptr.val].base;
 	}
 	b.es_saved = !i8086_fardata();
 	if (b.es_saved)
 		fprintf(f, "\tpush es\n");
+	if (!req(x, R)) {
+		if (!isgpr(x) || rtype(ptr) != RSlot)
+			die("i8086: a far access's index or base is misplaced");
+		reads |= GPRBIT(x.val);
+		if ((reads & GPRBIT(RBX)) && (reads & GPRBIT(RSI))
+		 && (reads & GPRBIT(RDI))) {
+			/* no other base: the index's register, which is one
+			 * (a stored value takes two at most) */
+			b.reg = x.val;
+			if (!isbase(b.reg))
+				die("i8086: no base register for a far access");
+			b.saved = (live & GPRBIT(b.reg)) != 0;
+			if (b.saved)
+				fprintf(f, "\tpush %s\n", rname[b.reg]);
+			fprintf(f, "\tmov es, ");
+			cmpword(ptr, 1, fn, f);
+			fprintf(f, "\n\tadd %s, ", rname[b.reg]);
+			cmpword(ptr, 0, fn, f);
+			fputc('\n', f);
+			return b;
+		}
+		lo = ispair(ptr) ? GPRBIT(pairreg(ptr, 0)) : 0;
+		if (ispair(ptr) && isbase(pairreg(ptr, 0))
+		 && !((live | reads) & lo)) {
+			/* the pointer dies here */
+			b.reg = pairreg(ptr, 0);
+			b.saved = 0;
+		} else
+			b.reg = far_scratch(bases, 3, live, reads,
+				&b.saved, f);
+		r = rname[b.reg];
+		if (ispair(ptr)) {
+			fprintf(f, "\tmov es, %s\n", rname[pairreg(ptr, 1)]);
+			if (b.reg != pairreg(ptr, 0))
+				fprintf(f, "\tmov %s, %s\n", r,
+					rname[pairreg(ptr, 0)]);
+		} else
+			fprintf(f, "\tles %s, [bp%+ld]\n", r,
+				(long)slot(ptr, fn));
+		fprintf(f, "\tadd %s, %s\n", r, rname[x.val]);
+		return b;
+	}
 	if (ispair(ptr) && isbase(pairreg(ptr, 0))) {
 		b.reg = pairreg(ptr, 0);
 		b.saved = 0;

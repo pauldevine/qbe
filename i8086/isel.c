@@ -433,7 +433,13 @@ far_addr(Ref r, Fn *fn)
  * does.  A negative n may borrow: p can be the end of a 65,536-byte object,
  * which is seg+1:0.  Such an add stays, unless a later one brings the sum
  * back to 0 or more.  addfo and subfo wrap by definition, and fold with any
- * constant.  The huge model folds nothing. */
+ * constant.  The huge model folds nothing.
+ *
+ * `addfo p, i` goes in too, as the Mem's index: only i's low word counts, and
+ * sel() reads it into a 16-bit temporary just before the access.  It is done
+ * where the access is all the sum is for, and in no deeper a loop: otherwise
+ * one sum serves many.  Below it only steps forward fold, since the sum of
+ * them no longer says that p is not the end. */
 static int
 faraddr_arg(Ins *i)
 {
@@ -496,26 +502,65 @@ fardrop(Ref r, Fn *fn)
 	}
 }
 
+/* If r is `addfo p, i`, with i no constant, and used once, from a block as
+ * deep in loops as it is or less deep, give p and i. */
+static int
+farindex(Ref r, Ref *p, Ref *x, Blk *b, Fn *fn)
+{
+	Ins *i;
+	Tmp *t;
+
+	if (rtype(r) != RTmp || !far_addr(r, fn))
+		return 0;
+	t = &fn->tmp[r.val];
+	i = t->def;
+	if (!i || t->ndef != 1 || t->nuse != 1 || i->op != Oaddfo
+	 || fn->rpo[t->bid]->loop < b->loop)
+		return 0;
+	if (rtype(i->arg[0]) != RTmp || !far_addr(i->arg[0], fn)
+	 || rtype(i->arg[1]) != RTmp || !far_addr(i->arg[1], fn))
+		return 0;
+	*p = i->arg[0];
+	*x = i->arg[1];
+	return 1;
+}
+
 static void
 foldfar(Fn *fn)
 {
 	Blk *b;
 	Ins *i;
 	Mem *m;
-	Ref r, p, base;
+	Ref r, p, x, q, base, index;
 	int64_t n, sum, off, foff;
-	int a, w;
+	int a, w, once;
 
 	if (T.memmodel != Mcompact && T.memmodel != Mlarge)
 		return;
+	fillloop(fn);
 	for (b = fn->start; b; b = b->link)
 		for (i = b->ins; i < &b->ins[b->nins]; i++) {
 			a = faraddr_arg(i);
 			if (a == -1)
 				continue;
-			base = R;
+			base = index = q = R;
 			sum = off = foff = 0;
-			for (r = i->arg[a]; faradd(r, &p, &n, &w, fn); r = p) {
+			once = 1;
+			for (r = i->arg[a];; r = p) {
+				if (req(index, R) && once && sum >= 0
+				 && sum <= 0xFFFF
+				 && farindex(r, &p, &x, b, fn)) {
+					q = r;
+					base = p;
+					index = x;
+					foff = off;
+					continue;
+				}
+				if (!faradd(r, &p, &n, &w, fn))
+					break;
+				if (!req(index, R) && (w || n < 0))
+					break;
+				once &= fn->tmp[r.val].nuse == 1;
 				off += n;
 				if (!w)
 					sum += n;
@@ -528,13 +573,21 @@ foldfar(Fn *fn)
 				continue;
 			vgrow(&fn->mem, ++fn->nmem);
 			m = &fn->mem[fn->nmem-1];
-			*m = (Mem){.base = base, .index = R};
+			*m = (Mem){.base = base, .index = index};
 			m->offset.type = CBits;
 			m->offset.bits.i = foff & 0xFFFF;
 			fn->tmp[base.val].nuse++;
 			r = i->arg[a];
 			i->arg[a] = MEM(fn->nmem-1);
 			fardrop(r, fn);
+			if (!req(q, R)) {
+				/* the sum goes; its index's use is the Mem's */
+				assert(fn->tmp[q.val].nuse == 0);
+				p = fn->tmp[q.val].def->arg[0];
+				*fn->tmp[q.val].def = (Ins){.op = Onop};
+				fn->tmp[q.val].def = 0;
+				fardrop(p, fn);
+			}
 		}
 }
 
@@ -596,6 +649,28 @@ selfar(Ins i, Fn *fn)
 		sel((Ins){.op = ext, .cls = i.cls, .to = i.to, .arg = {v}}, fn);
 	sel((Ins){.op = op, .cls = Kw, .to = v, .arg = {i.arg[0]}}, fn);
 	return 1;
+}
+
+/* The index of a far access is the low word of a 32-bit value: read it into a
+ * register. */
+static void
+farlow(Ins *i, Fn *fn)
+{
+	Mem *m;
+	Ref x;
+	int a;
+
+	for (a = 0; a < 2; a++) {
+		if (rtype(i->arg[a]) != RMem)
+			continue;
+		m = &fn->mem[i->arg[a].val];
+		if (rtype(m->index) != RTmp
+		 || fn->tmp[m->index.val].cls != Kl)
+			continue;
+		x = m->index;
+		m->index = newtmp("farx", Kw, fn);
+		emit(Ocopy, Kw, m->index, x, R);
+	}
 }
 
 static void
@@ -680,6 +755,7 @@ sel(Ins i, Fn *fn)
 		i0 = curi; /* fixarg() can change curi */
 		fixarg(&i0->arg[0], argcls(&i, 0), i0, fn);
 		fixarg(&i0->arg[1], argcls(&i, 1), i0, fn);
+		farlow(i0, fn);
 
 		/* Steer address temps away from AX/CX/DX for near load/store
 		 * ops (see hint_addr_avoid_clobber for rationale).  Loads

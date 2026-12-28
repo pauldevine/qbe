@@ -96,7 +96,7 @@ address(Ref r, int far, Fn *fn)
 		return far ? 3 : 1;
 	case RMem:
 		m = &fn->mem[r.val];
-		if (!req(m->index, R)
+		if ((!req(m->index, R) && !(far && isreg(m->index)))
 		 || (m->offset.type != CBits && m->offset.type != CUndef))
 			return -1;
 		if (far)
@@ -347,7 +347,10 @@ scratch(Ins *i, Fn *fn, uint used)
 		if (isfar(i->op) || rtype(p) != RSlot
 		 || rsval(p) >= fn->arg_slot_top)
 			if ((isfar(i->op) || rtype(p) == RSlot)
-			 && !(ispair(p) && bases & GPRBIT(pairreg(p, 0))))
+			 && !(ispair(p) && bases & GPRBIT(pairreg(p, 0))
+			   && !(rtype(i->arg[a]) == RMem
+			    && !req(fn->mem[i->arg[a].val].index, R)
+			    && used & GPRBIT(pairreg(p, 0)))))
 				s |= firstfree(bases, used);
 		if (wide && !ispair(a ? i->arg[0] : i->to)
 		 && !(a && rtype(i->arg[0]) == RCon))
