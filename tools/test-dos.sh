@@ -1879,6 +1879,100 @@ SSA
 	done
 }
 
+# Compile-time probe for counting loops (i8086/count.c): `i < n` is `i != n`, with no
+# sbb, where i begins at 0 and steps by 1 behind the test (up, down's `i >= n` and a
+# constant limit).  It stays an order where i may begin past n (from), jumps over it
+# (two), steps before the test (early) or n changes in the loop (moves).  A slot's
+# `i + 1` (mem) is inc, with a jump past the high word's, and low words that differ jump
+# straight to the body.
+run_count_probe() {
+	ssa=/tmp/count.ssa
+	asm=/tmp/count.asm
+	loop() {	# loop <fn> <first i> <test> <step> [<n in the loop>]
+		cat <<SSA
+export function \$$1(l %p, l %m) {
+@start
+	%i =l copy $2
+	%n =l copy %m
+@h
+	%c =w $3
+	jnz %c, @b, @x
+@b
+	call \$g(l %i)
+	%i =l add %i, $4
+	${5:-%z =w copy 0}
+	jmp @h
+@x
+	ret
+}
+SSA
+	}
+	{
+		loop up 0 "cultl %i, %n" 1
+		loop up2 0 "cugtl %n, %i" 1
+		loop con 0 "cultl %i, 70000" 1
+		loop from %p "cultl %i, %n" 1
+		loop two 0 "cultl %i, %n" 2
+		loop moves 0 "cultl %i, %n" 1 "%n =l call \$g(l %i)"
+		loop sign 0 "csltl %i, %n" 1
+		cat <<'SSA'
+export function $down(l %p, l %n) {
+@start
+@h
+	%i =l phi @start 0, @b %j
+	%c =w cugel %i, %n
+	jnz %c, @x, @b
+@b
+	call $g(l %i)
+	%j =l add %i, 1
+	jmp @h
+@x
+	ret
+}
+export function l $mem(l %p, l %n) {
+@start
+@h
+	%i =l phi @start 0, @b %j
+	%k =l phi @start %p, @b %q
+	%c =w cultl %i, %n
+	jnz %c, @b, @x
+@b
+	call $g(l %i)
+	%j =l add %i, 1
+	%q =l add %k, 1
+	jmp @h
+@x
+	ret %k
+}
+export function $early(l %p, l %n) {
+@start
+@h
+	%i =l phi @start 0, @b %j
+	%j =l add %i, 1
+	%c =w cultl %j, %n
+	jnz %c, @b, @x
+@b
+	call $g(l %i)
+	jmp @h
+@x
+	ret
+}
+SSA
+	} > "$ssa"
+	for m in small large; do
+		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/count.err \
+			|| { echo "qbe -m $m failed:"; cat /tmp/count.err; return 1; }
+		n() {	# n <fn> <regex>: the matching lines in fn
+			awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -cE "$2"
+		}
+		got=
+		for f in up up2 con down from two moves sign early; do got="$got$(n $f '	sbb ') "; done
+		got="$got/ $(n mem '	inc word') $(n mem '	jnz .Lcarry') $(n mem '	(sbb|adc) .*\[') $(n mem 'Lcmp_ne')"
+		echo "$m: $got" >&2
+		[ "$got" = "0 0 0 0 1 1 1 1 1 / 2 1 0 0" ] || { echo "want 0 0 0 0 1 1 1 1 1 / 2 1 0 0" >&2; return 1; }
+	done
+}
+
 # Compile-time probe for comparisons that jump on their own flags (i8086/isel.c,
 # seljmp): no 0 or 1 is made for one that only the jump reads, a 32-bit order
 # is cmp and sbb with one jump, and equality with 0 is an `or`.  In addr a phi's
@@ -2009,7 +2103,7 @@ SSA
 
 # Compile-time probe for a 32-bit add or sub in its operand's slot (i8086/emit.c,
 # emitinplace): a constant is added to memory, only the high word when the low
-# one is 0; another slot's words go through one register; a far pointer's add
+# one is 0, and only the carry when the high one is (emitstep); another slot's words go through one register; a far pointer's add
 # changes its offset alone.  By default %s and %i are in registers (i8086/pair.c),
 # and the rest is emitted by binpair.
 run_add_inplace_probe() {
@@ -2036,7 +2130,7 @@ export function l $f(l %n, l %k, l %g) {
 }
 SSA
 	for m in small medium large small.nopair medium.nopair large.nopair; do
-		want="add [m], 65535;adc [m], 0;add [m], 7;"
+		want="add [m], 65535;inc [m];add [m], 7;"
 		off=
 		case $m in *.nopair)
 			off=QBE_NOPAIR=1
@@ -2045,8 +2139,8 @@ SSA
 		env $off "$QBE_DIR/qbe" -t i8086 -m ${m%.*} "$ssa" > "$asm" 2>/tmp/add_inplace.err \
 			|| { echo "qbe -m $m failed:"; cat /tmp/add_inplace.err; return 1; }
 		got=$(awk '/^loop:/{p=1;next} /^end:/{p=0} p' "$asm" \
-			| sed -nE 's/^\t(add|adc|sub|sbb) (word )?/\1 /p' \
-			| sed -E 's/\[bp[-+][0-9]+\]/[m]/' | grep '\[m\],' | tr '\n' ';')
+			| sed -nE 's/^\t(add|adc|sub|sbb|inc) (word )?/\1 /p' \
+			| sed -E 's/\[bp[-+][0-9]+\]/[m]/' | grep -E '^[a-z]+ \[m\]' | tr '\n' ';')
 		echo "$m: $got" >&2
 		[ "$got" = "$want" ] || { echo "want $want" >&2; return 1; }
 	done
@@ -2792,6 +2886,9 @@ run "far accesses (p + n in the operand)" \
 
 run "far accesses (an index added to the base)" \
 	run_far_index_probe
+
+run "counting loops (i < n is i != n)" \
+	run_count_probe
 
 run "comparisons (the jump reads their flags)" \
 	run_cmp_flags_probe
