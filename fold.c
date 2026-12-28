@@ -84,15 +84,9 @@ foldint(Con *res, int op, int w, Con *cl, Con *cr)
 	case Oextub: x = (uint8_t)l.u;  break;
 	case Oextsh: x = (int16_t)l.u;  break;
 	case Oextuh: x = (uint16_t)l.u; break;
-	/* On i8086 (T.wordsz==2) `w` is 16 bits and extuw widens the
-	 * 16-bit word (xor dx, dx).  extsw of a constant keeps the 32-bit
-	 * fold on purpose: minic types a hex literal up to 0xFFFF as `int`
-	 * (C says unsigned) and widens it by extsw, so `(U32)0xCCCD` and
-	 * `(char *)0x9000` rely on `extsw 52429` folding to 52429, not to
-	 * the machine's 0xFFFFCCCD (kl_ternary_mul_probe, ptr_relational_
-	 * probe, phase_bprime_probe).  A folded `w` result is sign-extended
-	 * from 16 bits (foldw16), so extsw of one is the machine's value. */
-	case Oextsw: x = (int32_t)l.u;  break;
+	/* On i8086 (T.wordsz==2) `w` is 16 bits: extsw is cwd and
+	 * extuw is xor dx, dx. */
+	case Oextsw: x = T.wordsz == 2 ? (int16_t)l.u : (int32_t)l.u; break;
 	case Oextuw: x = T.wordsz == 2 ? (uint16_t)l.u : (uint32_t)l.u; break;
 	case Ostosi: x = w ? (int64_t)cl->bits.s : (int32_t)cl->bits.s; break;
 	case Ostoui: x = w ? (uint64_t)cl->bits.s : (uint32_t)cl->bits.s; break;
@@ -191,8 +185,8 @@ foldflt(Con *res, int op, int w, Con *cl, Con *cr)
 		case Oneg: xd = -ld; break;
 		case Odiv: xd = ld / rd; break;
 		case Omul: xd = ld * rd; break;
-		case Oswtof: xd = (int32_t)cl->bits.i; break;
-		case Ouwtof: xd = (uint32_t)cl->bits.i; break;
+		case Oswtof: xd = T.wordsz == 2 ? (int16_t)cl->bits.i : (int32_t)cl->bits.i; break;
+		case Ouwtof: xd = T.wordsz == 2 ? (uint16_t)cl->bits.i : (uint32_t)cl->bits.i; break;
 		case Osltof: xd = (int64_t)cl->bits.i; break;
 		case Oultof: xd = (uint64_t)cl->bits.i; break;
 		case Oexts: xd = cl->bits.s; break;
@@ -210,8 +204,8 @@ foldflt(Con *res, int op, int w, Con *cl, Con *cr)
 		case Oneg: xs = -ls; break;
 		case Odiv: xs = ls / rs; break;
 		case Omul: xs = ls * rs; break;
-		case Oswtof: xs = (int32_t)cl->bits.i; break;
-		case Ouwtof: xs = (uint32_t)cl->bits.i; break;
+		case Oswtof: xs = T.wordsz == 2 ? (int16_t)cl->bits.i : (int32_t)cl->bits.i; break;
+		case Ouwtof: xs = T.wordsz == 2 ? (uint16_t)cl->bits.i : (uint32_t)cl->bits.i; break;
 		case Osltof: xs = (int64_t)cl->bits.i; break;
 		case Oultof: xs = (uint64_t)cl->bits.i; break;
 		case Otruncd: xs = cl->bits.d; break;

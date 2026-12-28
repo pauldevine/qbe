@@ -143,20 +143,35 @@ rcmp(Ref a, Ref b)
 	return a.val - b.val;
 }
 
+/* the bits of a constant that a s/w use
+ * reads: 32, and for a w on i8086 16; there
+ * a constant that is a 16-bit number, signed
+ * or not, stays as it is written, and a cast
+ * to s reads all 32 bits of the float */
+static int64_t
+usebits(int op, int cls, int64_t v)
+{
+	v &= 0xffffffff;
+	if (T.wordsz == 2 && cls == Kw && op != Ocast)
+	if (v > 0xffff && v < 0xffff8000)
+		v &= 0xffff;
+	return v;
+}
+
 static void
 normins(Fn *fn, Ins *i)
 {
 	uint n;
-	int64_t v;
+	int64_t v, v1;
 	Ref r;
 
 	/* truncate constant bits to
-	 * 32 bits for s/w uses */
+	 * the width of s/w uses */
 	for (n=0; n<2; n++) {
 		if (!KWIDE(argcls(i, n)))
 		if (isconbits(fn, i->arg[n], &v))
-		if ((v & 0xffffffff) != v)
-			i->arg[n] = getcon(v & 0xffffffff, fn);
+		if ((v1 = usebits(i->op, argcls(i, n), v)) != v)
+			i->arg[n] = getcon(v1, fn);
 	}
 	/* order arg[0] <= arg[1] for
 	 * commutative ops, preferring
@@ -422,7 +437,7 @@ dedupjmp(Fn *fn, Blk *b)
 	if (b->s1 == b->s2
 	|| isconbits(fn, b->jmp.arg, &v)
 	|| zeroval(fn, b, b->jmp.arg, Kw, &z)) {
-		if (v == 0 || z)
+		if (usebits(Oxxx, Kw, v) == 0 || z)
 			b->s1 = b->s2;
 		/* we later move active ins out of dead blks */
 		b->s2 = 0;

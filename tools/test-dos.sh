@@ -155,6 +155,13 @@ RUNTIME_TESTS=(
 	"minic/dos/examples/fold_w16_probe.c:minic/dos/tests/fold_w16_probe.golden.txt:medium"
 	"minic/dos/examples/fold_w16_probe.c:minic/dos/tests/fold_w16_probe.golden.txt:compact"
 	"minic/dos/examples/fold_w16_probe.c:minic/dos/tests/fold_w16_probe.golden.txt:small"
+	# A constant cut to 16 bits kept its high half through a copy: `if ((int)
+	# 65536L)` was taken and its extsw was 65536.  minic's own wide int
+	# literals (0xCCCD, `float f = 40000`) no longer go through extsw, swtof.
+	"minic/dos/examples/wconst_probe.c:minic/dos/tests/wconst_probe.golden.txt:small"
+	"minic/dos/examples/wconst_probe.c:minic/dos/tests/wconst_probe.golden.txt:medium"
+	"minic/dos/examples/wconst_probe.c:minic/dos/tests/wconst_probe.golden.txt:compact"
+	"minic/dos/examples/wconst_probe.c:minic/dos/tests/wconst_probe.golden.txt:large"
 	# GVN took a long that is 1 or 0 by a branch for the branch's 16-bit
 	# condition (copy.c, phicopyref): its high half was garbage, `return s`
 	# included.  Found by rustc_codegen_qbe (f64 as f32, inlined).
@@ -907,7 +914,7 @@ build_runtime_probe() {
 	case "$base" in fardata_probe|farglobal_probe|farstruct_ptr_probe|slotarray_probe|gc_bigheap_probe|gc_churn_probe) farstatic=1 ;; esac
 	# Soft-float probes link the single-precision soft-float helper library.
 	sfflag=""
-	case "$base" in softfloat_probe|float_literal_probe|float_fardata_probe|softlibm_probe|softtrig_probe|double_float_probe|float_arg_coerce_probe|float_cmp_cx_probe|mathfns_probe|float_dblptr_probe|const_float_init_probe|float_narrow_probe) sfflag="--softfloat" ;; esac
+	case "$base" in softfloat_probe|float_literal_probe|float_fardata_probe|softlibm_probe|softtrig_probe|double_float_probe|float_arg_coerce_probe|float_cmp_cx_probe|mathfns_probe|float_dblptr_probe|const_float_init_probe|float_narrow_probe|wconst_probe) sfflag="--softfloat" ;; esac
 	# Split-stack probe builds with SS in its own segment (qbe -s +
 	# omf_link --separate-stack); its ok8 asserts stack seg != DGROUP seg.
 	ssflag=""
@@ -1565,6 +1572,105 @@ SSA
 		[ "$many" -gt 0 ] || { echo "no base saved with all three live" >&2; return 1; }
 		[ "$(n few 'word ptr es:\[(bx|si|di)\], 7$')" -eq 1 ] \
 			|| { echo "a constant is not stored directly" >&2; return 1; }
+	done
+}
+
+# Compile-time probe for a `w` constant wider than 16 bits (Rust's `i32::MIN as
+# i16 as i64`): every reader must see its low 16 bits, whether the constant is
+# written, copied from an `l`, folded or a phi's; but a cast to `s` reads the 32
+# bits of the float.  Each function's result is a
+# constant; the last value moved into AX and into DX is compared.
+run_wconst_asm_probe() {
+	ssa=/tmp/wconst.ssa
+	asm=/tmp/wconst.asm
+	cat > "$ssa" <<'SSA'
+export function l $direct(l %p) {
+@s
+	%r =l extsw 2147483648
+	ret %r
+}
+export function l $copylit(l %p) {
+@s
+	%a =w copy 2147483648
+	%r =l extsw %a
+	ret %r
+}
+export function l $copyl(l %p) {
+@s
+	%b =l copy 2147483648
+	%a =w copy %b
+	%r =l extsw %a
+	ret %r
+}
+export function l $found(l %p) {
+@s
+	%b =l add 2147483647, 1
+	%a =w copy %b
+	%r =l extsw %a
+	ret %r
+}
+export function l $lit16(l %p) {
+@s
+	%r =l extsw 52429
+	ret %r
+}
+export function l $copy16(l %p) {
+@s
+	%a =w copy 52429
+	%r =l extsw %a
+	ret %r
+}
+export function l $viaphi(l %p) {
+@s
+	jnz %p, @x, @y
+@x
+	%c =w copy 2147483648
+	jmp @z
+@y
+	%d =w copy 2147483648
+	jmp @z
+@z
+	%a =w phi @x %c, @y %d
+	%r =l extsw %a
+	ret %r
+}
+export function w $jnz() {
+@s
+	%a =w copy 65536
+	jnz %a, @x, @y
+@x
+	ret 1
+@y
+	ret 2
+}
+export function w $jnzphi(w %p) {
+@s
+	jnz %p, @x, @y
+@x
+	jmp @z
+@y
+	jmp @z
+@z
+	%a =w phi @x 65536, @y 65536
+	jnz %a, @t, @u
+@t
+	ret 1
+@u
+	ret 2
+}
+export function s $castlit() {
+@s
+	%r =s cast 1065353216
+	ret %r
+}
+SSA
+	for m in small medium compact large huge; do
+		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/wconst.err \
+			|| { echo "qbe -m $m failed:"; cat /tmp/wconst.err; return 1; }
+		got=$(awk '/^_[a-z0-9]+:/{n=$1} /^\tmov (ax|dx), [0-9]+$/{r=$2; v[n r]=$3 % 65536}
+			/end function/{printf "%s%s/%s ", n, v[n "ax,"], v[n "dx,"]}' "$asm")
+		want="_direct:0/0 _copylit:0/0 _copyl:0/0 _found:0/0 _lit16:52429/65535 _copy16:52429/65535 _viaphi:0/0 _jnz:2/ _jnzphi:2/ _castlit:0/16256 "
+		[ "$got" = "$want" ] || { echo "-m $m: got  $got"; echo "want $want"; return 1; } >&2
 	done
 }
 
@@ -2610,6 +2716,9 @@ run "far accesses (ES scratch, a free base)" \
 
 run "loads and stores at a fixed address" \
 	run_fixed_addr_probe
+
+run "a w constant wider than 16 bits" \
+	run_wconst_asm_probe
 
 run "far accesses (p + n in the operand)" \
 	run_far_offset_probe
