@@ -2221,6 +2221,25 @@ symb_operand(Symb s, char *buf, size_t n)
 	}
 }
 
+/* The op that converts an integer to a long.  A constant holds its whole
+ * value, not a 16-bit one: `(U32)0xCCCD` is 52429 though the literal is
+ * typed int, so it is copied; an extsw would make it negative. */
+static const char *
+widenop(Symb s)
+{
+	if (ISUNSIGNED(s.ctyp))
+		return "extuw";
+	return s.t == Con ? "copy" : "extsw";
+}
+
+/* The op that converts an integer to a float; a constant goes by its
+ * whole value here too (`float f = 40000`). */
+static const char *
+itofop(Symb s)
+{
+	return s.t == Con || KIND(s.ctyp) == LNG ? "sltof" : "swtof";
+}
+
 void
 sext(Symb *s)
 {
@@ -2282,10 +2301,7 @@ prom(int op, Symb *l, Symb *r)
 		/* Convert integer to floating-point if needed */
 		if (!ISFLOAT(l->ctyp)) {
 			fprintf(of, "\t%%t%d =%c ", tmp, irtyp(target_type));
-			if (KIND(l->ctyp) == LNG)
-				fprintf(of, "sltof ");
-			else
-				fprintf(of, "swtof ");
+			fprintf(of, "%s ", itofop(*l));
 			psymb(*l);
 			fprintf(of, "\n");
 			l->t = Tmp;
@@ -2310,10 +2326,7 @@ prom(int op, Symb *l, Symb *r)
 
 		if (!ISFLOAT(r->ctyp)) {
 			fprintf(of, "\t%%t%d =%c ", tmp, irtyp(target_type));
-			if (KIND(r->ctyp) == LNG)
-				fprintf(of, "sltof ");
-			else
-				fprintf(of, "swtof ");
+			fprintf(of, "%s ", itofop(*r));
 			psymb(*r);
 			fprintf(of, "\n");
 			r->t = Tmp;
@@ -3099,7 +3112,7 @@ coerce_arg(Symb s, unsigned ptyp)
 	 * silent no-op (§4x). */
 	if (ISFLOAT(ptyp) && !ISFLOAT(s.ctyp)) {
 		fprintf(of, "\t%%t%d =%c %s ", tmp, irtyp_ret(ptyp),
-		    KIND(s.ctyp) == LNG ? "sltof" : "swtof");
+		    itofop(s));
 		psymb(s);
 		fprintf(of, "\n");
 		s.t = Tmp;
@@ -3791,7 +3804,7 @@ expr(Node *n)
 				e.t = Tmp; e.u.n = tmp++; e.ctyp = sr.ctyp;
 				fprintf(of, "\t");
 				psymb(e);
-				fprintf(of, " =l %s ", ISUNSIGNED(s0.ctyp) ? "extuw" : "extsw");
+				fprintf(of, " =l %s ", widenop(s0));
 				psymb(s0);
 				fprintf(of, "\n");
 				s0 = e;
@@ -3804,7 +3817,7 @@ expr(Node *n)
 				e.t = Tmp; e.u.n = tmp++; e.ctyp = sr.ctyp;
 				fprintf(of, "\t");
 				psymb(e);
-				fprintf(of, " =l %s ", ISUNSIGNED(s1.ctyp) ? "extuw" : "extsw");
+				fprintf(of, " =l %s ", widenop(s1));
 				psymb(s1);
 				fprintf(of, "\n");
 				s1 = e;
@@ -4377,7 +4390,7 @@ expr(Node *n)
 			fprintf(of, "\t");
 			psymb(sr);
 			fprintf(of, " =%c %s ", irtyp(sr.ctyp),
-				KIND(sr.ctyp) == LNG ? "sltof" : "swtof");
+				itofop(s0));
 			psymb(s0);
 			fprintf(of, "\n");
 		} else {
@@ -4396,7 +4409,7 @@ expr(Node *n)
 			psymb(sr);
 			if (dst == 'l' && src == 'w') {
 				fprintf(of, " =l %s ",
-					ISUNSIGNED(s0.ctyp) ? "extuw" : "extsw");
+					widenop(s0));
 			} else {
 				fprintf(of, " =%c copy ", dst);
 			}
@@ -4616,10 +4629,7 @@ expr(Node *n)
 		if (ISFLOAT(s1.ctyp) && !ISFLOAT(s0.ctyp)) {
 			/* Convert int to float/double */
 			fprintf(of, "\t%%t%d =%c ", tmp, irtyp(s1.ctyp));
-			if (KIND(s0.ctyp) == LNG)
-				fprintf(of, "sltof ");
-			else
-				fprintf(of, "swtof ");
+			fprintf(of, "%s ", itofop(s0));
 			psymb(s0);
 			fprintf(of, "\n");
 			s0.t = Tmp;
@@ -5530,7 +5540,7 @@ stmt(Stmt *s, int b, int c)
 			 * narrowing conversions are handled too for completeness. */
 			if (ISFLOAT(curfntyp) && !ISFLOAT(x.ctyp)) {
 				fprintf(of, "\t%%t%d =%c ", tmp, irtyp(curfntyp));
-				fprintf(of, KIND(x.ctyp) == LNG ? "sltof " : "swtof ");
+				fprintf(of, "%s ", itofop(x));
 				psymb(x);
 				fprintf(of, "\n");
 				x.t = Tmp; x.ctyp = curfntyp; x.u.n = tmp++;
