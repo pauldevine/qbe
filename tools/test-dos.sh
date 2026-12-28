@@ -1812,6 +1812,73 @@ SSA
 	done
 }
 
+# Compile-time probe for `addfo p, i` in a far access (i8086/isel.c, foldfar): the
+# index is added to the loaded base, where the access is.  late's sum is made in
+# the one arm that reads it; twice's serves two accesses and loop's is made once,
+# outside the loop.  end steps back from what may be the end of a 65,536-byte
+# object, so the 32-bit step stays an add, with its carry.
+run_far_index_probe() {
+	ssa=/tmp/far_index.ssa
+	asm=/tmp/far_index.asm
+	cat > "$ssa" <<'SSA'
+export function w $one(l %p, l %i) {
+@start
+	%f =l add %p, 6
+	%q =l addfo %f, %i
+	%r =l add %q, 4
+	%v =w loadfw %r
+	ret %v
+}
+export function w $late(l %p, l %i, w %c) {
+@start
+	%q =l addfo %p, %i
+	jnz %c, @l, @r
+@l
+	%v =w loadfw %q
+	ret %v
+@r
+	ret 9
+}
+export function w $twice(l %p, l %i, w %c) {
+@start
+	%q =l addfo %p, %i
+	storefw %c, %q
+	%r =l add %q, 2
+	%v =w loadfw %r
+	ret %v
+}
+export function w $loop(l %p, l %i, w %n) {
+@start
+	%q =l addfo %p, %i
+@l
+	%k =w phi @start %n, @l %k1
+	%v =w loadfw %q
+	%k1 =w sub %k, %v
+	jnz %k1, @l, @e
+@e
+	ret %v
+}
+export function w $end(l %p, l %i) {
+@start
+	%f =l add %p, -12
+	%q =l addfo %f, %i
+	%v =w loadfw %q
+	ret %v
+}
+SSA
+	for m in compact large; do
+		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/far_index.err \
+			|| { echo "qbe -m $m failed:"; cat /tmp/far_index.err; return 1; }
+		n() {	# n <fn> <regex> [<regex>]: the matching lines in fn, up to the last
+			awk -v f="_$1:" -v e="${3:-^$}" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p&&$0~e{exit} p' "$asm" | grep -cE "$2"
+		}
+		op='	(add|adc|sub|sbb) '
+		got="$(n one "$op") $(n one 'es:\[..\+10\]') $(n late "$op") $(n late "$op" '^	j') $(n twice "$op") $(n loop "$op" '^l') $(n end '	(adc|sbb) ')"
+		echo "$m: $got" >&2
+		[ "$got" = "2 1 2 1 2 2 1" ] || { echo "want 2 1 2 1 2 2 1" >&2; return 1; }
+	done
+}
+
 # Compile-time probe for comparisons that jump on their own flags (i8086/isel.c,
 # seljmp): no 0 or 1 is made for one that only the jump reads, a 32-bit order
 # is cmp and sbb with one jump, and equality with 0 is an `or`.  In addr a phi's
@@ -2722,6 +2789,9 @@ run "a w constant wider than 16 bits" \
 
 run "far accesses (p + n in the operand)" \
 	run_far_offset_probe
+
+run "far accesses (an index added to the base)" \
+	run_far_index_probe
 
 run "comparisons (the jump reads their flags)" \
 	run_cmp_flags_probe
