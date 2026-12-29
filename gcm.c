@@ -363,6 +363,10 @@ cheap(Ins *i)
 
 	if (KBASE(i->cls) != 0)
 		return 0;
+	/* a far address: only sinkref's loads and stores
+	 * ask, and they take the sum into their operand */
+	if (i->op == Oaddfo)
+		return 1;
 	/* On i8086, Kl (32-bit) temps are forced slot-resident (see
 	 * spill.c force_kl_slot).  Sinking a cheap Kl op to its point of
 	 * use lands its slot-write def in the SAME block as a jnz that
@@ -405,6 +409,10 @@ sinkref(Fn *fn, Blk *b, Ref *pr)
 	|| pinned(t->def)
 	|| !cheap(t->def))
 		return;
+	/* once before a loop is less than once a turn */
+	if (t->def->op == Oaddfo
+	&& b->loop > fn->rpo[t->bid]->loop)
+		return;
 
 	/* sink t->def to b */
 	i = *t->def;
@@ -430,13 +438,38 @@ sink(Fn *fn)
 
 	for (b=fn->start; b; b=b->link) {
 		for (i=b->ins; i<&b->ins[b->nins]; i++)
-			if (isload(i->op))
+			if (isload(i->op) || isloadfar(i->op))
 				sinkref(fn, b, &i->arg[0]);
 			else if (isstore(i->op))
 				sinkref(fn, b, &i->arg[1]);
 		sinkref(fn, b, &b->jmp.arg);
 	}
 	addgcmins(fn, curi, &insb[NIns] - curi);
+}
+
+/* a far address made again at every use of it is
+ * dead; i8086 makes it a word at a time, and the
+ * loads of the words would stay
+ * requires use, keeps nuse alone */
+static void
+dropaddr(Fn *fn, Ref r)
+{
+	Tmp *t;
+	Ins *i;
+
+	if (rtype(r) != RTmp)
+		return;
+	t = &fn->tmp[r.val];
+	i = t->def;
+	if (t->nuse || !i || i->op != Oaddfo)
+		return;
+	r = i->arg[0];
+	*i = (Ins){.op = Onop};
+	t->def = 0;
+	if (rtype(r) == RTmp) {
+		fn->tmp[r.val].nuse--;
+		dropaddr(fn, r);
+	}
 }
 
 /* requires use dom
@@ -466,6 +499,9 @@ gcm(Fn *fn)
 	curi = &insb[NIns];
 	sink(fn);
 	filluse(fn);
+	for (t=fn->tmp; t<&fn->tmp[fn->ntmp]; t++)
+		if (t->def)
+			dropaddr(fn, t->def->to);
 	schedblk(fn);
 	
 	if (debug['G']) {
