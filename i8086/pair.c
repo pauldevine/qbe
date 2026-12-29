@@ -17,6 +17,10 @@
  *    (scratch()).  This is about cost alone.  Registers in pairs count as live
  *    (i8086_liveins), so an emitter saves the ones it takes, and one that
  *    emits a pair copes with any registers.
+ *  - A web that fits but for the calls it lives across, which write AX, CX and
+ *    DX, is saved in its slot before each of them and loaded again behind it,
+ *    if its uses are worth more than that (across()).  A loop with a call on
+ *    one of its paths keeps its values in registers on the others.
  *
  * With some webs in registers the emitters need less scratch, so the pass is
  * repeated until it places nothing. */
@@ -24,6 +28,8 @@
 typedef struct Web Web;
 typedef struct Range Range;
 typedef struct Hint Hint;
+typedef struct Call Call;
+typedef struct Insert Insert;
 
 enum { NReg = RDI - RAX + 1 };	/* the registers, from 0: AX CX DX BX SI DI */
 
@@ -42,6 +48,23 @@ struct Web {
 	uint64_t base;	/* cost of a low word that is no base register */
 	int hint;
 	int reg[2];	/* -1, or the registers */
+	int var;	/* the value's number: its slot */
+	int saved;	/* around calls */
+};
+
+struct Insert {		/* an instruction to go before b's at-th */
+	Blk *b;
+	int at;
+	uint n;
+	Ins i;
+};
+
+struct Call {
+	int pt;		/* the end of it */
+	Blk *b;
+	int ins;	/* its index there */
+	uint64_t freq;
+	int live;	/* words of the web at hand: 1 the low, 2 the high */
 };
 
 struct Hint {
@@ -57,10 +80,13 @@ static Range *range;
 static int nrange, crange;
 static Hint *hint;
 static int nhint, chint;
+static Call *call;
+static int ncall, ccall;
 
 /* A point is a block's entry or the end of one of its instructions. */
 static uint64_t *busy[NReg];	/* holds a value, or is written */
 static uint64_t *taken[NReg];	/* is scratch */
+static uint64_t *lost[NReg];	/* is written by a call, and holds nothing */
 
 static void *
 grow(void *p, int n, int *cap, size_t sz)
@@ -549,7 +575,7 @@ mark(uint64_t *v[NReg], uint regs, int pt)
 }
 
 static int
-fits(Web *w, int hi, int r)
+fits(Web *w, int hi, int r, int save)
 {
 	Range *g;
 	int n;
@@ -557,11 +583,18 @@ fits(Web *w, int hi, int r)
 	for (n = w->range[hi]; n != -1; n = g->next) {
 		g = &range[n];
 		if (anyset(busy[r], g->beg, g->end)
-		 || anyset(taken[r], g->beg + g->def, g->end))
+		 || anyset(taken[r], g->beg + g->def, g->end)
+		 || (!save && anyset(lost[r], g->beg, g->end)))
 			return 0;
 	}
 	return 1;
 }
+
+/* Which web goes first: the dearest one, or the dearest for its length.  No
+ * order is the best for every function, so each is tried. */
+enum { ByCost, ByLen, NOrder };
+
+static int byorder;	/* webcmp()'s */
 
 static int
 webcmp(const void *pa, const void *pb)
@@ -573,17 +606,125 @@ webcmp(const void *pa, const void *pb)
 	b = *(int *)pb;
 	x = web[a].cost < 1u << 31 ? web[a].cost : 1u << 31;
 	y = web[b].cost < 1u << 31 ? web[b].cost : 1u << 31;
-	/* cost over the square root of the length */
-	x = x * x / web[a].len;
-	y = y * y / web[b].len;
+	if (byorder == ByLen) {
+		/* cost over the square root of the length */
+		x = x * x / web[a].len;
+		y = y * y / web[b].len;
+	}
 	if (x != y)
 		return y < x ? -1 : +1;
 	return (a > b) - (a < b);
 }
 
+/* The first call that ends at point pt or later. */
+static int
+callat(int pt)
+{
+	int a, b, m;
+
+	for (a = 0, b = ncall; a < b;) {
+		m = (a + b) / 2;
+		if (call[m].pt < pt)
+			a = m + 1;
+		else
+			b = m;
+	}
+	return a;
+}
+
+/* What it costs to save the web around the calls it lives across; 0 if it may
+ * not be: both its words must live there, and its uses cost more. */
+static uint64_t
+across(Web *w)
+{
+	uint64_t cost;
+	int hi, n, c, ok;
+
+	for (hi = 0; hi < 2; hi++)
+		for (n = w->range[hi]; n != -1; n = range[n].next)
+			for (c = callat(range[n].beg); c < ncall
+			  && call[c].pt <= range[n].end; c++)
+				call[c].live |= 1 << hi;
+	cost = 0;
+	ok = 1;
+	for (hi = 0; hi < 2; hi++)
+		for (n = w->range[hi]; n != -1; n = range[n].next)
+			for (c = callat(range[n].beg); c < ncall
+			  && call[c].pt <= range[n].end; c++) {
+				if (call[c].live == 3)
+					cost += 4 * call[c].freq;
+				else if (call[c].live)
+					ok = 0;
+				call[c].live = 0;
+			}
+	return ok && w->cost > cost ? cost : 0;
+}
+
+/* Put the save and the load around each call that web w lives across. */
+static void
+savearound(Web *w, Fn *fn, Insert **pv, uint *pn)
+{
+	Ref s, p;
+	int n, c;
+
+	s = SLOT(fn->klslot + 2 * w->var);
+	p = PAIR(RAX + w->reg[0], RAX + w->reg[1]);
+	for (n = w->range[0]; n != -1; n = range[n].next)
+		for (c = callat(range[n].beg); c < ncall
+		  && call[c].pt <= range[n].end; c++) {
+			vgrow(pv, *pn + 2);
+			(*pv)[*pn] = (Insert){call[c].b, call[c].ins, *pn,
+				{.op = Ocopy, .cls = Kl, .to = s, .arg = {p}}};
+			++*pn;
+			(*pv)[*pn] = (Insert){call[c].b, call[c].ins+1, *pn,
+				{.op = Ocopy, .cls = Kl, .to = p, .arg = {s}}};
+			++*pn;
+		}
+}
+
+static int
+insertcmp(const void *pa, const void *pb)
+{
+	const Insert *a, *b;
+
+	a = pa;
+	b = pb;
+	if (a->b != b->b)
+		return a->b->id < b->b->id ? -1 : +1;
+	if (a->at != b->at)
+		return a->at - b->at;
+	return a->n < b->n ? -1 : a->n > b->n;
+}
+
+static void
+insert(Insert *v, uint n)
+{
+	Insert *e, *g;
+	Ins *new;
+	Blk *b;
+	uint k, m;
+
+	qsort(v, n, sizeof v[0], insertcmp);
+	for (e = v + n; v < e; v = g) {
+		b = v->b;
+		for (g = v; g < e && g->b == b; g++)
+			;
+		new = vnew(b->nins + (g - v), sizeof new[0], PFn);
+		m = 0;
+		for (k = 0; k <= b->nins; k++) {
+			for (; v < g && v->at == (int)k; v++)
+				new[m++] = v->i;
+			if (k < b->nins)
+				new[m++] = b->ins[k];
+		}
+		b->ins = new;
+		b->nins = m;
+	}
+}
+
 /* Give the web the two registers that save most. */
 static void
-place(Web *w)
+place(Web *w, int save)
 {
 	static const int order[NReg] = {	/* leave the bases */
 		RCX-RAX, RAX-RAX, RDX-RAX, RDI-RAX, RSI-RAX, RBX-RAX
@@ -603,7 +744,7 @@ place(Web *w)
 		pref[0][r] += w->base;
 	for (hi = 0; hi < 2; hi++)
 		for (r = 0; r < NReg; r++)
-			ok[hi][r] = fits(w, hi, r);
+			ok[hi][r] = fits(w, hi, r, save);
 	best = 0;
 	for (a = 0; a < NReg; a++)
 		for (b = 0; b < NReg; b++) {
@@ -621,11 +762,40 @@ place(Web *w)
 		}
 	if (!best)
 		return;
+	w->saved = save;
 	for (hi = 0; hi < 2; hi++)
 		for (n = w->range[hi]; n != -1; n = range[n].next)
 			for (a = range[n].beg; a <= range[n].end; a++)
 				busy[w->reg[hi]][a >> 6] |=
 					(uint64_t)1 << (a & 63);
+}
+
+/* Give registers to the k webs of ord[]; returns the cost that saves. */
+static uint64_t
+placeall(int *ord, int k, int order, int saves)
+{
+	uint64_t won, cost;
+	Web *w;
+	int n;
+
+	byorder = order;
+	qsort(ord, k, sizeof ord[0], webcmp);
+	for (n = 0; n < k; n++) {	/* place() looks at the others' */
+		w = &web[ord[n]];
+		w->reg[0] = w->reg[1] = -1;
+		w->saved = 0;
+	}
+	won = 0;
+	for (n = 0; n < k; n++) {
+		w = &web[ord[n]];
+		place(w, 0);
+		cost = 0;
+		if (w->reg[0] == -1 && saves && (cost = across(w)))
+			place(w, 1);
+		if (w->reg[0] != -1)
+			won += w->cost - cost;
+	}
+	return won;
 }
 
 /* One round; returns how many webs got registers. */
@@ -639,12 +809,17 @@ round1(Fn *fn)
 	uint64_t *in, *out, f;
 	uint live, wr;
 	int *entry, *exit, *cur, *opw, *op, *ord, *end;
-	int nv, nw, nins, npt, pt, v, w, n, k, h, changed, ok, count;
+	int nv, nw, nins, npt, pt, v, w, n, k, k0, h, changed, ok, count;
 	int rd[2], *base;
+	Insert *put;
+	uint nput, over;
+	uint64_t *was[NReg], won;
+	size_t sz;
+	int saves, best;
 
 	nv = fn->nklslot / 2;
 	nw = (2*nv + 63) / 64;
-	nweb = nrange = nhint = 0;
+	nweb = nrange = nhint = ncall = 0;
 	i8086_liveregs(fn);
 
 	/* the blocks' points and instructions */
@@ -656,6 +831,16 @@ round1(Fn *fn)
 		nins += b->nins;
 	}
 	npt = nins + fn->nblk;
+	for (n = 0; n < (int)fn->nblk; n++) {
+		b = fn->rpo[n];
+		for (k = 0; k < (int)b->nins; k++)
+			if (iscall(b->ins[k].op)) {
+				call = grow(call, ncall, &ccall, sizeof call[0]);
+				f = b->loop > 0 ? b->loop : 1;
+				call[ncall++] = (Call){base[b->id] + k + 1, b, k,
+					f > 1 << 20 ? 1 << 20 : f, 0};
+			}
+	}
 
 	/* 1. which words are live at each block's entry */
 	in = emalloc((size_t)fn->nblk * nw * sizeof in[0]);
@@ -708,8 +893,10 @@ round1(Fn *fn)
 		for (v = 0; v < nv; v++) {
 			cur[v] = -1;
 			if (HAS(&in[(size_t)b->id*nw], 2*v)
-			 || HAS(&in[(size_t)b->id*nw], 2*v+1))
+			 || HAS(&in[(size_t)b->id*nw], 2*v+1)) {
 				cur[v] = newweb();
+				web[cur[v]].var = v;
+			}
 			entry[(size_t)b->id * nv + v] = cur[v];
 			if (cur[v] != -1 && b == fn->start)
 				/* read and never written */
@@ -752,6 +939,7 @@ round1(Fn *fn)
 			if ((v = var(i->to, fn)) == -1)
 				continue;
 			w = op[2] = cur[v] = newweb();
+			web[w].var = v;
 			web[w].cost += 2*f;
 			if (!ok)
 				web[w].ban = 1;
@@ -808,11 +996,27 @@ round1(Fn *fn)
 			web[k].hint = web[w].hint;
 		}
 	}
+	/* a constant added in its slot reads and writes that once */
+	op = opw;
+	for (n = 0; n < (int)fn->nblk; n++) {
+		b = fn->rpo[n];
+		f = b->loop > 0 ? b->loop : 1;
+		if (f > 1 << 20)
+			f = 1 << 20;
+		for (i = b->ins; i < &b->ins[b->nins]; i++, op += 3)
+			if ((i->op == Oadd || i->op == Osub
+			  || i->op == Oaddfo || i->op == Osubfo)
+			 && rtype(i->arg[1]) == RCon
+			 && op[0] != -1 && op[2] != -1
+			 && find(op[0]) == find(op[2]))
+				web[find(op[0])].cost -= 2*f;
+	}
 
 	/* 3. where each word is live, and where each register is not free */
 	for (k = 0; k < NReg; k++) {
 		busy[k] = emalloc((npt/64 + 1) * sizeof(uint64_t));
 		taken[k] = emalloc((npt/64 + 1) * sizeof(uint64_t));
+		lost[k] = emalloc((npt/64 + 1) * sizeof(uint64_t));
 	}
 	end = emalloc((2 * (size_t)nweb + 1) * sizeof end[0]);
 	for (w = 0; w < 2*nweb; w++)
@@ -839,11 +1043,14 @@ round1(Fn *fn)
 			if (ispair(i->to))
 				wr |= GPRBIT(pairreg(i->to, 0))
 				    | GPRBIT(pairreg(i->to, 1));
+			over = 0;
 			if (iscall(i->op))
-				wr |= GPRBIT(RAX) | GPRBIT(RCX) | GPRBIT(RDX);
+				over = (GPRBIT(RAX) | GPRBIT(RCX)
+					| GPRBIT(RDX)) & ~wr;
 			if (i->op == Omkfar)	/* saves nothing */
 				wr |= GPRBIT(RAX) | GPRBIT(RDX);
 			mark(busy, wr, pt);
+			mark(lost, over, pt);
 			if (!iscall(i->op))
 				mark(taken, scratch(i, fn, wr), pt);
 			live = i8086_liveins(i, fn, live);
@@ -875,19 +1082,37 @@ round1(Fn *fn)
 		}
 	}
 
-	/* 4. registers, the costliest first */
+	/* 4. registers, in the order that saves most */
 	ord = emalloc((nweb + 1) * sizeof ord[0]);
 	k = 0;
 	for (w = 0; w < nweb; w++)
 		if (find(w) == w && !web[w].ban && web[w].cost > 0
 		 && web[w].len > 0)
 			ord[k++] = w;
-	qsort(ord, k, sizeof ord[0], webcmp);
-	count = 0;
-	for (n = 0; n < k; n++) {
-		place(&web[ord[n]]);
-		count += web[ord[n]].reg[0] != -1;
+	k0 = k;
+	saves = ncall > 0 && !calls_setjmp(fn);
+	sz = (npt/64 + 1) * sizeof(uint64_t);
+	for (k = 0; k < NReg; k++) {
+		was[k] = emalloc(sz);
+		memcpy(was[k], busy[k], sz);
 	}
+	best = 0;
+	won = 0;
+	/* the last time round is the best order's again */
+	for (n = 0; n <= NOrder; n++) {
+		for (k = 0; n && k < NReg; k++)
+			memcpy(busy[k], was[k], sz);
+		f = placeall(ord, k0, n < NOrder ? n : best, saves);
+		if (n < NOrder && f > won) {
+			won = f;
+			best = n;
+		}
+	}
+	for (k = 0; k < NReg; k++)
+		free(was[k]);
+	count = 0;
+	for (n = 0; n < k0; n++)
+		count += web[ord[n]].reg[0] != -1;
 
 	/* 5. rename the operands */
 	op = opw;
@@ -916,7 +1141,16 @@ round1(Fn *fn)
 			}
 	}
 
+	put = vnew(0, sizeof put[0], PHeap);
+	nput = 0;
+	for (n = 0; n < k0; n++)
+		if (web[ord[n]].saved)
+			savearound(&web[ord[n]], fn, &put, &nput);
+	insert(put, nput);
+	vfree(put);
+
 	for (k = 0; k < NReg; k++) {
+		free(lost[k]);
 		free(busy[k]);
 		free(taken[k]);
 	}

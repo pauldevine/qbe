@@ -1504,12 +1504,15 @@ SSA
 	les() {	# les <fn>: how many far pointers it loads
 		awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -c 'les '
 	}
-	for off in -uQBE_NOPEEP QBE_NOPEEP=1; do
+	# step's %p is in registers; with pairs off it is changed in its slot, and
+	# must be loaded again.
+	for off in -uQBE_NOPEEP QBE_NOPEEP=1 QBE_NOPAIR=1; do
 		env $off "$QBE_DIR/qbe" -t i8086 -m large "$ssa" > "$asm" 2>/tmp/held.err \
 			|| { echo "qbe failed:"; cat /tmp/held.err; return 1; }
 		got="$(les gchar) $(les walk) $(les call) $(les step)"
-		want="1 1 2 2"
-		[ $off = QBE_NOPEEP=1 ] && want="2 2 2 2"
+		want="1 1 2 0"
+		[ $off = QBE_NOPEEP=1 ] && want="2 2 2 0"
+		[ $off = QBE_NOPAIR=1 ] && want="2 1 2 2"
 		echo "$off: $got loads" >&2
 		[ "$got" = "$want" ] || { echo "want $want" >&2; return 1; }
 	done
