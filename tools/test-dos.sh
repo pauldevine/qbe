@@ -1879,6 +1879,85 @@ SSA
 	done
 }
 
+# Compile-time probe for a far address with uses on several paths (gcm.c, sink):
+# each access makes the sum itself, so that a loop's head does not make it for a
+# path few turns take (rare: no sum but k + 1 and k + 2 outside an access, and no
+# `les` of a slot).  One use in a loop does not bring a sum from above the loop
+# into it (once: no sum of the pointer after the loop's label).  A sum that another
+# one starts from stays while a call has it (chain).
+run_far_sink_probe() {
+	ssa=/tmp/far_sink.ssa
+	asm=/tmp/far_sink.asm
+	for l in loadub loadfb; do
+	cat > "$ssa" <<SSA
+export function w \$rare(l %p, l %n) {
+@start
+@loop
+	%k =l phi @start 1, @next %k2, @step %k1
+	%k1 =l add %k, 1
+	%c =w cultl %k1, %n
+	jnz %c, @in, @out
+@in
+	%a =l addfo %p, %k1
+	%v =w $l %a
+	jnz %v, @next, @look
+@next
+	%k2 =l add %k, 2
+	jmp @loop
+@look
+	%b =l addfo %p, %k
+	%w =w $l %b
+	jnz %w, @step, @done
+@step
+	jmp @loop
+@out
+	%d =l addfo %p, %k
+	%x =w $l %d
+	ret %x
+@done
+	ret 7
+}
+export function w \$once(l %p, l %i, w %n) {
+@start
+	%a =l addfo %p, %i
+@loop
+	%m =w phi @start %n, @loop %m1
+	%s =w phi @start 0, @loop %s1
+	%v =w loadfw %a
+	%s1 =w add %s, %v
+	%m1 =w sub %m, 1
+	jnz %m1, @loop, @end
+@end
+	ret %s1
+}
+export function w \$chain(l %p, l %i, l %j, w %c) {
+@start
+	%a =l addfo %p, %i
+	%b =l addfo %a, %j
+	jnz %c, @l, @r
+@l
+	%v =w $l %b
+	ret %v
+@r
+	%w =w $l %b
+	call \$g(l %a)
+	%x =w add %w, 1
+	ret %x
+}
+SSA
+	for m in compact large; do
+		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/far_sink.err \
+			|| { echo "qbe -m $m failed:"; cat /tmp/far_sink.err; return 1; }
+		n() {	# n <fn> <regex> <from>: the matching lines in fn after the first that matches from
+			awk -v f="_$1:" -v s="$3" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p&&$0~s{q=1} !p{q=0} p&&q' "$asm" | grep -cE "$2"
+		}
+		got="$(n rare 'les bx, \[bp-' .) $(n rare 'les bx, \[bp\+' .) $(n rare 'mov word \[bp-' .) $(n once 'add si|les ' '^_*loop') $(n chain 'call' .)"
+		echo "$l $m: $got" >&2
+		[ "$got" = "0 3 2 0 1" ] || { echo "want 0 3 2 0 1" >&2; return 1; }
+	done
+	done
+}
+
 # Compile-time probe for counting loops (i8086/count.c): `i < n` is `i != n`, with no
 # sbb, where i begins at 0 and steps by 1 behind the test (up, down's `i >= n` and a
 # constant limit).  It stays an order where i may begin past n (from), jumps over it
@@ -2886,6 +2965,9 @@ run "far accesses (p + n in the operand)" \
 
 run "far accesses (an index added to the base)" \
 	run_far_index_probe
+
+run "far accesses (the sum made at each use)" \
+	run_far_sink_probe
 
 run "counting loops (i < n is i != n)" \
 	run_count_probe
