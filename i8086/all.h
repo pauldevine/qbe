@@ -52,6 +52,9 @@ extern int i8086_rsave[];
 extern int i8086_rclob[];
 extern I8086Op i8086_op[];
 
+/* count.c */
+void i8086_count(Fn *);
+
 /* abi.c */
 bits i8086_retregs(Ref, int[2]);
 bits i8086_argregs(Ref, int[2]);

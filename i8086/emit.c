@@ -1305,9 +1305,11 @@ cmpnot(int c)
  * flag is not, so selcmp() leaves only < and >= of the 32-bit orders.  A
  * low word of 0 on the right borrows nothing, and the high words alone
  * decide.  32-bit equality compares the high words only when the low ones
- * are equal, and reaches the end with the zero flag right both ways. */
+ * are equal, and reaches the end with the zero flag right both ways.  Low
+ * words that differ go straight to ne, where the block's jump would, if the
+ * comparison is the last thing before it (0 otherwise). */
 static void
-emitcmp(Ins *i, uint id, Fn *fn, FILE *f)
+emitcmp(Ins *i, uint id, Blk *ne, Fn *fn, FILE *f)
 {
 	static const int regs[] = { RAX, RDX, RCX, RBX, RSI, RDI };
 	Ref a, b;
@@ -1374,9 +1376,15 @@ emitcmp(Ins *i, uint id, Fn *fn, FILE *f)
 		cmpstep(lo0 ? "cmp" : "sbb", a, b, 1, sthi ? s : -1, fn, f);
 	} else {
 		cmpstep("cmp", a, b, 0, stlo ? s : -1, fn, f);
-		fprintf(f, "\tjne .Lcmp_ne_%u\n", id);
+		if (saved)
+			ne = 0;	/* the pop comes first */
+		if (ne)
+			fprintf(f, "\tjne %s\n", ne->name);
+		else
+			fprintf(f, "\tjne .Lcmp_ne_%u\n", id);
 		cmpstep("cmp", a, b, 1, sthi ? s : -1, fn, f);
-		fprintf(f, ".Lcmp_ne_%u:\n", id);
+		if (!ne)
+			fprintf(f, ".Lcmp_ne_%u:\n", id);
 	}
 	/* pop leaves the flags alone, and so does each mov below */
 	if (s != -1)
@@ -1396,6 +1404,36 @@ emitcmp(Ins *i, uint id, Fn *fn, FILE *f)
 	fprintf(f, "\t%s .Lcmp_done_%u\n\tmov ", jccname(cc), id);
 	cmpword(i->to, 0, fn, f);
 	fprintf(f, ", 0\n.Lcmp_done_%u:\n", id);
+}
+
+/* A 32-bit value in memory plus or minus a constant below 65,536: the high
+ * word takes only the carry, which is rare, and a jump passes it by.  Returns
+ * 0 for anything else. */
+static int
+emitstep(Ins *i, uint id, Fn *fn, FILE *f)
+{
+	Con *c;
+
+	if ((i->op != Oadd && i->op != Osub) || i->cls != Kl
+	 || rtype(i->to) != RSlot || ispair(i->to) || !req(i->arg[0], i->to)
+	 || rtype(i->arg[1]) != RCon)
+		return 0;
+	c = &fn->con[i->arg[1].val];
+	if (c->type != CBits || c->bits.i < 1 || c->bits.i > 0xFFFF)
+		return 0;
+	if (i->op == Oadd && c->bits.i == 1) {
+		fprintf(f, "\tinc ");
+		cmpword(i->to, 0, fn, f);
+		fprintf(f, "\n\tjnz .Lcarry_%u\n\tinc ", id);
+	} else {
+		cmpstep(i->op == Oadd ? "add" : "sub",
+			i->to, i->arg[1], 0, -1, fn, f);
+		fprintf(f, "\tjnc .Lcarry_%u\n\t%s ", id,
+			i->op == Oadd ? "inc" : "dec");
+	}
+	cmpword(i->to, 1, fn, f);
+	fprintf(f, "\n.Lcarry_%u:\n", id);
+	return 1;
 }
 
 /* A 32-bit add or sub, or a far pointer's (addfo, subfo: the low word alone),
@@ -1482,6 +1520,17 @@ chkflags(Blk *b, Fn *fn)
 	}
 	die("i8086: no comparison before the jump of $%s @%s",
 		fn->name, b->name);
+}
+
+/* Where b's jump on the flags goes when they say not equal, if it asks. */
+static Blk *
+nesucc(Blk *b)
+{
+	Blk *s;
+
+	s = b->jmp.type == Jjf + Cine ? b->s1
+	  : b->jmp.type == Jjf + Cieq ? b->s2 : 0;
+	return s && s->name[0] ? s : 0;
 }
 
 /* Jump to b->s1 if the flags say c, else to b->s2. */
@@ -1892,6 +1941,7 @@ loadaddr(Con *c, char *rn, FILE *f)
  * has to be unique within one output file, because NASM scopes a `.`
  * label to the preceding non-local label. */
 static unsigned inslbl;
+static Blk *g_ne;	/* emitcmp()'s ne */
 
 /* rega's pmgen resolves a cycle of moves at a block's edge with Oswaps: `to`
  * is R and the arguments are the two places to exchange.  Each is a register
@@ -2816,6 +2866,8 @@ emitins(Ins *i, Fn *fn, FILE *f)
 
 	inslbl++;
 
+	if (emitstep(i, inslbl, fn, f))
+		return;
 	if (i8086_pairon() && i8086_pairop(i, fn, rd) && emitpair(i, fn, f))
 		return;
 
@@ -3091,7 +3143,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 	}
 
 	if (INRANGE(i->op, Ocmpw, Ocmpw1) || INRANGE(i->op, Ocmpl, Ocmpl1)) {
-		emitcmp(i, inslbl, fn, f);
+		emitcmp(i, inslbl, g_ne, fn, f);
 		return;
 	}
 
@@ -5812,6 +5864,7 @@ i8086_emitfn(Fn *fn, FILE *out)
 		live_block(b, fn);
 		for (i = b->ins; i < &b->ins[b->nins]; i++) {
 			g_live = live_buf[i - b->ins];
+			g_ne = i == &b->ins[b->nins-1] ? nesucc(b) : 0;
 			if (chk_on)
 				chk_mark_ins(i, f);
 			hasasm |= i->op == Oasm;
