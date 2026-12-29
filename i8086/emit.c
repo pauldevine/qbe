@@ -2650,12 +2650,51 @@ mulword(Word x, Word y, Fn *fn, FILE *f)
 	fputc('\n', f);
 }
 
+/* a * c by shifts and adds in DX:AX, which the caller has saved.  Of a word
+ * there that an add reads, a copy is taken. */
+static void
+mulsteps(Ref to, Ref a, uint32_t c, uint live, Taken *t, FILE *f, Fn *fn)
+{
+	static const int regs[] = { RCX, RBX, RSI, RDI };
+	Word x[2];
+	uint reads;
+	int b, hi, r, s;
+
+	reads = pairbits(a, 3);
+	for (hi = 0; hi < 2; hi++) {
+		x[hi] = (Word){a, hi};
+		r = wordreg(a, hi);
+		if (r != RAX && r != RDX)
+			continue;
+		s = take(t, regs, 4, live, reads, f);
+		reads |= GPRBIT(s);
+		fprintf(f, "\tmov %s, %s\n", rname[s], rname[r]);
+		x[hi] = (Word){TMP(s), 0};
+	}
+	for (hi = 0; hi < 2; hi++) {
+		r = hi ? RDX : RAX;
+		if (wordreg(a, hi) != r)
+			opword("mov", r, x[hi].r, x[hi].hi, fn, f);
+	}
+	for (b = 31; !(c >> b & 1); b--)
+		;
+	while (b-- > 0) {
+		shiftone(Oshl, PAIR(RAX, RDX), fn, f);
+		if (c >> b & 1) {
+			opword("add", RAX, x[0].r, x[0].hi, fn, f);
+			opword("adc", RDX, x[1].r, x[1].hi, fn, f);
+		}
+	}
+	movpair(to, PAIR(RAX, RDX), fn, f);
+}
+
 /* The low 32 bits of a product, of three 16-bit ones:
  *	a.lo*b.lo + ((a.hi*b.lo + a.lo*b.hi) << 16)
  * and two if b is a constant whose high word is 0 (an element's size).  mul
  * works in DX:AX, so a word there that is read after the first one moves out.
  * At most four words are read, a.hi by the first mul alone, so CX, BX, SI and
- * DI have room for the others and for the sum. */
+ * DI have room for the others and for the sum.  By a small constant it is
+ * shifts and adds instead. */
 static void
 mulpair(Ins *i, Fn *fn, FILE *f)
 {
@@ -2689,6 +2728,11 @@ mulpair(Ins *i, Fn *fn, FILE *f)
 			t.saved[t.n++] = 1;
 		}
 
+	if (two && i8086_mulsteps(fn->con[b.val].bits.i, 2)) {
+		mulsteps(to, a, fn->con[b.val].bits.i, live, &t, f, fn);
+		giveback(&t, f);
+		return;
+	}
 	v[0] = &al;
 	v[1] = &bl;
 	v[2] = &bh;
@@ -5771,9 +5815,120 @@ readback(FILE *t)
 	return s;
 }
 
+/* The words i stores to the outgoing arguments, the first of them *s, if a push
+ * can take its place; 0 if it is no such store. */
+static int
+argwords(Ins *i, Fn *fn, int *s)
+{
+	Ref r;
+
+	r = i->arg[0];
+	if (!isstore(i->op) || rtype(i->arg[1]) != RSlot || ispair(i->arg[1]))
+		return 0;
+	*s = rsval(i->arg[1]);
+	if (*s < 0 || *s >= fn->arg_slot_top)
+		return 0;
+	if (i->op == Ostorew
+	 && (rtype(r) == RTmp || rtype(r) == RSlot || rtype(r) == RCon))
+		return 1;
+	if (i->op == Ostorel && (rtype(r) == RSlot || rtype(r) == RCon))
+		return 2;
+	if (i->op == Ostores && rtype(r) == RSlot)
+		return 2;
+	return 0;
+}
+
+/* The arguments stored last before a call, from its first one up, are pushed.
+ * SP stands at the first argument all through the function, so `add sp, 2n`
+ * and n pushes write the same n words and leave it there.  A push is shorter
+ * than a store and needs no register between two words of the frame.  selcall()
+ * stores the last argument first.
+ *
+ * What stands between two of the stores runs with SP inside the arguments, the
+ * words below it not yet written: it may push and pop.  Sets push[k] for each
+ * such store of b, to n+1 for the first and to 1 for the others. */
+static void
+findpushes(Blk *b, Fn *fn, int *push)
+{
+	Ins *i;
+	int k, j, n, w, s, first;
+
+	for (k = 0; k < (int)b->nins; k++)
+		push[k] = 0;
+	for (k = 0; k < (int)b->nins; k++) {
+		if (!iscall(b->ins[k].op))
+			continue;
+		n = 0;
+		first = -1;
+		for (j = k; j-- > 0;) {
+			i = &b->ins[j];
+			if (iscall(i->op) || i->op == Oasm)
+				break;
+			w = argwords(i, fn, &s);
+			if (w == 0) {
+				if (rtype(i->to) == RSlot && !ispair(i->to)
+				 && rsval(i->to) >= 0
+				 && rsval(i->to) < fn->arg_slot_top)
+					break;
+				if (isstore(i->op)
+				 && rtype(i->arg[1]) == RSlot
+				 && rsval(i->arg[1]) >= 0
+				 && rsval(i->arg[1]) < fn->arg_slot_top)
+					break;
+				continue;
+			}
+			if (s != n)
+				break;
+			n += w;
+			first = j;
+			push[j] = 1;
+		}
+		if (n == 1)
+			push[first] = 0;
+		else if (n > 1)
+			push[first] = n + 1;
+	}
+}
+
+static void
+emitpush(Ins *i, int n, Fn *fn, FILE *f)
+{
+	static const int regs[] = { RCX, RAX, RDX, RBX, RSI, RDI };
+	Ref r;
+	int hi, k;
+
+	if (n > 1)
+		fprintf(f, "\tadd sp, %d\n", 2 * (n - 1));
+	r = i->arg[0];
+	for (hi = i->op != Ostorew; hi >= 0; hi--) {
+		if (rtype(r) != RCon) {
+			fprintf(f, "\tpush ");
+			cmpword(r, hi, fn, f);
+			fputc('\n', f);
+			continue;
+		}
+		/* no 8086 pushes a constant */
+		for (k = 0; k < 6; k++)
+			if (!islive(regs[k]))
+				break;
+		if (k < 6) {
+			opword("mov", regs[k], r, hi, fn, f);
+			fprintf(f, "\tpush %s\n", rname[regs[k]]);
+		} else {
+			fprintf(f, "\tpush ax\n\tmov ");
+			cmpword(i->arg[1], hi, fn, f);
+			fprintf(f, ", ");
+			cmpword(r, hi, fn, f);
+			fputc('\n', f);
+		}
+	}
+}
+
 void
 i8086_emitfn(Fn *fn, FILE *out)
 {
+	static int *push;
+	static uint npush;
 	static FILE *body;
 	FILE *f;
 	Blk *b;
@@ -5853,6 +6008,15 @@ i8086_emitfn(Fn *fn, FILE *out)
 		die("i8086: cannot make a temporary file");
 	f = body;
 	hasasm = moved = 0;
+	for (b = fn->start; b; b = b->link) {
+		if (b->nins > npush) {
+			npush = 2 * b->nins;
+			free(push);
+			push = emalloc(npush * sizeof push[0]);
+		}
+		for (i = b->ins; i < &b->ins[b->nins]; i++)
+			moved |= i->op == Oasm || i->op == Osalloc;
+	}
 
 	/* Emit blocks */
 	for (b = fn->start; b; b = b->link) {
@@ -5862,14 +6026,20 @@ i8086_emitfn(Fn *fn, FILE *out)
 			fprintf(f, "%s:\n", b->name);
 
 		live_block(b, fn);
+		if (moved)
+			memset(push, 0, b->nins * sizeof push[0]);
+		else
+			findpushes(b, fn, push);
 		for (i = b->ins; i < &b->ins[b->nins]; i++) {
 			g_live = live_buf[i - b->ins];
 			g_ne = i == &b->ins[b->nins-1] ? nesucc(b) : 0;
 			if (chk_on)
 				chk_mark_ins(i, f);
 			hasasm |= i->op == Oasm;
-			moved |= i->op == Oasm || i->op == Osalloc;
-			emitins(i, fn, f);
+			if (push[i - b->ins])
+				emitpush(i, push[i - b->ins], fn, f);
+			else
+				emitins(i, fn, f);
 			cmp_kl_high(i, fn, f);
 		}
 

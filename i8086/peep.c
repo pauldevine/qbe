@@ -61,14 +61,15 @@ i8086_named(const char *s)
 	return u;
 }
 
-/* Held values: a load of what its target holds already is dropped.
+/* Held values: a load of what its target holds already is dropped, and a word
+ * of the frame that is read is read from a register that holds it, if one does.
  *
  * The facts at a point are which places hold the same word now, a place being
  * a register, ES, a word of the frame, or a constant.  A copy puts its target
  * in its source's class, any other write puts it in a class of its own, and
  * where paths meet two places are equal if they are on every path.  An
  * instruction not known here ends every fact.  The ones dropped, `mov` and
- * `les`, set no flags.
+ * `les`, set no flags, and reading a register instead changes none.
  *
  * An alloc is no place: a pointer may write it, and C may say `volatile`.  A
  * word of the frame that is none changes by a [bp+n] store, which the text
@@ -107,6 +108,7 @@ struct Opd {
 	int n;		/* OReg: its place, for a half too; OSlot: from BP */
 	const char *s;
 	int len;
+	const char *b, *e;	/* the text, its size too */
 };
 
 struct Lin {
@@ -120,7 +122,11 @@ struct Lin {
 	char lbl;
 	char call;
 	char all;	/* may write anything */
+	int rd;		/* 1 + a word of the frame it reads, */
+	const char *rb, *re;	/* and where it says so */
+	char seg;	/* ES would do */
 	char drop;
+	signed char reg;	/* to read instead, or None */
 };
 
 struct Sec {		/* lines with no jump in or out between them */
@@ -138,6 +144,10 @@ struct Rd {
 	int *cur;	/* the classes at the line being read */
 	int *more;	/* for meet() */
 	int next;	/* a class not used yet */
+};
+
+static const char regname[NRegs][3] = {
+	"ax", "cx", "dx", "bx", "si", "di", "es"
 };
 
 static uint
@@ -199,9 +209,6 @@ is(const char *s, int n, const char *w)
 static Opd
 operand(Rd *r, const char *s, const char *e)
 {
-	static const char reg[NRegs][3] = {
-		"ax", "cx", "dx", "bx", "si", "di", "es"
-	};
 	static const char *const size[] = { "byte ", "word ", "dword " };
 	Opd o;
 	const char *p;
@@ -215,6 +222,8 @@ operand(Rd *r, const char *s, const char *e)
 		e--;
 	if (s == e)
 		return o;
+	o.b = s;
+	o.e = e;
 	for (k = 0; k < 3; k++)
 		if (starts(s, e - s, size[k])) {
 			o.wid = 1 << k;
@@ -226,13 +235,13 @@ operand(Rd *r, const char *s, const char *e)
 	o.s = s;
 	o.len = e - s;
 	for (k = 0; k < NRegs; k++) {
-		if (is(s, e - s, reg[k])) {
+		if (is(s, e - s, regname[k])) {
 			o.t = OReg;
 			o.n = k;
 			o.wid = 2;
 			return o;
 		}
-		if (k < 4 && e - s == 2 && s[0] == reg[k][0]
+		if (k < 4 && e - s == 2 && s[0] == regname[k][0]
 		 && (s[1] == 'l' || s[1] == 'h')) {
 			o.t = OReg;
 			o.n = k;
@@ -302,6 +311,37 @@ copies(Rd *r, Lin *l, Opd *to, Opd *from)
 			: lookup(r->p, o->s, o->len);
 	}
 	l->nc++;
+}
+
+/* The word of the frame that a 16-bit instruction only reads. */
+static void
+reads(Rd *r, Lin *l, const char *op, int n, Opd *a, Opd *b)
+{
+	static const char *const two[] = {
+		"mov", "add", "adc", "sub", "sbb", "and", "or", "xor", "cmp",
+		"test"
+	};
+	Opd *o;
+	uint k;
+
+	o = 0;
+	if (is(op, n, "push") || is(op, n, "mul") || is(op, n, "imul")) {
+		if (a->t == OSlot && a->wid == 2 && b->t == ONone)
+			o = a;
+	} else if (is(op, n, "cmp") && a->t == OSlot
+	       && (b->t == OReg || b->t == OCon) && (a->wid | b->wid) == 2)
+		o = a;
+	else if (a->t == OReg && a->n < LES + is(op, n, "mov") && b->t == OSlot
+	      && (a->wid | b->wid) == 2)
+		for (k = 0; k < sizeof two / sizeof two[0]; k++)
+			if (is(op, n, two[k]))
+				o = b;
+	if (!o)
+		return;
+	l->rd = 1 + lookup(r->p, 0, o->n);
+	l->rb = o->b;
+	l->re = o->e;
+	l->seg = is(op, n, "mov");
 }
 
 /* What an instruction writes, besides a copy's target. */
@@ -388,6 +428,7 @@ decode(Rd *r, Lin *l)
 		copies(r, l, &a, &b);
 		return;
 	}
+	reads(r, l, op, n, &a, &b);
 	if (is(op, n, "mov") && (a.t == OReg || a.t == OSlot)
 	 && (b.t == OReg || b.t == OSlot || b.t == OCon)
 	 && (a.wid | b.wid) == 2) {
@@ -542,7 +583,21 @@ sections(Rd *r)
 	return 1;
 }
 
-/* Drops from the text of fn's body the loads of values held already. */
+/* A register that holds what l reads from the frame, or None. */
+static int
+holder(Rd *r, Lin *l)
+{
+	int k;
+
+	if (l->rd)
+		for (k = 0; k < LES + l->seg; k++)
+			if (r->cur[k] == r->cur[l->rd-1])
+				return k;
+	return None;
+}
+
+/* Drops from the text of fn's body the loads of values held already, and reads
+ * from registers what they hold. */
 void
 i8086_held(char *text, Fn *fn)
 {
@@ -551,7 +606,7 @@ i8086_held(char *text, Fn *fn)
 	Lin *l;
 	Sec *b;
 	char *s, *t;
-	int chg, k;
+	int chg, k, n0;
 	uint n;
 
 	if (on == -1)
@@ -602,21 +657,35 @@ i8086_held(char *text, Fn *fn)
 	} while (chg);
 
 	for (b = r->b; b < &r->b[r->nb]; b++) {
-		if (!b->in)
+		if (!b->in) {
+			for (l = &r->l[b->l0]; l < &r->l[b->l1]; l++)
+				l->reg = None;
 			continue;
+		}
 		enter(r, b);
 		for (l = &r->l[b->l0]; l < &r->l[b->l1]; l++) {
 			l->drop = l->nc > 0;
 			for (k = 0; k < l->nc; k++)
 				if (r->cur[l->to[k]] != r->cur[l->from[k]])
 					l->drop = 0;
+			l->reg = holder(r, l);
 			step(r, l);
 		}
 	}
 	for (t = text, l = r->l; l < &r->l[r->nl]; l++)
 		if (!l->drop) {
-			memmove(t, l->s, l->e - l->s);
-			t += l->e - l->s;
+			s = l->s;
+			if (l->rd && l->reg != None) {
+				/* shorter than what it replaces */
+				n0 = l->rb - s;
+				memmove(t, s, n0);
+				t += n0;
+				memcpy(t, regname[(int)l->reg], 2);
+				t += 2;
+				s = l->s + (l->re - l->s);
+			}
+			memmove(t, s, l->e - s);
+			t += l->e - s;
 		}
 	*t = 0;
 }

@@ -60,6 +60,10 @@ bits i8086_retregs(Ref, int[2]);
 bits i8086_argregs(Ref, int[2]);
 void i8086_abi(Fn *);
 
+/* low.c */
+int i8086_mulsteps(uint32_t, int);
+void i8086_low(Fn *);
+
 /* isel.c */
 void i8086_isel(Fn *);
 
