@@ -1428,9 +1428,9 @@ export function w $many(l %p, w %n) {
 SSA
 	"$QBE_DIR/qbe" -t i8086 -m large "$ssa" > "$asm" 2>/tmp/cold_load.err \
 		|| { echo "qbe failed:"; cat /tmp/cold_load.err; return 1; }
-	at() {	# at <label>: the offsets its block loads
+	at() {	# at <label>: the offsets its block loads, or compares in place
 		awk -v l="$1:" '$0==l{p=1;next} /^[A-Za-z_].*:$/{p=0} p' "$asm" |
-			sed -n 's/.*mov [a-z]*, [a-z]* ptr es:\[[a-z]*+*\([0-9]*\)\]/@\1/p' | tr -d '\n'
+			sed -n 's/.*\(mov [a-z]*,\|cmp\) [a-z]* ptr es:\[[a-z]*+*\([0-9]*\)\].*/@\2/p' | tr -d '\n'
 	}
 	got=
 	for f in call byte long store vol asm two three edge many; do
@@ -1514,6 +1514,112 @@ SSA
 		[ $off = QBE_NOPEEP=1 ] && want="2 2 2 0"
 		[ $off = QBE_NOPAIR=1 ] && want="2 1 2 2"
 		echo "$off: $got loads" >&2
+		[ "$got" = "$want" ] || { echo "want $want" >&2; return 1; }
+	done
+}
+
+# Compile-time probe for halves (i8086/peep.c): a byte in memory is compared or
+# tested where it stands, and nothing clears a high half that is not read.  A
+# signed order and a constant past 255 compare words.  `once` clears a high half
+# and masks it again: one of the two must stay.  `carry` returns a low word that
+# the high word's shift gives a bit, by the carry alone.
+run_halves_probe() {
+	ssa=/tmp/halves.ssa
+	asm=/tmp/halves.asm
+	cat > "$ssa" <<'SSA'
+export function w $lt(l %p) {
+@start
+	%c =w loadub %p
+	%t =w cultw %c, 32
+	jnz %t, @yes, @no
+@yes
+	ret 1
+@no
+	ret 2
+}
+export function w $bit(l %p) {
+@start
+	%c =w loadub %p
+	%m =w and %c, 4
+	jnz %m, @yes, @no
+@yes
+	ret 1
+@no
+	ret 2
+}
+export function w $kept(l %p) {
+@start
+	%c =w loadub %p
+	%t =w cultw %c, 32
+	jnz %t, @yes, @no
+@yes
+	ret %c
+@no
+	ret 2
+}
+export function w $two(l %p, l %q) {
+@start
+	%c =w loadub %p
+	%d =w loadub %q
+	%t =w ceqw %c, %d
+	jnz %t, @yes, @no
+@yes
+	ret 1
+@no
+	ret 2
+}
+export function w $signed(l %p) {
+@start
+	%c =w loadub %p
+	%t =w csltw %c, 200
+	jnz %t, @yes, @no
+@yes
+	ret 1
+@no
+	ret 2
+}
+export function w $wide(l %p) {
+@start
+	%c =w loadub %p
+	%t =w cultw %c, 256
+	jnz %t, @yes, @no
+@yes
+	ret 1
+@no
+	ret 2
+}
+export function w $once(l %p) {
+@start
+	%c =w loadub %p
+	%k =w copy 3
+@loop
+	%c =w extub %c
+	%k =w sub %k, 1
+	jnz %k, @loop, @end
+@end
+	ret %c
+}
+export function w $carry(l %x) {
+@start
+	%y =l shr %x, 1
+	%z =w copy %y
+	ret %z
+}
+SSA
+	insns() {	# insns <fn>: its compares, masks and shifts
+		awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" \
+			| grep -E '^	(cmp|test|xor|and|shr|rcr) ' | tr -d '\t' | tr '\n' '/' | sed 's/ ptr//g'
+	}
+	for off in -uQBE_NOPEEP QBE_NOPEEP=1; do
+		env $off "$QBE_DIR/qbe" -t i8086 -m large "$ssa" > "$asm" 2>/tmp/halves.err \
+			|| { echo "qbe failed:"; cat /tmp/halves.err; return 1; }
+		got=
+		for fn in lt bit kept two signed wide once carry; do
+			got="$got $fn=$(insns $fn)"
+		done
+		want=" lt=cmp byte es:[bx], 32/ bit=test byte es:[bx], 4/ kept=xor ah, ah/cmp al, 32/ two=cmp al, cl/ signed=xor ah, ah/cmp ax, 200/ wide=xor ah, ah/cmp ax, 256/ once=xor ah, ah/ carry=shr cx, 1/rcr ax, 1/"
+		[ $off = QBE_NOPEEP=1 ] && want=" lt=xor ah, ah/cmp ax, 32/ bit=xor ah, ah/and ax, 4/test ax, ax/ kept=xor ah, ah/cmp ax, 32/ two=xor ah, ah/xor ch, ch/cmp ax, cx/ signed=xor ah, ah/cmp ax, 200/ wide=xor ah, ah/cmp ax, 256/ once=xor ah, ah/and cx, 255/test ax, ax/ carry=shr cx, 1/rcr ax, 1/"
+		echo "$off:$got" >&2
 		[ "$got" = "$want" ] || { echo "want $want" >&2; return 1; }
 	done
 }
@@ -2094,7 +2200,8 @@ SSA
 # seljmp): no 0 or 1 is made for one that only the jump reads, a 32-bit order
 # is cmp and sbb with one jump, and equality with 0 is an `or`.  In addr a phi's
 # argument is a local's address, rounded with an `and`, which must come before
-# the comparison.  In twice the result is read again, so it is made.
+# the comparison.  In twice the result is read again, so it is made and tested;
+# i8086/peep.c, off here, would find the flags set already.
 run_cmp_flags_probe() {
 	ssa=/tmp/cmp_flags.ssa
 	asm=/tmp/cmp_flags.asm
@@ -2156,7 +2263,7 @@ export function w $twice(l %a, l %b, w %v) {
 }
 SSA
 	for m in small medium large; do
-		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/cmp_flags.err \
+		QBE_NOPEEP=1 "$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/cmp_flags.err \
 			|| { echo "qbe -m $m failed:"; cat /tmp/cmp_flags.err; return 1; }
 		n() {	# n <fn> <regex>: the matching lines in fn
 			awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -cE "$2"
@@ -3097,6 +3204,9 @@ run "a load only a rare path needs" \
 
 run "held values (a pointer loaded once)" \
 	run_held_probe
+
+run "halves (bytes compared as bytes)" \
+	run_halves_probe
 
 run "far accesses (ES scratch, a free base)" \
 	run_far_access_probe

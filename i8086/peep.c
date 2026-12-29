@@ -127,6 +127,10 @@ struct Lin {
 	char seg;	/* ES would do */
 	char drop;
 	signed char reg;	/* to read instead, or None */
+	char made;	/* not the text's: op, a and b say it */
+	const char *op;	/* an instruction known here: its name */
+	int nop;
+	Opd a, b;
 };
 
 struct Sec {		/* lines with no jump in or out between them */
@@ -399,6 +403,10 @@ decode(Rd *r, Lin *l)
 	p = memchr(s, ',', e - s);
 	a = operand(r, s, p ? p : e);
 	b = operand(r, p ? p + 1 : e, e);
+	l->op = op;
+	l->nop = n;
+	l->a = a;
+	l->b = b;
 	if (*op == 'j' || is(op, n, "loop")) {
 		l->flow = is(op, n, "jmp") ? FJmp : FJcc;
 		l->regs = *op == 'l' ? GPRBIT(RCX) : 0;
@@ -596,25 +604,15 @@ holder(Rd *r, Lin *l)
 	return None;
 }
 
-/* Drops from the text of fn's body the loads of values held already, and reads
- * from registers what they hold. */
-void
-i8086_held(char *text, Fn *fn)
+/* Reads the text of fn's body.  Returns 0 if its jumps cannot be followed. */
+static int
+readtext(Rd *r, char *text, Fn *fn)
 {
-	static int on = -1;
-	Rd r[1];
 	Lin *l;
-	Sec *b;
-	char *s, *t;
-	int chg, k, n0;
-	uint n;
+	char *s;
+	int k;
 
-	if (on == -1)
-		on = getenv("QBE_NOPEEP") == 0;
-	/* longjmp() returns to where the frame is not what it was */
-	if (!on || calls_setjmp(fn))
-		return;
-	memset(r, 0, sizeof r);
+	memset(r, 0, sizeof *r);
 	r->args = -6 - 2 * fn->slot;
 	r->allocs = r->args + 2 * fn->arg_slot_top;
 	r->rest = r->args + 2 * fn->klslot;
@@ -630,9 +628,23 @@ i8086_held(char *text, Fn *fn)
 		decode(r, l);
 	}
 	r->b = vnew(0, sizeof r->b[0], PFn);
-	if (r->nl == 0 || r->esc || !sections(r))
-		return;
+	return r->nl > 0 && sections(r);
+}
 
+/* Drops from the text of fn's body the loads of values held already, and reads
+ * from registers what they hold. */
+static void
+held(char *text, Fn *fn)
+{
+	Rd r[1];
+	Lin *l;
+	Sec *b;
+	char *s, *t;
+	int chg, k, n0;
+	uint n;
+
+	if (!readtext(r, text, fn) || r->esc)
+		return;
 	r->cur = alloc(r->p->nk * sizeof r->cur[0]);
 	r->more = alloc(r->p->nk * sizeof r->more[0]);
 	for (n = 0; n < r->p->nk; n++)
@@ -688,4 +700,617 @@ i8086_held(char *text, Fn *fn)
 			t += l->e - s;
 		}
 	*t = 0;
+}
+
+/* Halves: what is read of a register, a byte at a time, and of the flags.
+ *
+ * A byte in a register is a word whose high half was cleared, and is compared
+ * as one.  Where the high halves are 0 the low ones compare the same, for
+ * equality and unsigned order.  Then nothing reads the high half, and the
+ * instruction that cleared it can go, as can any that writes only registers
+ * and flags not read again.
+ *
+ * A call reads no register but what its operand names: arguments are on the
+ * stack.  It leaves BX, SI and DI.  A function returns in AX and DX, and
+ * restores what it names of the others.  ES is taken to be read by both. */
+
+enum {
+	/* 2k and 2k+1: the low and the high half of the register of place k,
+	 * both for SI, DI and ES, which have none */
+	HA = 3 << 2*(RAX - RAX),
+	HC = 3 << 2*(RCX - RAX),
+	HD = 3 << 2*(RDX - RAX),
+	HES = 3 << 2*LES,
+	FC = 1 << 2*NRegs,
+	FZ = FC << 1,
+	FO = FC << 2,		/* the other flags */
+	FAll = FC | FZ | FO,
+	HAll = (FC << 3) - 1,
+	Lows = 0x55,		/* of AX, CX, DX and BX */
+};
+
+typedef struct Eff Eff;
+
+struct Eff {
+	uint use;	/* halves and flags it reads */
+	uint def;	/* those it always writes */
+	uint may;	/* those it may write */
+	char pure;	/* and it does nothing else */
+	char copy;	/* a register of two halves from another */
+};
+
+/* The halves an operand names, in an address too. */
+static uint
+names(const Opd *o)
+{
+	const char *p, *q;
+	uint u;
+	int k;
+
+	u = 0;
+	for (p = o->b; p < o->e; p = q) {
+		for (q = p; q < o->e && isname(*q); q++)
+			;
+		if (q == p) {
+			q++;
+			continue;
+		}
+		if (q - p != 2)
+			continue;
+		for (k = 0; k < NRegs; k++)
+			if (memcmp(p, regname[k], 2) == 0)
+				u |= 3u << 2*k;
+			else if (k < 4 && p[0] == regname[k][0]) {
+				if (p[1] == 'l')
+					u |= 1u << 2*k;
+				if (p[1] == 'h')
+					u |= 2u << 2*k;
+			}
+	}
+	return u;
+}
+
+/* Whether o is a number, then *v is its 16 bits. */
+static int
+number(const Opd *o, uint *v)
+{
+	char *q;
+	long n;
+
+	if (o->t != OCon || o->len == 0)
+		return 0;
+	n = strtol(o->s, &q, o->len > 2 && o->s[1] == 'x' ? 16 : 10);
+	*v = n & 0xffff;
+	return q == o->s + o->len;
+}
+
+static int
+isop(const Lin *l, const char *w)
+{
+	return l->op && is(l->op, l->nop, w);
+}
+
+static int
+samereg(const Lin *l)
+{
+	return l->a.t == OReg && l->b.t == OReg && names(&l->a) == names(&l->b);
+}
+
+/* What a jump reads of the flags. */
+static uint
+jumpflags(const Lin *l)
+{
+	static const struct {
+		const char *op;
+		uint f;
+	} tab[] = {
+		{ "jmp", 0 }, { "jcxz", 0 }, { "loop", 0 },
+		{ "je", FZ }, { "jz", FZ }, { "jne", FZ }, { "jnz", FZ },
+		{ "jb", FC }, { "jc", FC }, { "jae", FC }, { "jnc", FC },
+		{ "ja", FC|FZ }, { "jbe", FC|FZ },
+	};
+	uint k;
+
+	for (k = 0; k < sizeof tab / sizeof tab[0]; k++)
+		if (isop(l, tab[k].op))
+			return tab[k].f;
+	return FAll;
+}
+
+static Eff
+effect(Lin *l)
+{
+	static const char *const logic[] = {
+		"add", "sub", "and", "or", "xor", "neg", "adc", "sbb"
+	};
+	static const char *const shift[] = {
+		"shl", "shr", "sar", "rol", "ror", "rcl", "rcr"
+	};
+	Eff e;
+	uint k, v, to;
+	int one;
+
+	memset(&e, 0, sizeof e);
+	if (l->all || l->flow == FRet) {
+		e.use = *l->s == EPILOGUE ? HA|HD|HES : HAll;
+		e.def = *l->s == EPILOGUE ? HAll : 0;
+		e.may = HAll;
+		return e;
+	}
+	if (!l->op)
+		return e;	/* a label, or nothing */
+	e.use = names(&l->a) | names(&l->b);
+	if (l->call) {
+		e.use |= HES;
+		e.def = HA|HC|HD;
+		e.may = HA|HC|HD|HES|FAll;
+		return e;
+	}
+	if (l->flow != FNext) {
+		e.use = jumpflags(l);
+		if (isop(l, "jcxz") || isop(l, "loop"))
+			e.use |= HC;
+		if (isop(l, "loop"))
+			e.may = HC;
+		return e;
+	}
+	to = l->a.t == OReg ? names(&l->a) : 0;
+	e.pure = to && l->b.t != OMem && l->b.t != OOther && l->b.t != OFrame;
+	if (isop(l, "mov") || isop(l, "lea") || isop(l, "les")
+	 || isop(l, "pop")) {
+		if (to)
+			e.use = names(&l->b);
+		e.def = to;
+		if (isop(l, "les"))
+			e.def |= HES;
+		e.may = e.def;
+		e.pure = to && (isop(l, "lea")
+			|| (isop(l, "mov") && e.pure));
+		e.copy = isop(l, "mov") && l->a.t == OReg && l->b.t == OReg
+			&& l->a.wid == 2 && l->a.n < 4 && l->b.n < 4;
+		return e;
+	}
+	if (isop(l, "cmp") || isop(l, "test")) {
+		e.def = e.may = FAll;
+		e.pure = l->a.t != OMem && l->a.t != OOther && l->a.t != OFrame
+			&& l->b.t != OMem && l->b.t != OOther
+			&& l->b.t != OFrame;
+		return e;
+	}
+	if (isop(l, "inc") || isop(l, "dec")) {
+		e.def = to | FZ | FO;
+		e.may = e.def;
+		return e;
+	}
+	if (isop(l, "not")) {
+		e.def = e.may = to;
+		return e;
+	}
+	if (isop(l, "cbw") || isop(l, "cwd")) {
+		e.use = isop(l, "cbw") ? HA & Lows : HA;
+		e.def = isop(l, "cbw") ? HA & ~Lows : HD;
+		e.may = e.def;
+		e.pure = 1;
+		return e;
+	}
+	for (k = 0; k < sizeof logic / sizeof logic[0]; k++)
+		if (isop(l, logic[k])) {
+			e.def = e.may = to | FAll;
+			if (samereg(l) && (isop(l, "xor") || isop(l, "sub")
+			 || isop(l, "sbb")))
+				e.use = 0;
+			if (isop(l, "adc") || isop(l, "sbb"))
+				e.use |= FC;
+			/* a half that is masked off is not read */
+			if (isop(l, "and") && l->a.t == OReg && l->a.wid == 2
+			 && number(&l->b, &v) && l->a.n < 4) {
+				if ((v & 0xff) == 0)
+					e.use &= ~(to & Lows);
+				if (v >> 8 == 0)
+					e.use &= ~(to & ~Lows);
+			}
+			return e;
+		}
+	for (k = 0; k < sizeof shift / sizeof shift[0]; k++)
+		if (isop(l, shift[k])) {
+			/* a count of 0 leaves the flags */
+			one = number(&l->b, &v) && v == 1;
+			if (isop(l, "rcl") || isop(l, "rcr"))
+				e.use |= FC;
+			e.def = to | (one ? FC : 0);
+			if (one && k < 3)
+				e.def |= FAll;
+			e.may = to | FAll;
+			return e;
+		}
+	/* push, xchg, mul, div and what else decode() knows */
+	e.pure = 0;
+	e.may = HAll;
+	if (isop(l, "push"))
+		e.may = 0;
+	else if (!isop(l, "xchg"))
+		e.use |= HA|HD;
+	return e;
+}
+
+/* The halves and flags read from l on, if those of `out` are read after it. */
+static uint
+livein(const Lin *l, const Eff *e, uint out)
+{
+	if (e->copy)	/* a half for a half */
+		return (out & ~e->def) | (out >> 2*l->a.n & 3) << 2*l->b.n;
+	return (out & ~e->def) | e->use;
+}
+
+/* The high halves that are 0 after l, if those of z are before it. */
+static uint
+zerohigh(Lin *l, const Eff *e, uint z)
+{
+	uint hi, from, v;
+
+	if (!l->op || l->a.t != OReg || l->a.n >= 4 || l->call
+	 || l->flow != FNext || isop(l, "xchg") || isop(l, "les")
+	 || isop(l, "push") || isop(l, "mul") || isop(l, "imul")
+	 || isop(l, "div") || isop(l, "idiv"))
+		return z & ~e->may;
+	hi = names(&l->a) & ~Lows;
+	if (hi == 0 || isop(l, "cmp") || isop(l, "test"))
+		return z;	/* a low half's instruction leaves the high */
+	if (samereg(l) && (isop(l, "xor") || isop(l, "sub")))
+		return z | hi;
+	if (l->a.wid == 1)
+		return isop(l, "mov") && number(&l->b, &v) && v == 0
+			? z | hi : z & ~hi;
+	from = 0;
+	if (l->b.t == OReg && l->b.n < 4 && l->b.wid == 2)
+		from = z & names(&l->b) ? hi : 0;
+	else if (number(&l->b, &v) && v < 256)
+		from = hi;
+	if (isop(l, "mov"))
+		return (z & ~hi) | from;
+	if (isop(l, "and"))
+		return z | from;
+	if (isop(l, "or") || isop(l, "xor"))
+		return from ? z : z & ~hi;
+	if (isop(l, "shr"))
+		return z;
+	return z & ~hi;
+}
+
+/* What l's flags say of a register, *f, after it: none, or its place and
+ * whether they are those of `test`, or only ZF is. */
+typedef struct Said Said;
+
+struct Said {
+	int reg;
+	int all;
+};
+
+static void
+says(Lin *l, const Eff *e, Said *f)
+{
+	int sets, logic;
+
+	logic = isop(l, "and") || isop(l, "or") || isop(l, "xor");
+	sets = logic || isop(l, "add") || isop(l, "sub") || isop(l, "adc")
+		|| isop(l, "sbb") || isop(l, "inc") || isop(l, "dec")
+		|| isop(l, "neg");
+	if (isop(l, "test") && samereg(l))
+		sets = logic = 1;
+	if (sets && l->a.t == OReg && l->a.wid == 2) {
+		f->reg = l->a.n;
+		f->all = logic;
+	} else if (e->may & FAll || (f->reg != None && e->may >> 2*f->reg & 3))
+		f->reg = None;
+}
+
+/* Whether l only sets the flags by a register, as `test r, r` does. */
+static int
+istest(Lin *l)
+{
+	uint v;
+
+	if (l->a.t != OReg)
+		return 0;
+	if (isop(l, "test") || isop(l, "or") || isop(l, "and"))
+		return samereg(l);
+	return isop(l, "cmp") && number(&l->b, &v) && v == 0;
+}
+
+/* Whether l, but for the flags, leaves the halves of `out` as they are, those of
+ * z being 0: it clears one that is 0, or masks nothing off. */
+static int
+isnoop(Lin *l, uint z, uint out)
+{
+	uint v, lo, hi;
+
+	if (l->a.t != OReg || l->a.n >= 4)
+		return 0;
+	lo = names(&l->a) & Lows & out;
+	hi = names(&l->a) & ~Lows & out;
+	if (isop(l, "xor") && samereg(l))
+		return !lo && !(hi & ~z);
+	if (isop(l, "and") && l->a.wid == 2 && number(&l->b, &v))
+		return (!lo || (v & 0xff) == 0xff)
+		    && (!(hi & ~z) || v >> 8 == 0xff);
+	return 0;
+}
+
+/* Has the word registers of l, which compares or masks, be their low halves,
+ * if that does the same where `out` is read after it. */
+static int
+tolow(Lin *l, uint z, uint out)
+{
+	uint v, hi;
+	int num;
+
+	if (l->a.t != OReg || l->a.wid != 2 || l->a.n >= 4 || out & FO)
+		return 0;
+	hi = names(&l->a) & ~Lows;
+	num = number(&l->b, &v) && v < 256;
+	if (isop(l, "and") && num) {
+		if (out & hi)
+			return 0;
+	} else if (isop(l, "cmp") || istest(l)) {
+		if (!(z & hi))
+			return 0;
+		if (!num && (l->b.t != OReg || l->b.wid != 2 || l->b.n >= 4
+		 || !(z & names(&l->b))))
+			return 0;
+	} else
+		return 0;
+	((char *)l->a.s)[1] = 'l';
+	l->a.wid = 1;
+	if (l->b.t == OReg) {
+		((char *)l->b.s)[1] = 'l';
+		l->b.wid = 1;
+	}
+	return 1;
+}
+
+/* Whether m loads the register that l compares, or masks for the flags, and
+ * that nothing reads after it: then l can read memory. */
+static int
+canfold(Lin *m, Lin *l, uint out)
+{
+	if (!isop(m, "mov") || m->a.t != OReg || m->a.n >= LES
+	 || (m->b.t != OMem && m->b.t != OSlot) || m->b.wid != m->a.wid
+	 || l->a.t != OReg || names(&l->a) != names(&m->a)
+	 || out & names(&l->a))
+		return 0;
+	if (istest(l))
+		return 1;
+	return (isop(l, "cmp") || isop(l, "and") || isop(l, "test"))
+	    && (l->b.t == OCon || (l->b.t == OReg && l->b.n < LES))
+	    && !(names(&l->b) & names(&l->a));
+}
+
+/* Has l read what m loads into a register from memory. */
+static void
+fold(Lin *m, Lin *l)
+{
+	static const char zero[] = "0";
+
+	if (istest(l)) {
+		memset(&l->b, 0, sizeof l->b);
+		l->b.t = OCon;
+		l->b.s = l->b.b = zero;
+		l->b.e = zero + 1;
+		l->b.len = 1;
+		l->op = "cmp";
+	} else
+		l->op = isop(l, "cmp") ? "cmp" : "test";
+	l->nop = strlen(l->op);
+	l->a = m->b;
+	l->made = 1;
+}
+
+static void
+drop(Lin *l, Eff *e)
+{
+	l->drop = 1;
+	l->op = 0;
+	memset(e, 0, sizeof *e);
+}
+
+/* What is read after b, in[] being what is read from each section on. */
+static uint
+liveout(Rd *r, Sec *b, uint *in)
+{
+	Lin *l;
+	uint u;
+
+	l = &r->l[b->l1 - 1];
+	u = 0;
+	if (l->flow == FJmp || l->flow == FJcc)
+		u |= in[r->lb->k[l->targ].b];
+	if (l->flow == FNext || l->flow == FJcc)
+		u |= in[b - r->b + 1];
+	return u;
+}
+
+/* Finds what is read from each section on. */
+static void
+live(Rd *r, Eff *e, uint *in)
+{
+	Sec *b;
+	int chg, n;
+	uint u;
+
+	memset(in, 0, r->nb * sizeof in[0]);
+	in[r->nb] = HAll;	/* past the last line: not known */
+	do {
+		chg = 0;
+		for (b = &r->b[r->nb]; b-- > r->b;) {
+			u = liveout(r, b, in);
+			for (n = b->l1; n-- > b->l0;)
+				u = livein(&r->l[n], &e[n], u);
+			chg |= in[b - r->b] != u;
+			in[b - r->b] = u;
+		}
+	} while (chg);
+}
+
+/* Finds the high halves that are 0 before each line. */
+static void
+zeros(Rd *r, Eff *e, uint *z)
+{
+	Lin *l;
+	Sec *b;
+	uint *in, u, n;
+	int chg, k, to[2];
+
+	in = alloc(r->nb * sizeof in[0]);
+	/* a section that nothing here goes to is entered from outside */
+	for (n = 0; n < r->nb; n++) {
+		l = &r->l[r->b[n].l1 - 1];
+		if (l->flow == FJmp || l->flow == FJcc)
+			in[r->lb->k[l->targ].b] = HAll;
+		if ((l->flow == FNext || l->flow == FJcc) && n + 1 < r->nb)
+			in[n+1] = HAll;
+	}
+	in[0] = 0;
+	do {
+		chg = 0;
+		for (b = r->b; b < &r->b[r->nb]; b++) {
+			u = in[b - r->b] & HAll & ~(FAll | HES | Lows);
+			for (n = b->l0; n < (uint)b->l1; n++) {
+				z[n] = u;
+				u = zerohigh(&r->l[n], &e[n], u);
+			}
+			l = &r->l[b->l1 - 1];
+			to[0] = to[1] = None;
+			if (l->flow == FJmp || l->flow == FJcc)
+				to[0] = r->lb->k[l->targ].b;
+			if ((l->flow == FNext || l->flow == FJcc)
+			 && b + 1 < &r->b[r->nb])
+				to[1] = b - r->b + 1;
+			for (k = 0; k < 2; k++)
+				if (to[k] != None && in[to[k]] & ~u) {
+					in[to[k]] &= u;
+					chg = 1;
+				}
+		}
+	} while (chg);
+}
+
+/* Drops, narrows and folds what b's lines allow; returns whether any did.
+ * None of it has a half read that was not before, so that in[] stands. */
+static int
+shorten(Rd *r, Sec *b, Eff *e, uint *z, uint *in, char *same)
+{
+	Lin *l;
+	Said f;
+	uint u;
+	int chg, m, n;
+
+	f.reg = None;
+	f.all = 0;
+	for (n = b->l0; n < b->l1; n++) {
+		l = &r->l[n];
+		same[n] = 0;
+		if (istest(l) && l->a.wid == 2 && f.reg == l->a.n)
+			same[n] = 1 + f.all;
+		says(l, &e[n], &f);
+	}
+	chg = 0;
+	u = liveout(r, b, in);
+	for (n = b->l1; n-- > b->l0;) {
+		l = &r->l[n];
+		if (!l->op)
+			goto Next;
+		if ((e[n].pure && !(e[n].may & u))
+		 || same[n] == 2 || (same[n] == 1 && !(u & (FC|FO)))
+		 || (!(u & FAll) && isnoop(l, 0, u))) {
+			drop(l, &e[n]);
+			chg = 1;
+			continue;
+		}
+		if (tolow(l, z[n], u)) {
+			e[n] = effect(l);
+			chg = 1;
+		}
+		for (m = n - 1; m >= b->l0 && r->l[m].drop; m--)
+			;
+		if (m >= b->l0 && canfold(&r->l[m], l, u)) {
+			fold(&r->l[m], l);
+			drop(&r->l[m], &e[m]);
+			e[n] = effect(l);
+			chg = 1;
+		}
+	Next:
+		u = livein(l, &e[n], u);
+	}
+	return chg;
+}
+
+static void
+halves(char *text, Fn *fn)
+{
+	Rd r[1];
+	Lin *l;
+	Sec *b;
+	Eff *e;
+	uint *in, *z, u;
+	char *t, *same, *new;
+	int chg, n;
+
+	if (!readtext(r, text, fn))
+		return;
+	in = alloc((r->nb + 1) * sizeof in[0]);
+	z = alloc(r->nl * sizeof z[0]);
+	e = alloc(r->nl * sizeof e[0]);
+	same = alloc(r->nl);
+	for (n = 0; n < (int)r->nl; n++)
+		e[n] = effect(&r->l[n]);
+	zeros(r, e, z);
+	live(r, e, in);
+
+	/* First, and apart from the rest, what changes no register at all: z
+	 * says so of the values, and they stay the same. */
+	for (b = r->b; b < &r->b[r->nb]; b++) {
+		u = liveout(r, b, in);
+		for (n = b->l1; n-- > b->l0;) {
+			l = &r->l[n];
+			if (!(u & FAll) && l->op && isnoop(l, z[n], HAll))
+				drop(l, &e[n]);
+			u = livein(l, &e[n], u);
+		}
+	}
+	do {
+		live(r, e, in);
+		chg = 0;
+		for (b = r->b; b < &r->b[r->nb]; b++)
+			chg |= shorten(r, b, e, z, in, same);
+	} while (chg);
+
+	/* a line made is shorter than the two it was */
+	new = emalloc(strlen(text) + 1);
+	t = new;
+	for (l = r->l; l < &r->l[r->nl]; l++)
+		if (l->made)
+			t += sprintf(t, "\t%s %.*s, %.*s\n", l->op,
+				(int)(l->a.e - l->a.b), l->a.b,
+				(int)(l->b.e - l->b.b), l->b.b);
+		else if (!l->drop) {
+			memcpy(t, l->s, l->e - l->s);
+			t += l->e - l->s;
+		}
+	*t = 0;
+	strcpy(text, new);
+	free(new);
+}
+
+void
+i8086_peep(char *text, Fn *fn)
+{
+	static int on = -1;
+
+	if (on == -1)
+		on = getenv("QBE_NOPEEP") == 0;
+	/* longjmp() returns to where the frame is not what it was */
+	if (!on || calls_setjmp(fn))
+		return;
+	held(text, fn);
+	halves(text, fn);
 }
