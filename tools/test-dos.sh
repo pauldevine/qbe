@@ -1881,8 +1881,10 @@ SSA
 
 # Compile-time probe for a far address with uses on several paths (gcm.c, sink):
 # each access makes the sum itself, so that a loop's head does not make it for a
-# path few turns take (rare: no sum but k + 1 and k + 2 outside an access, and no
-# `les` of a slot).  One use in a loop does not bring a sum from above the loop
+# path few turns take (rare: no `les` of a slot).  Nor does k + 1 live there for the
+# step of such a path: it is made again on the edge, k + 1 dies at the test and
+# needs no slot.  It is not where k ends at the sum (turn), or the edge is one of
+# two ways out of its block (ways).  One use in a loop does not bring a sum from above the loop
 # into it (once: no sum of the pointer after the loop's label).  A sum that another
 # one starts from stays while a call has it (chain).
 run_far_sink_probe() {
@@ -1944,6 +1946,35 @@ export function w \$chain(l %p, l %i, l %j, w %c) {
 	%x =w add %w, 1
 	ret %x
 }
+export function w \$turn(l %p, l %n) {
+@start
+@loop
+	%k =l phi @start 0, @back %k1
+	%a =l addfo %p, %k
+	storefb 1, %a
+	%k1 =l add %k, 1
+	%c =w csltl %k1, %n
+	jnz %c, @back, @end
+@back
+	storefb 2, %p
+	jmp @loop
+@end
+	ret 0
+}
+export function w \$ways(l %p, l %n) {
+@start
+@loop
+	%k =l phi @start 0, @in %k1
+	%k1 =l add %k, 1
+	%c =w csltl %k1, %n
+	jnz %c, @in, @end
+@in
+	%a =l addfo %p, %k
+	%v =w $l %a
+	jnz %v, @loop, @end
+@end
+	ret 0
+}
 SSA
 	for m in compact large; do
 		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/far_sink.err \
@@ -1951,9 +1982,9 @@ SSA
 		n() {	# n <fn> <regex> <from>: the matching lines in fn after the first that matches from
 			awk -v f="_$1:" -v s="$3" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p&&$0~s{q=1} !p{q=0} p&&q' "$asm" | grep -cE "$2"
 		}
-		got="$(n rare 'les bx, \[bp-' .) $(n rare 'les bx, \[bp\+' .) $(n rare 'mov word \[bp-' .) $(n once 'add si|les ' '^_*loop') $(n chain 'call' .)"
+		got="$(n rare 'les bx, \[bp-' .) $(n rare 'les bx, \[bp\+' .) $(n rare 'mov word \[bp-' .) $(n once 'add si|les ' '^_*loop') $(n chain 'call' .) $(n rare 'add .., [12]$' .) $(n turn 'add .., 1$' .) $(n ways 'add .., 1$' .)"
 		echo "$l $m: $got" >&2
-		[ "$got" = "0 3 2 0 1" ] || { echo "want 0 3 2 0 1" >&2; return 1; }
+		[ "$got" = "0 3 0 0 1 3 1 1" ] || { echo "want 0 3 0 0 1 3 1 1" >&2; return 1; }
 	done
 	done
 }

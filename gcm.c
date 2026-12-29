@@ -447,29 +447,104 @@ sink(Fn *fn)
 	addgcmins(fn, curi, &insb[NIns] - curi);
 }
 
-/* a far address made again at every use of it is
- * dead; i8086 makes it a word at a time, and the
- * loads of the words would stay
+/* whether v is alive from the end of block d to b
+ * for some use other than by i */
+static int
+livesto(Fn *fn, Tmp *v, Ins *i, Blk *d, Blk *b)
+{
+	Use *u;
+	Blk *ub;
+
+	for (u=v->use; u<&v->use[v->nuse]; u++) {
+		if (u->type == UPhi || (u->type == UIns && u->u.ins == i))
+			continue;
+		ub = fn->rpo[u->bid];
+		if (sdom(d, ub) && dom(ub, b))
+			return 1;
+	}
+	return 0;
+}
+
+/* gvn makes one value of a loop variable's step,
+ * v' = v + n, and of an equal sum above it; then
+ * the sum lives to the end of the loop beside v,
+ * and an i8086 has no registers for both.  Make
+ * the step again on its edge, where v is alive
+ * there anyway: it is an add in place.  A block
+ * with another way out would make it for nothing
+ * requires rpo use dom, breaks use
+ */
+static void
+sinkstep(Fn *fn)
+{
+	Blk *b, *d;
+	Phi *p;
+	Ins *i, ins;
+	Tmp *t;
+	uint n;
+
+	for (b=fn->start; b; b=b->link)
+		for (p=b->phi; p; p=p->link) {
+			if (p->cls != Kl)
+				continue;
+			for (n=0; n<p->narg; n++) {
+				if (rtype(p->arg[n]) != RTmp)
+					continue;
+				t = &fn->tmp[p->arg[n].val];
+				i = t->def;
+				if (!i || i->cls != Kl
+				|| (i->op != Oadd && i->op != Osub
+				 && i->op != Oaddfo && i->op != Osubfo)
+				|| !req(i->arg[0], p->to)
+				|| rtype(i->arg[1]) != RCon)
+					continue;
+				d = fn->rpo[t->bid];
+				if (p->blk[n] == d
+				|| p->blk[n]->s2
+				|| !livesto(fn, &fn->tmp[p->to.val],
+						i, d, p->blk[n]))
+					continue;
+				ins = *i;
+				ins.to = newtmp("stp", Kl, fn);
+				fn->tmp[ins.to.val].gcmbid = p->blk[n]->id;
+				p->arg[n] = ins.to;
+				emiti(ins);
+			}
+		}
+	addgcmins(fn, curi, &insb[NIns] - curi);
+}
+
+/* a sum made again at every use of it is dead;
+ * i8086 makes it a word at a time, and the loads
+ * of the words would stay
  * requires use, keeps nuse alone */
 static void
-dropaddr(Fn *fn, Ref r)
+dropsum(Fn *fn, Ref r, int step)
 {
 	Tmp *t;
 	Ins *i;
+	Ref a[2];
+	int n;
 
 	if (rtype(r) != RTmp)
 		return;
 	t = &fn->tmp[r.val];
 	i = t->def;
-	if (t->nuse || !i || i->op != Oaddfo)
+	if (t->nuse || !i)
 		return;
-	r = i->arg[0];
+	if (i->op != Oaddfo
+	&& !(step && i->cls == Kl
+	  && (i->op == Oadd || i->op == Osub || i->op == Osubfo)))
+		return;
+	a[0] = i->arg[0];
+	a[1] = i->arg[1];
 	*i = (Ins){.op = Onop};
 	t->def = 0;
-	if (rtype(r) == RTmp) {
-		fn->tmp[r.val].nuse--;
-		dropaddr(fn, r);
-	}
+	for (n=0; n<2; n++)
+		if (rtype(a[n]) == RTmp) {
+			fn->tmp[a[n].val].nuse--;
+			dropsum(fn, a[n], step);
+		}
 }
 
 /* requires use dom
@@ -481,6 +556,7 @@ gcm(Fn *fn)
 {
 	Tmp *t;
 	uint bid;
+	int step;
 
 	filldepth(fn);
 	fillloop(fn);
@@ -499,9 +575,15 @@ gcm(Fn *fn)
 	curi = &insb[NIns];
 	sink(fn);
 	filluse(fn);
+	step = strcmp(T.name, "i8086") == 0;
+	if (step) {
+		curi = &insb[NIns];
+		sinkstep(fn);
+		filluse(fn);
+	}
 	for (t=fn->tmp; t<&fn->tmp[fn->ntmp]; t++)
 		if (t->def)
-			dropaddr(fn, t->def->to);
+			dropsum(fn, t->def->to, step);
 	schedblk(fn);
 	
 	if (debug['G']) {
