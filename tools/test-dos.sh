@@ -607,6 +607,9 @@ RUNTIME_TESTS=(
 	"minic/dos/examples/es_libstub_probe.c:minic/dos/tests/es_libstub_probe.golden.txt:compact"
 	"minic/dos/examples/es_libstub_probe.c:minic/dos/tests/es_libstub_probe.golden.txt:large"
 	"minic/dos/examples/es_libstub_probe.c:minic/dos/tests/es_libstub_probe.golden.txt:huge"
+	"minic/dos/examples/far_memmove_probe.c:minic/dos/tests/far_memmove_probe.golden.txt:compact"
+	"minic/dos/examples/far_memmove_probe.c:minic/dos/tests/far_memmove_probe.golden.txt:large"
+	"minic/dos/examples/far_memmove_probe.c:minic/dos/tests/far_memmove_probe.golden.txt:huge"
 	"minic/dos/examples/fprintf_far_probe.c:minic/dos/tests/fprintf_far_probe.golden.txt:compact"
 	"minic/dos/examples/fprintf_far_probe.c:minic/dos/tests/fprintf_far_probe.golden.txt:large"
 	"minic/dos/examples/fprintf_far_probe.c:minic/dos/tests/fprintf_far_probe.golden.txt:huge"
@@ -928,7 +931,8 @@ build_runtime_probe() {
 	esac
 	# §7w: libstub-free is build-example.sh's default, so every codegen probe
 	# builds through newlibc's portable stdio.  The libstub-retirement campaign
-	# is complete; only es_libstub_probe, which tests libstub, pins it:
+	# is complete; only es_libstub_probe and far_memmove_probe,
+	# which test libstub, pin it:
 	#   §7x — setjmp/longjmp got a libstub-free impl (minic/dos/setjmp_rt.asm),
 	#         unpinning setjmp_probe / setjmp_clobber_probe / arr_jmpbuf_probe /
 	#         aoa_extended_probe.
@@ -945,7 +949,7 @@ build_runtime_probe() {
 	#         newlibc's printf_wrappers.c, so their goldens are untouched.
 	# To re-pin a probe to the libstub equivalence anchor, set libstubflag here.
 	libstubflag=""
-	case "$base" in es_libstub_probe) libstubflag="--libstub" ;; esac
+	case "$base" in es_libstub_probe|far_memmove_probe) libstubflag="--libstub" ;; esac
 	QBE_FAR_STATIC_DATA="$farstatic" \
 		"$QBE_DIR/tools/build-example.sh" --model="$model" $sfflag $ssflag $ngflag $libstubflag "$QBE_DIR/$src" $extra >/dev/null
 }
@@ -1500,12 +1504,15 @@ SSA
 	les() {	# les <fn>: how many far pointers it loads
 		awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -c 'les '
 	}
-	for off in -uQBE_NOPEEP QBE_NOPEEP=1; do
+	# step's %p is in registers; with pairs off it is changed in its slot, and
+	# must be loaded again.
+	for off in -uQBE_NOPEEP QBE_NOPEEP=1 QBE_NOPAIR=1; do
 		env $off "$QBE_DIR/qbe" -t i8086 -m large "$ssa" > "$asm" 2>/tmp/held.err \
 			|| { echo "qbe failed:"; cat /tmp/held.err; return 1; }
 		got="$(les gchar) $(les walk) $(les call) $(les step)"
-		want="1 1 2 2"
-		[ $off = QBE_NOPEEP=1 ] && want="2 2 2 2"
+		want="1 1 2 0"
+		[ $off = QBE_NOPEEP=1 ] && want="2 2 2 0"
+		[ $off = QBE_NOPAIR=1 ] && want="2 1 2 2"
 		echo "$off: $got loads" >&2
 		[ "$got" = "$want" ] || { echo "want $want" >&2; return 1; }
 	done

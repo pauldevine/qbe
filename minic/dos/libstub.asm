@@ -2161,14 +2161,29 @@ _far_memmove:
     mov cx, [bp+12]
     jcxz .done
 
-    ; Only same-segment ranges can overlap in the 16-bit far model.
-    cmp bx, ax
-    jne .fwd
-    cmp di, si
-    jbe .fwd
-
+    ; Two segments can name the same bytes (a huge pointer is kept
+    ; normalised), so compare addresses: DX:AX = dst - src, 20 bits.
+    ; Copy backwards when 0 < dst - src < n.
     mov es, bx
     mov ds, ax
+    sub bx, ax
+    mov ax, bx
+    mov dx, bx
+    push cx
+    mov cl, 4
+    shl ax, cl
+    mov cl, 12
+    shr dx, cl
+    pop cx
+    add ax, di
+    adc dx, 0
+    sub ax, si
+    sbb dx, 0
+    and dx, 0Fh
+    jnz .fwd
+    cmp ax, cx
+    jae .fwd
+
     add si, cx
     add di, cx
     dec si
@@ -2179,8 +2194,6 @@ _far_memmove:
     jmp .done
 
 .fwd:
-    mov es, bx
-    mov ds, ax
     cld
     rep movsb
 .done:
