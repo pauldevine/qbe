@@ -10,10 +10,15 @@
  *
  * Then a multiply by a power of two is a shift, and a 16-bit one by another
  * small constant a few shifts and adds: `mul` takes 118 clocks or more.
- * emit.c's mulpair() does the same in 32 bits, in the registers it works in. */
+ * emit.c's mulpair() does the same in 32 bits, in the registers it works in.
+ *
+ * A 32-bit product of two values whose high words are 0 takes one `mul` where
+ * three make the general one: it is `mulwl` here, which reads the low words
+ * (emit.c takes them from 32-bit operands too, or a constant). */
 
-enum { High = 1, Low = 2, Cut = 4 };	/* a temporary's marks: what is read,
-					 * and that it is 16 bits now */
+enum { High = 1, Low = 2, Cut = 4, Zero = 8 };	/* a temporary's marks: what
+				 * is read, that it is 16 bits now,
+				 * and that its high word is 0 */
 
 static int
 isbits(Ref r, Fn *fn)
@@ -39,7 +44,7 @@ readsword(Ins *i, int n)
 	case Oadd: case Osub: case Omul:
 	case Oand: case Oor: case Oxor: case Oshl:
 	case Oextsb: case Oextub: case Oextsh: case Oextuh:
-	case Oextsw: case Oextuw:
+	case Oextsw: case Oextuw: case Omulwl:
 	case Ostoreb: case Ostoreh: case Ostorew:
 		return 1;
 	case Ocopy:
@@ -93,6 +98,14 @@ narrow(Ins *i, Fn *fn)
 					v &= 0xffff;
 				i->arg[n] = getcon(v, fn);
 			}
+		for (n = 0; n < 2 && op == Oand; n++)
+			if (isbits(i->arg[n], fn) && !isbits(i->arg[!n], fn)
+			 && (fn->con[i->arg[n].val].bits.i & 0xffff) == 0xffff) {
+				/* a mask of the whole word */
+				op = Ocopy;
+				i->arg[0] = i->arg[!n];
+				i->arg[1] = R;
+			}
 		break;
 	case Ocopy:
 		if (!islong(i->arg[0], fn))
@@ -119,6 +132,54 @@ markref(uchar *m, Ref r, int how, Fn *fn)
 		markref(m, fn->mem[r.val].base, High, fn);
 		markref(m, fn->mem[r.val].index, Low, fn);
 	}
+}
+
+/* Whether the high word of r is known to be 0; m marks such temporaries. */
+static int
+highzero(Ref r, uchar *m, Fn *fn)
+{
+	if (isbits(r, fn))
+		return (fn->con[r.val].bits.i >> 16 & 0xffff) == 0;
+	return islong(r, fn) && m[r.val] & Zero;
+}
+
+static int
+makeszero(Ins *i, uchar *m, Fn *fn)
+{
+	if (i->cls != Kl || !islong(i->to, fn) || fn->tmp[i->to.val].ndef != 1)
+		return 0;
+	switch (i->op) {
+	case Oextuw:
+		return 1;
+	case Oand:
+		return highzero(i->arg[0], m, fn) || highzero(i->arg[1], m, fn);
+	case Oshr:
+		return isbits(i->arg[1], fn)
+		    && (fn->con[i->arg[1].val].bits.i & 31) >= 16;
+	}
+	return 0;
+}
+
+/* Whether i, a 32-bit multiply, is one of two words that no shifts and adds
+ * make. */
+static int
+wordproduct(Ins *i, uchar *m, Fn *fn)
+{
+	uint32_t c;
+	int n;
+
+	if (i->op != Omul || i->cls != Kl)
+		return 0;
+	for (n = 0; n < 2; n++) {
+		if (!highzero(i->arg[n], m, fn))
+			return 0;
+		if (isbits(i->arg[n], fn)) {
+			c = fn->con[i->arg[n].val].bits.i;
+			if ((c & (c-1)) == 0 || i8086_mulsteps(c, 2))
+				return 0;
+		}
+	}
+	return !isbits(i->arg[0], fn) || !isbits(i->arg[1], fn);
 }
 
 /* x * c = to, by shifts and adds */
@@ -223,16 +284,26 @@ i8086_low(Fn *fn)
 		markref(m, b->jmp.arg, High, fn);
 	}
 
+	/* a value comes before its readers, but for the phis */
+	for (n = 0; n < fn->nblk; n++) {
+		b = fn->rpo[n];
+		for (i = b->ins; i < &b->ins[b->nins]; i++)
+			if (makeszero(i, m, fn))
+				m[i->to.val] |= Zero;
+	}
+
 	/* a value's readers come before it, but for the phis */
 	for (n = fn->nblk; n-- > 0;) {
 		b = fn->rpo[n];
 		for (i = &b->ins[b->nins]; i-- > b->ins;) {
 			r = i->to;
 			if (i->cls == Kl && rtype(r) == RTmp && !isreg(r)
-			 && m[r.val] == Low && fn->tmp[r.val].ndef == 1
+			 && (m[r.val] & (High|Low)) == Low && fn->tmp[r.val].ndef == 1
 			 && fn->tmp[r.val].slot == -1)
 				if (narrow(i, fn))
 					m[r.val] |= Cut;
+			if (wordproduct(i, m, fn))
+				i->op = Omulwl;
 			for (k = 0; k < 2; k++)
 				markref(m, i->arg[k],
 					readsword(i, k) ? Low : High, fn);

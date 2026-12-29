@@ -27,7 +27,7 @@
 ; into garbage.  Once the .COM size is fixed (Path A or B), this lights
 ; up automatically.
 
-; Shared shift-subtract 32-bit divide body — used by _qbe_div32u /
+; Shared 32-bit divide body (by DIV, 16 bits at a time) — used by _qbe_div32u /
 ; _qbe_rem32u / _qbe_div32s / _qbe_rem32s below.  Args at [bp+4..11],
 ; caller's prologue must have saved BX/SI.  On exit:
 ;   DX:AX = quotient   CX:BX = remainder
@@ -36,28 +36,67 @@
 ; chunk if only one of the 4 helpers is reached from a .COM TU.  See
 ; also [[libstub-to-exe-skip-region]].
 %macro UDIVMOD32_BODY 0
-    mov ax, [bp+4]           ; Q lo (numerator)
-    mov dx, [bp+6]           ; Q hi
-    xor bx, bx               ; R lo
-    xor cx, cx               ; R hi
-    mov si, 32
-%%loop:
-    shl ax, 1
-    rcl dx, 1
-    rcl bx, 1
-    rcl cx, 1
-    cmp cx, [bp+10]
-    jb  %%skip
-    ja  %%sub
-    cmp bx, [bp+8]
-    jb  %%skip
-%%sub:
-    sub bx, [bp+8]
-    sbb cx, [bp+10]
-    or  ax, 1
-%%skip:
+    mov ax, [bp+6]           ; numerator hi
+    mov bx, [bp+8]           ; denominator lo
+    mov cx, [bp+10]          ; denominator hi
+    or  cx, cx
+    jnz %%wide
+    ; A 16-bit denominator: long division by words, one DIV or two.
+    xor dx, dx
+    xor si, si               ; Q hi
+    cmp ax, bx
+    jb  %%low                ; hi word < denominator: Q hi is 0
+    or  bx, bx
+    jz  %%zero
+    div bx
+    mov si, ax
+    jmp short %%second
+%%low:
+    mov dx, ax
+%%second:
+    mov ax, [bp+4]
+    div bx
+    mov bx, dx               ; R lo (R hi, CX, is 0)
+    mov dx, si
+    jmp short %%done
+%%zero:
+    ; By 0 (undefined in C): no INT 0, Q = 0FFFFFFFFh and R = numerator.
+    mov cx, ax
+    mov bx, [bp+4]
+    mov ax, 0FFFFh
+    mov dx, ax
+    jmp short %%done
+%%wide:
+    ; Q < 10000h.  Both shifted right till the denominator has 16 bits (its
+    ; top bit is then set, so DIV cannot overflow); Q is that or 1 less.
+    mov dx, ax
+    mov ax, [bp+4]
+%%shift:
+    shr cx, 1
+    rcr bx, 1
+    shr dx, 1
+    rcr ax, 1
+    or  cx, cx
+    jnz %%shift
+    div bx
+    mov si, ax
+    ; R = numerator - Q * denominator; Q * (denominator hi) fits a word.
+    mul word [bp+10]
+    mov cx, [bp+6]
+    sub cx, ax
+    mov ax, si
+    mul word [bp+8]
+    mov bx, [bp+4]
+    sub bx, ax
+    sbb cx, dx
+    jnc %%fits
     dec si
-    jnz %%loop
+    add bx, [bp+8]
+    adc cx, [bp+10]
+%%fits:
+    mov ax, si
+    xor dx, dx
+%%done:
 %endmacro
 
 ; --- Compiler-builtin + libc helpers the MicroPython core needs --------------

@@ -2258,7 +2258,8 @@ SSA
 
 # Compile-time probe for multiplies: by a small constant, on either side, none
 # but shifts and adds (i8086/low.c, emit.c's mulsteps()); in 32 bits by another
-# whose high word is 0, two 16-bit ones, else three.
+# whose high word is 0, two 16-bit ones, else three; of two values whose high
+# words are 0, one ($words, $masks; not $near, whose shift leaves 17 bits).
 run_mul_const_probe() {
 	ssa=/tmp/mul_const.ssa
 	asm=/tmp/mul_const.asm
@@ -2283,6 +2284,27 @@ export function w $word(w %a) {
 	%x =w mul %a, 80
 	ret %x
 }
+export function l $words(w %a, w %b) {
+@start
+	%x =l extuw %a
+	%y =l extuw %b
+	%z =l mul %x, %y
+	ret %z
+}
+export function l $masks(l %a, l %b) {
+@start
+	%x =l and %a, 65535
+	%y =l shr %b, 16
+	%z =l mul %x, %y
+	ret %z
+}
+export function l $near(l %a, l %b) {
+@start
+	%x =l and %a, 65535
+	%y =l shr %b, 15
+	%z =l mul %x, %y
+	ret %z
+}
 export function l $big(l %a) {
 @start
 	%x =l mul %a, 65548
@@ -2300,9 +2322,9 @@ SSA
 		n() {	# n <fn>: its multiplies
 			awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -cE '^[[:space:]]*i?mul '
 		}
-		got="$(n small) $(n left) $(n many) $(n word) $(n big) $(n var)"
+		got="$(n small) $(n left) $(n many) $(n word) $(n big) $(n var) $(n words) $(n masks) $(n near)"
 		echo "$m: multiplies $got" >&2
-		[ "$got" = "0 0 2 0 3 3" ] || { echo "want 0 0 2 0 3 3" >&2; return 1; }
+		[ "$got" = "0 0 2 0 3 3 1 1 3" ] || { echo "want 0 0 2 0 3 3 1 1 3" >&2; return 1; }
 	done
 }
 
