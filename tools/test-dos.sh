@@ -2351,6 +2351,37 @@ SSA
 	[ "$got" = "0 3 2" ] || { echo "want 0 3 2" >&2; return 1; }
 }
 
+# Compile-time probe for a call's arguments: pushed, with SP raised over them
+# first, and a word of the frame that a register holds pushed from there.  One
+# word alone is stored.
+run_push_args_probe() {
+	ssa=/tmp/push_args.ssa
+	asm=/tmp/push_args.asm
+	cat > "$ssa" <<'SSA'
+export function $many(l %a, l %b, w %c) {
+@start
+	call $f(l %b, w %c, l %a, w 7)
+	ret
+}
+export function $one(w %c) {
+@start
+	call $f(w %c)
+	ret
+}
+SSA
+	"$QBE_DIR/qbe" -t i8086 -m large "$ssa" > "$asm" 2>/tmp/push_args.err \
+		|| { cat /tmp/push_args.err; return 1; }
+	n() {	# n <fn> <pattern>: its lines that match
+		awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -cE "$2"
+	}
+	a='^[[:space:]]*add sp, 12$'
+	p='^[[:space:]]*push ([acd]x|word)'
+	m='^[[:space:]]*mov (word )?\[bp'
+	got="$(n many "$a") $(n many "$p") $(n many "$m") $(n one "$p") $(n one "$m")"
+	echo "argument words $got" >&2
+	[ "$got" = "1 6 0 0 1" ] || { echo "want 1 6 0 0 1" >&2; return 1; }
+}
+
 # Compile-time probe for a shift by a constant 0, which `udiv %x, 1` becomes:
 # no instruction (the 8086 has no `shr ax, 0`).
 run_shift_zero_probe() {
@@ -3073,6 +3104,9 @@ run "32-bit multiplies (by a constant)" \
 
 run "low words (16 bits where no more is read)" \
 	run_low_words_probe
+
+run "a call's arguments (pushed)" \
+	run_push_args_probe
 
 run "shift by 0 (no instruction)" \
 	run_shift_zero_probe
