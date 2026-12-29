@@ -1,0 +1,2 @@
+192 moves, 0 wrong
+far_memmove_probe done

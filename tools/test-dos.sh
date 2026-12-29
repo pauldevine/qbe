@@ -607,6 +607,9 @@ RUNTIME_TESTS=(
 	"minic/dos/examples/es_libstub_probe.c:minic/dos/tests/es_libstub_probe.golden.txt:compact"
 	"minic/dos/examples/es_libstub_probe.c:minic/dos/tests/es_libstub_probe.golden.txt:large"
 	"minic/dos/examples/es_libstub_probe.c:minic/dos/tests/es_libstub_probe.golden.txt:huge"
+	"minic/dos/examples/far_memmove_probe.c:minic/dos/tests/far_memmove_probe.golden.txt:compact"
+	"minic/dos/examples/far_memmove_probe.c:minic/dos/tests/far_memmove_probe.golden.txt:large"
+	"minic/dos/examples/far_memmove_probe.c:minic/dos/tests/far_memmove_probe.golden.txt:huge"
 	"minic/dos/examples/fprintf_far_probe.c:minic/dos/tests/fprintf_far_probe.golden.txt:compact"
 	"minic/dos/examples/fprintf_far_probe.c:minic/dos/tests/fprintf_far_probe.golden.txt:large"
 	"minic/dos/examples/fprintf_far_probe.c:minic/dos/tests/fprintf_far_probe.golden.txt:huge"
@@ -928,7 +931,8 @@ build_runtime_probe() {
 	esac
 	# §7w: libstub-free is build-example.sh's default, so every codegen probe
 	# builds through newlibc's portable stdio.  The libstub-retirement campaign
-	# is complete; only es_libstub_probe, which tests libstub, pins it:
+	# is complete; only es_libstub_probe and far_memmove_probe,
+	# which test libstub, pin it:
 	#   §7x — setjmp/longjmp got a libstub-free impl (minic/dos/setjmp_rt.asm),
 	#         unpinning setjmp_probe / setjmp_clobber_probe / arr_jmpbuf_probe /
 	#         aoa_extended_probe.
@@ -945,7 +949,7 @@ build_runtime_probe() {
 	#         newlibc's printf_wrappers.c, so their goldens are untouched.
 	# To re-pin a probe to the libstub equivalence anchor, set libstubflag here.
 	libstubflag=""
-	case "$base" in es_libstub_probe) libstubflag="--libstub" ;; esac
+	case "$base" in es_libstub_probe|far_memmove_probe) libstubflag="--libstub" ;; esac
 	QBE_FAR_STATIC_DATA="$farstatic" \
 		"$QBE_DIR/tools/build-example.sh" --model="$model" $sfflag $ssflag $ngflag $libstubflag "$QBE_DIR/$src" $extra >/dev/null
 }
