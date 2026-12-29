@@ -5781,8 +5781,6 @@ uniqlabels(Fn *fn)
 static const int calleesave[] = { RBX, RSI, RDI };
 
 /* The line that stands for an epilogue until the saves are known. */
-#define EPILOGUE '\1'
-
 /* BX, SI and DI must be preserved across calls: rega keeps live values in
  * them there (i8086_rclob in targ.c).  A function saves those in `save`.  The
  * word of one it does not save is part of the frame, where slot() expects it. */
@@ -6196,7 +6194,7 @@ i8086_emitfn(Fn *fn, FILE *out)
 	 * asm may write what it does not name (`int`). */
 	text = readback(body);
 	if (!hasasm)
-		i8086_held(text, fn);
+		i8086_peep(text, fn);
 	save = i8086_named(text);
 	if (fn->lnk.isr || hasasm)
 		save = GPRBIT(RBX) | GPRBIT(RSI) | GPRBIT(RDI);
