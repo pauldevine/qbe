@@ -165,6 +165,8 @@ O(faroff,  T(l,l,e,e, x,x,e,e), F(0,0,0,0,0,0,0,0,0,0)) X(0,0,0) V(0)  /* extrac
  * it back into a plain `add`.  See [[project-far-ptr-unsigned-index-bug]]. */
 O(addfo,   T(e,l,e,e, e,l,e,e), F(0,0,0,0,0,0,0,0,0,0)) X(0,0,0) V(0)  /* far ptr + offset (segment preserved) */
 O(subfo,   T(e,l,e,e, e,l,e,e), F(0,0,0,0,0,0,0,0,0,0)) X(0,0,0) V(0)  /* far ptr - offset (segment preserved) */
+/* The 32-bit product of two 16-bit values, unsigned: one `mul` on the 8086. */
+O(mulwl,   T(e,w,e,e, e,w,e,e), F(0,0,0,0,0,0,0,0,0,0)) X(0,0,0) V(0)
 O(vargp,   T(x,x,x,x, x,x,x,x), F(0,0,0,0,0,0,0,0,0,0)) X(0,0,0) V(0)  /* va_start: ptr to first vararg = SS:(bp+vararg_off) */
 
 /****************************************/

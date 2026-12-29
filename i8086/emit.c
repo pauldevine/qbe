@@ -2770,6 +2770,28 @@ mulpair(Ins *i, Fn *fn, FILE *f)
 	giveback(&t, f);
 }
 
+/* The 32-bit product of two words: one mul.  The result may be a slot as well
+ * as a pair, and with QBE_NOPAIR is always one. */
+static void
+mulwords(Ins *i, Fn *fn, FILE *f)
+{
+	Taken t;
+	uint live;
+	int r;
+
+	live = g_live & ~pairbits(i->to, 3);
+	t.n = 0;
+	for (r = RAX; r <= RDX; r += RDX-RAX)
+		if (live & GPRBIT(r)) {
+			fprintf(f, "\tpush %s\n", rname[r]);
+			t.reg[t.n] = r;
+			t.saved[t.n++] = 1;
+		}
+	mulword((Word){i->arg[0], 0}, (Word){i->arg[1], 0}, fn, f);
+	movpair(i->to, PAIR(RAX, RDX), fn, f);
+	giveback(&t, f);
+}
+
 /* The operations are emitted here with no pair among the operands too: a word
  * at a time through one free register, where the handlers in emitins() take
  * AX and DX and push what they hold.  Those are left with the operands
@@ -2851,6 +2873,9 @@ emitpair(Ins *i, Fn *fn, FILE *f)
 		return 1;
 	case Omul:
 		mulpair(i, fn, f);
+		return 1;
+	case Omulwl:
+		mulwords(i, fn, f);
 		return 1;
 	case Oaddr:
 		saved = 0;
@@ -3442,6 +3467,10 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			kl_restore_axdx(s_fo, f);
 			kl_unstage_arg(r1s, f);
 			}
+			return;
+
+		case Omulwl:
+			mulwords(i, fn, f);
 			return;
 
 		case Omul:

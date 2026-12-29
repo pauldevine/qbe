@@ -237,6 +237,9 @@ i8086_pairop(Ins *i, Fn *fn, int rd[2])
 		return i->cls == Kl && rtype(i->to) == RSlot
 		    && (rtype(r0) == RSlot || rtype(r0) == RCon
 		     || rtype(r0) == RTmp);
+	case Omulwl:
+		rd[0] = rd[1] = 1;
+		return rtype(i->to) == RSlot;
 	case Oshl:
 	case Oshr:
 	case Osar:
@@ -396,6 +399,8 @@ scratch(Ins *i, Fn *fn, uint used)
 			return 0;
 		return firstfree(ALLGPR, used);
 	}
+	if (i->op == Omulwl)
+		return ax | dx;
 	if (i->op == Omul)
 		return ax | dx | firstfree(cx | bases, used);
 	if (i->op == Oshl || i->op == Oshr || i->op == Osar) {
@@ -754,7 +759,7 @@ round1(Fn *fn)
 			 && isreg(i->arg[0]))
 				web[w].pref[0][i->arg[0].val-RAX] += f;
 			if ((i->op == Ocopy && rtype(i->arg[0]) == RTmp)
-			 || i->op == Omul) {
+			 || i->op == Omul || i->op == Omulwl) {
 				web[w].pref[0][RAX-RAX] += f;
 				web[w].pref[1][RDX-RAX] += f;
 			}
