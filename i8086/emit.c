@@ -2650,12 +2650,51 @@ mulword(Word x, Word y, Fn *fn, FILE *f)
 	fputc('\n', f);
 }
 
+/* a * c by shifts and adds in DX:AX, which the caller has saved.  Of a word
+ * there that an add reads, a copy is taken. */
+static void
+mulsteps(Ref to, Ref a, uint32_t c, uint live, Taken *t, FILE *f, Fn *fn)
+{
+	static const int regs[] = { RCX, RBX, RSI, RDI };
+	Word x[2];
+	uint reads;
+	int b, hi, r, s;
+
+	reads = pairbits(a, 3);
+	for (hi = 0; hi < 2; hi++) {
+		x[hi] = (Word){a, hi};
+		r = wordreg(a, hi);
+		if (r != RAX && r != RDX)
+			continue;
+		s = take(t, regs, 4, live, reads, f);
+		reads |= GPRBIT(s);
+		fprintf(f, "\tmov %s, %s\n", rname[s], rname[r]);
+		x[hi] = (Word){TMP(s), 0};
+	}
+	for (hi = 0; hi < 2; hi++) {
+		r = hi ? RDX : RAX;
+		if (wordreg(a, hi) != r)
+			opword("mov", r, x[hi].r, x[hi].hi, fn, f);
+	}
+	for (b = 31; !(c >> b & 1); b--)
+		;
+	while (b-- > 0) {
+		shiftone(Oshl, PAIR(RAX, RDX), fn, f);
+		if (c >> b & 1) {
+			opword("add", RAX, x[0].r, x[0].hi, fn, f);
+			opword("adc", RDX, x[1].r, x[1].hi, fn, f);
+		}
+	}
+	movpair(to, PAIR(RAX, RDX), fn, f);
+}
+
 /* The low 32 bits of a product, of three 16-bit ones:
  *	a.lo*b.lo + ((a.hi*b.lo + a.lo*b.hi) << 16)
  * and two if b is a constant whose high word is 0 (an element's size).  mul
  * works in DX:AX, so a word there that is read after the first one moves out.
  * At most four words are read, a.hi by the first mul alone, so CX, BX, SI and
- * DI have room for the others and for the sum. */
+ * DI have room for the others and for the sum.  By a small constant it is
+ * shifts and adds instead. */
 static void
 mulpair(Ins *i, Fn *fn, FILE *f)
 {
@@ -2689,6 +2728,11 @@ mulpair(Ins *i, Fn *fn, FILE *f)
 			t.saved[t.n++] = 1;
 		}
 
+	if (two && i8086_mulsteps(fn->con[b.val].bits.i, 2)) {
+		mulsteps(to, a, fn->con[b.val].bits.i, live, &t, f, fn);
+		giveback(&t, f);
+		return;
+	}
 	v[0] = &al;
 	v[1] = &bl;
 	v[2] = &bh;

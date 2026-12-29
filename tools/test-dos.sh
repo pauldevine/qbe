@@ -2256,8 +2256,9 @@ SSA
 	done
 }
 
-# Compile-time probe for a 32-bit multiply (i8086/emit.c, Omul): two 16-bit
-# ones by a constant whose high word is 0, on either side, else three.
+# Compile-time probe for multiplies: by a small constant, on either side, none
+# but shifts and adds (i8086/low.c, emit.c's mulsteps()); in 32 bits by another
+# whose high word is 0, two 16-bit ones, else three.
 run_mul_const_probe() {
 	ssa=/tmp/mul_const.ssa
 	asm=/tmp/mul_const.asm
@@ -2270,6 +2271,16 @@ export function l $small(l %a) {
 export function l $left(l %a) {
 @start
 	%x =l mul 12, %a
+	ret %x
+}
+export function l $many(l %a) {
+@start
+	%x =l mul %a, 12345
+	ret %x
+}
+export function w $word(w %a) {
+@start
+	%x =w mul %a, 80
 	ret %x
 }
 export function l $big(l %a) {
@@ -2287,12 +2298,57 @@ SSA
 		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/mul_const.err \
 			|| { echo "qbe -m $m failed:"; cat /tmp/mul_const.err; return 1; }
 		n() {	# n <fn>: its multiplies
-			awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -cE '^[[:space:]]*mul '
+			awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -cE '^[[:space:]]*i?mul '
 		}
-		got="$(n small) $(n left) $(n big) $(n var)"
+		got="$(n small) $(n left) $(n many) $(n word) $(n big) $(n var)"
 		echo "$m: multiplies $got" >&2
-		[ "$got" = "2 2 3 3" ] || { echo "want 2 2 3 3" >&2; return 1; }
+		[ "$got" = "0 0 2 0 3 3" ] || { echo "want 0 0 2 0 3 3" >&2; return 1; }
 	done
+}
+
+# Compile-time probe for a 32-bit value of which only the low word is read
+# (i8086/low.c): the index of a far access is worked out in 16 bits, so its
+# function has no adc, sbb, rcl or mul.  $both reads all of it, and $vol's load
+# is `volatile` and stays whole.
+run_low_words_probe() {
+	ssa=/tmp/low_words.ssa
+	asm=/tmp/low_words.asm
+	cat > "$ssa" <<'SSA'
+export function w $index(l %p, l %i, l %q) {
+@start
+	%j =l loadl %q
+	%s =l add %i, %j
+	%t =l sub %s, 3
+	%o =l mul %t, 12
+	%a =l addfo %p, %o
+	%v =w loadw %a
+	ret %v
+}
+export function l $both(l %p, l %i) {
+@start
+	%o =l mul %i, 12
+	%a =l addfo %p, %o
+	%v =w loadw %a
+	%x =l extuw %v
+	%y =l add %x, %o
+	ret %y
+}
+export function w $vol(l %p) {
+@start
+	%v =l loadl volatile %p
+	%w =w copy %v
+	ret %w
+}
+SSA
+	"$QBE_DIR/qbe" -t i8086 -m large "$ssa" > "$asm" 2>/tmp/low_words.err \
+		|| { cat /tmp/low_words.err; return 1; }
+	n() {	# n <fn> <pattern>: its lines that match
+		awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -cE "$2"
+	}
+	w='^[[:space:]]*(adc|sbb|rcl|mul) '
+	got="$(n index "$w") $(n both '^[[:space:]]*rcl ') $(n vol 'es:\[')"
+	echo "high words $got" >&2
+	[ "$got" = "0 3 2" ] || { echo "want 0 3 2" >&2; return 1; }
 }
 
 # Compile-time probe for a shift by a constant 0, which `udiv %x, 1` becomes:
@@ -3014,6 +3070,9 @@ run "32-bit adds (in their operand's slot)" \
 
 run "32-bit multiplies (by a constant)" \
 	run_mul_const_probe
+
+run "low words (16 bits where no more is read)" \
+	run_low_words_probe
 
 run "shift by 0 (no instruction)" \
 	run_shift_zero_probe

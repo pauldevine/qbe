@@ -879,6 +879,7 @@ i8086_isel(Fn *fn)
 				}
 
 	foldfar(fn);
+	i8086_low(fn);
 
 	/* Process blocks in forward order */
 	for (b = fn->start; b; b = b->link) {
