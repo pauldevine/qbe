@@ -1992,6 +1992,60 @@ SSA
 	done
 }
 
+# Constant steps by `addfo` (fold.c, gvn.c, alias.c, isel.c) are as good as by
+# `add`: a symbol's is folded (sym), two are one and go into the operand, a step
+# back too (two), one below an index as well (under), and what was stored a field
+# away does not hide what was stored here (known: 5 is returned, nothing loaded).
+run_far_steps_probe() {
+	ssa=/tmp/far_steps.ssa
+	asm=/tmp/far_steps.asm
+	cat > "$ssa" <<'SSA'
+data $s = { z 100 }
+export function w $sym() {
+@start
+	%q =l addfo $s, 8
+	%r =l addfo %q, 6
+	%v =w loadfw %r
+	ret %v
+}
+export function w $two(l %p) {
+@start
+	%q =l addfo %p, 8
+	%r =l addfo %q, -12
+	%v =w loadfw %r
+	ret %v
+}
+export function w $under(l %p, l %i) {
+@start
+	%f =l addfo %p, -12
+	%q =l addfo %f, %i
+	%v =w loadfw %q
+	ret %v
+}
+export function w $known(l %p, w %c) {
+@start
+	%a =l addfo %p, 4
+	storeh 5, %a
+	%b =l addfo %p, 6
+	storeh %c, %b
+	%d =l addfo %b, -2
+	%v =w loaduh %d
+	ret %v
+}
+SSA
+	for m in compact large; do
+		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/far_steps.err \
+			|| { echo "qbe -m $m failed:"; cat /tmp/far_steps.err; return 1; }
+		n() {	# n <fn> <regex>: the matching lines in fn
+			awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -cE "$2"
+		}
+		op='	(add|adc|sub|sbb) [^s]'
+		got="$(n sym "$op") $(n sym '_s\+14') $(n two "$op") $(n two 'es:\[..\+65532\]') $(n under "$op") $(n under 'es:\[..\+65524\]') $(n known "$op") $(n known '(mov|les) .., .*es:\[')"
+		echo "$m: $got" >&2
+		[ "$got" = "0 1 0 1 1 1 0 0" ] || { echo "want 0 1 0 1 1 1 0 0" >&2; return 1; }
+	done
+}
+
 # Compile-time probe for a far address with uses on several paths (gcm.c, sink):
 # each access makes the sum itself, so that a loop's head does not make it for a
 # path few turns take (rare: no `les` of a slot).  Nor does k + 1 live there for the
@@ -3304,6 +3358,9 @@ run "far accesses (p + n in the operand)" \
 
 run "far accesses (an index added to the base)" \
 	run_far_index_probe
+
+run "far accesses (constant steps by addfo)" \
+	run_far_steps_probe
 
 run "far accesses (the sum made at each use)" \
 	run_far_sink_probe

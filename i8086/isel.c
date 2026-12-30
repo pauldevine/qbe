@@ -558,7 +558,7 @@ foldfar(Fn *fn)
 				}
 				if (!faradd(r, &p, &n, &w, fn))
 					break;
-				if (!req(index, R) && (w || n < 0))
+				if (!req(index, R) && !w && n < 0)
 					break;
 				once &= fn->tmp[r.val].nuse == 1;
 				off += n;

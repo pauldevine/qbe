@@ -53,6 +53,13 @@ foldint(Con *res, int op, int w, Con *cl, Con *cr)
 		else if (cr->type == CAddr)
 			return 1;
 	}
+	else if (op == Oaddfo) {
+		/* i8086: the segment stays, a symbol's too */
+		if (cr->type == CAddr)
+			return 1;
+		typ = cl->type;
+		sym = cl->sym;
+	}
 	else if (cl->type == CAddr || cr->type == CAddr)
 		return 1;
 	if (op == Odiv || op == Orem || op == Oudiv || op == Ourem) {
@@ -68,6 +75,11 @@ foldint(Con *res, int op, int w, Con *cl, Con *cr)
 	switch (op) {
 	case Oadd:  x = l.u + r.u; break;
 	case Osub:  x = l.u - r.u; break;
+	case Oaddfo:
+		x = l.u + (int32_t)r.u;
+		if (typ == CBits)
+			x = (l.u & ~(uint64_t)0xffff) | (x & 0xffff);
+		break;
 	case Oneg:  x = -l.u; break;
 	case Odiv:  x = w ? l.s / r.s : (int32_t)l.s / (int32_t)r.s; break;
 	case Orem:  x = w ? l.s % r.s : (int32_t)l.s % (int32_t)r.s; break;

@@ -194,6 +194,18 @@ fillalias(Fn *fn)
 					a->offset += a1.offset;
 				}
 			}
+			if (i->op == Oaddfo) {
+				/* i8086: a step back can be a large one
+				 * forward, and only one spelling has an
+				 * offset */
+				getalias(&a1, i->arg[1], fn);
+				x = (int32_t)a1.offset;
+				if (a1.type == ACon)
+				if (-0x8000 < x && x < 0x8000) {
+					getalias(a, i->arg[0], fn);
+					a->offset += x;
+				}
+			}
 			if (req(i->to, R) || a->type == AUnk)
 			if (i->op != Oblit0) {
 				if (!isload(i->op))
