@@ -511,6 +511,9 @@ environment pointer of closures while retaining a
 very good compatibility with C.  The <@ Call > section
 explains how to pass an environment parameter.
 
+On i8086 the environment is a 32-bit integer, which is what
+`l` is there, and is passed in DX:AX.
+
 Since global symbols are defined mutually recursive,
 there is no need for function declarations: a function
 can be referenced before its definition.

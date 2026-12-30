@@ -820,14 +820,55 @@ placeall(int *ord, int k, int order, int saves)
 	return won;
 }
 
+/* Gives the 32-bit operand k of i, 2 its result, another name. */
+static void
+rename32(Ins *i, int k, Ref to, Fn *fn)
+{
+	if (k == 2) {
+		i->to = to;
+		return;
+	}
+	if (rtype(i->arg[k]) == RMem) {
+		vgrow(&fn->mem, ++fn->nmem);
+		fn->mem[fn->nmem-1] = fn->mem[i->arg[k].val];
+		i->arg[k] = MEM(fn->nmem-1);
+	}
+	*operand(i, k, fn) = to;
+}
+
+/* An environment that got no registers moves to a slot of its own, the last,
+ * which is next to the registers the prologue saves: two pushes put it there
+ * (i8086_emitfn).  opw[] has each operand's web, three an instruction. */
+static void
+envhome(Fn *fn, int *opw)
+{
+	Blk *b;
+	Ins *i;
+	int n, k, w, *op;
+
+	i = fn->start->ins;
+	if (fn->start->nins == 0 || i->op != Ocopy || i->cls != Kl
+	 || !req(i->arg[0], TMP(RAX)) || var(i->to, fn) == -1)
+		return;
+	/* the entry is the first block of rpo[] */
+	w = find(opw[2]);
+	op = opw;
+	for (n = 0; n < (int)fn->nblk; n++) {
+		b = fn->rpo[n];
+		for (i = b->ins; i < &b->ins[b->nins]; i++, op += 3)
+			for (k = 0; k < 3; k++)
+				if (op[k] != -1 && find(op[k]) == w)
+					rename32(i, k, SLOT(fn->slot), fn);
+	}
+	fn->slot += 2;
+}
+
 /* One round; returns how many webs got registers. */
 static int
 round1(Fn *fn)
 {
 	Blk *b, *s;
 	Ins *i;
-	Ref *r;
-	Mem *m;
 	uint64_t *in, *out, f;
 	uint live, wr;
 	int *entry, *exit, *cur, *opw, *op, *ord, *end;
@@ -837,7 +878,7 @@ round1(Fn *fn)
 	uint nput, over;
 	uint64_t *was[NReg], won;
 	size_t sz;
-	int saves, best;
+	int saves, best, far, last;
 
 	nv = fn->nklslot / 2;
 	nw = (2*nv + 63) / 64;
@@ -928,6 +969,7 @@ round1(Fn *fn)
 		f = b->loop > 0 ? b->loop : 1;
 		if (f > 1 << 20)
 			f = 1 << 20;
+		last = -1;
 		for (i = b->ins; i < &b->ins[b->nins]; i++, op += 3) {
 			ok = i8086_pairop(i, fn, rd);
 			for (k = 0; k < 2; k++) {
@@ -940,7 +982,13 @@ round1(Fn *fn)
 						" and is not live",
 						fn->name, b->name);
 				w = op[k] = cur[v];
-				web[w].cost += 2*f;
+				/* accesses in a row through one pointer share
+				 * the load of it (peep.c), unless its register
+				 * is wanted between them */
+				far = isfar(i->op) && k == isstore(i->op);
+				web[w].cost += far && w == last ? f : 2*f;
+				if (far)
+					last = w;
 				if (!(ok && rd[k]) && !(readslow(i, k)
 				 && rtype(i->arg[k]) == RSlot))
 					web[w].ban = 1;
@@ -958,6 +1006,8 @@ round1(Fn *fn)
 					web[w].base += f;
 			}
 			op[2] = -1;
+			if (iscall(i->op) || (isfar(i->op) && op[isstore(i->op)] == -1))
+				last = -1;
 			if ((v = var(i->to, fn)) == -1)
 				continue;
 			w = op[2] = cur[v] = newweb();
@@ -1142,6 +1192,9 @@ round1(Fn *fn)
 	for (n = 0; n < k0; n++)
 		count += web[ord[n]].reg[0] != -1;
 
+	if (count == 0)
+		envhome(fn, opw);
+
 	/* 5. rename the operands */
 	op = opw;
 	for (n = 0; count && n < (int)fn->nblk; n++) {
@@ -1157,15 +1210,8 @@ round1(Fn *fn)
 					i->arg[k] = TMP(RAX + web[w].reg[0]);
 					continue;
 				}
-				if (k < 2 && rtype(i->arg[k]) == RMem) {
-					vgrow(&fn->mem, ++fn->nmem);
-					m = &fn->mem[fn->nmem-1];
-					*m = fn->mem[i->arg[k].val];
-					i->arg[k] = MEM(fn->nmem-1);
-				}
-				r = k == 2 ? &i->to : operand(i, k, fn);
-				*r = PAIR(RAX + web[w].reg[0],
-					RAX + web[w].reg[1]);
+				rename32(i, k, PAIR(RAX + web[w].reg[0],
+					RAX + web[w].reg[1]), fn);
 			}
 	}
 

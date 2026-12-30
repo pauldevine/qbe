@@ -71,6 +71,9 @@ i8086_named(const char *s)
  * instruction not known here ends every fact.  The ones dropped, `mov` and
  * `les`, set no flags, and reading a register instead changes none.
  *
+ * A `les` whose two words are in registers is moves between them, 2 clocks each
+ * where it takes 24 and an address.
+ *
  * An alloc is no place: a pointer may write it, and C may say `volatile`.  A
  * word of the frame that is none changes by a [bp+n] store, which the text
  * shows, or by a call, whose callee may write its arguments.  A function that
@@ -121,12 +124,15 @@ struct Lin {
 	int targ;	/* a label's or a jump's: its Tab index */
 	char lbl;
 	char call;
+	char env;	/* a call that reads DX:AX */
 	char all;	/* may write anything */
 	int rd;		/* 1 + a word of the frame it reads, */
 	const char *rb, *re;	/* and where it says so */
 	char seg;	/* ES would do */
 	char drop;
+	char les;	/* moves from lo and hi do for it */
 	signed char reg;	/* to read instead, or None */
+	signed char lo, hi;	/* a `les` of what registers hold: which */
 	char made;	/* not the text's: op, a and b say it */
 	const char *op;	/* an instruction known here: its name */
 	int nop;
@@ -382,8 +388,10 @@ decode(Rd *r, Lin *l)
 		l->all = 1;	/* a name of any characters */
 		return;
 	}
-	if ((p = memchr(s, ';', e - s)))
+	if ((p = memchr(s, ';', e - s))) {
+		l->env = starts(p - 1, e - p + 1, ENVCALL);
 		e = p;
+	}
 	while (e > s && (e[-1] == ' ' || e[-1] == '\t'))
 		e--;
 	if (e == s)
@@ -604,6 +612,32 @@ holder(Rd *r, Lin *l)
 	return None;
 }
 
+/* Whether registers hold both words that l, a `les` from the frame, reads: the
+ * low one goes to a register from l->lo, the high one to ES from l->hi. */
+static int
+regles(Rd *r, Lin *l)
+{
+	int k, n, *p;
+
+	l->lo = l->hi = None;
+	if (l->nc != 2 || l->drop)
+		return 0;
+	for (n = 0; n < 2; n++) {
+		p = r->cur;
+		if (p[l->to[n]] == p[l->from[n]]) {
+			*(n ? &l->hi : &l->lo) = l->to[n];
+			continue;
+		}
+		for (k = 0; k < LES; k++)
+			if (p[k] == p[l->from[n]])
+				break;
+		if (k == LES)
+			return 0;
+		*(n ? &l->hi : &l->lo) = k;
+	}
+	return 1;
+}
+
 /* Reads the text of fn's body.  Returns 0 if its jumps cannot be followed. */
 static int
 readtext(Rd *r, char *text, Fn *fn)
@@ -639,7 +673,7 @@ held(char *text, Fn *fn)
 	Rd r[1];
 	Lin *l;
 	Sec *b;
-	char *s, *t;
+	char *s, *t, *new;
 	int chg, k, n0;
 	uint n;
 
@@ -681,25 +715,39 @@ held(char *text, Fn *fn)
 				if (r->cur[l->to[k]] != r->cur[l->from[k]])
 					l->drop = 0;
 			l->reg = holder(r, l);
+			l->les = regles(r, l);
 			step(r, l);
 		}
 	}
-	for (t = text, l = r->l; l < &r->l[r->nl]; l++)
-		if (!l->drop) {
+	/* two moves are longer than a `les`, so not in place */
+	new = emalloc(2 * strlen(text) + 1);
+	for (t = new, l = r->l; l < &r->l[r->nl]; l++)
+		if (l->les) {
+			/* ES first: the other may be written over it */
+			if (l->hi != LES)
+				t += sprintf(t, "\tmov es, %s\n",
+					regname[(int)l->hi]);
+			if (l->lo != l->to[0])
+				t += sprintf(t, "\tmov %s, %s\n",
+					regname[l->to[0]],
+					regname[(int)l->lo]);
+		} else if (!l->drop) {
 			s = l->s;
 			if (l->rd && l->reg != None) {
 				/* shorter than what it replaces */
 				n0 = l->rb - s;
-				memmove(t, s, n0);
+				memcpy(t, s, n0);
 				t += n0;
 				memcpy(t, regname[(int)l->reg], 2);
 				t += 2;
 				s = l->s + (l->re - l->s);
 			}
-			memmove(t, s, l->e - s);
+			memcpy(t, s, l->e - s);
 			t += l->e - s;
 		}
 	*t = 0;
+	strcpy(text, new);
+	free(new);
 }
 
 /* Halves: what is read of a register, a byte at a time, and of the flags.
@@ -710,8 +758,8 @@ held(char *text, Fn *fn)
  * instruction that cleared it can go, as can any that writes only registers
  * and flags not read again.
  *
- * A call reads no register but what its operand names: arguments are on the
- * stack.  It leaves BX, SI and DI.  A function returns in AX and DX, and
+ * A call reads no register but what its operand names, arguments being on the
+ * stack, and DX and AX if it says so.  It leaves BX, SI and DI.  A function returns in AX and DX, and
  * restores what it names of the others.  ES is taken to be read by both. */
 
 enum {
@@ -841,7 +889,7 @@ effect(Lin *l)
 		return e;	/* a label, or nothing */
 	e.use = names(&l->a) | names(&l->b);
 	if (l->call) {
-		e.use |= HES;
+		e.use |= l->env ? HA|HD|HES : HES;
 		e.def = HA|HC|HD;
 		e.may = HA|HC|HD|HES|FAll;
 		return e;
@@ -1301,6 +1349,7 @@ halves(char *text, Fn *fn)
 	free(new);
 }
 
+/* The text may grow, to twice its length at most. */
 void
 i8086_peep(char *text, Fn *fn)
 {
