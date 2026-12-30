@@ -204,7 +204,7 @@ assoccon(Fn *fn, Blk *b, Ins *i1)
 	if (op == Osub)
 		op = Oadd;
 
-	if (!optab[op].assoc
+	if ((!optab[op].assoc && op != Oaddfo)
 	|| KBASE(i1->cls) != 0
 	|| rtype(i1->arg[0]) != RTmp
 	|| rtype(i1->arg[1]) != RCon)
@@ -234,7 +234,8 @@ assoccon(Fn *fn, Blk *b, Ins *i1)
 		return;
 	if (i2->op == Osub && negcon(i2->cls, &c2))
 		return;
-	if (foldint(&c, op, i1->cls, &c1, &c2))
+	/* the steps of a far pointer are added up as numbers */
+	if (foldint(&c, op == Oaddfo ? Oadd : op, i1->cls, &c1, &c2))
 		return;
 
 	if (op == Oadd && c.type == CBits)

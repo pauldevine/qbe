@@ -182,7 +182,10 @@ load(Slice sl, bits msk, Loc *l)
 			r1 = getcon(a->offset + sl.off, curf);
 			/* a near address is a Kw on i8086 */
 			cls1 = T.wordsz == 2 ? curf->tmp[r.val].cls : Kl;
-			r = iins(cls1, Oadd, r, r1, l);
+			/* a far base may lie before its object: the
+			 * segment stays, as in the step this repeats */
+			r = iins(cls1, cls1 == Kl && (T.memmodel == Mcompact
+				|| T.memmodel == Mlarge) ? Oaddfo : Oadd, r, r1, l);
 			break;
 		case ACon:
 		case ASym:
