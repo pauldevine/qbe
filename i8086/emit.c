@@ -432,8 +432,10 @@ i8086_liveins(Ins *i, Fn *fn, uint live)
 		live &= ~GPRBIT(i->to.val);
 	if (ispair(i->to))
 		live &= ~pairbits(i->to, 3);
-	if (iscall(i->op))
+	if (iscall(i->op)) {
 		live &= ~(GPRBIT(RAX) | GPRBIT(RCX) | GPRBIT(RDX));
+		live |= i8086_argregs(i->arg[1], 0) >> RAX;
+	}
 	if (haspair(i, fn) && !i8086_pairop(i, fn, rd))
 		die("i8086: a register pair in a %s of $%s",
 			optab[i->op].name, fn->name);
@@ -5100,6 +5102,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 	/* Special handling for Ocall (near function calls) */
 	if (i->op == Ocall) {
 		Ref target = i->arg[0];
+		const char *env = i8086_argregs(i->arg[1], 0) ? ENVCALL : "";
 
 		/* Call target must be either:
 		 * 1. RTmp (register) for indirect calls
@@ -5109,14 +5112,14 @@ emitins(Ins *i, Fn *fn, FILE *f)
 
 		if (rtype(target) == RTmp) {
 			/* Indirect call through register */
-			fprintf(f, "%s\n", rname[target.val]);
+			fprintf(f, "%s%s\n", rname[target.val], env);
 		} else if (rtype(target) == RCon) {
 			/* Direct call to function */
 			Con *c = &fn->con[target.val];
 			if (c->type == CAddr) {
 				/* Function name */
 				emitaddr(c, f);
-				fputc('\n', f);
+				fprintf(f, "%s\n", env);
 			} else {
 				die("call with non-address constant");
 			}
@@ -5134,6 +5137,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 	 */
 	if (i->op == Ocallfar) {
 		Ref target = i->arg[0];
+		const char *env = i8086_argregs(i->arg[1], 0) ? ENVCALL : "";
 
 		if (rtype(target) == RTmp) {
 			/* Indirect far call: target is a 32-bit (Kl) far pointer
@@ -5154,6 +5158,9 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			 *
 			 * CX is caller-save in cdecl, so any live value the rega
 			 * placed there is already dead at this call site. */
+			if (*env)
+				die("i8086: a call through DX:AX that passes"
+					" an environment in $%s", fn->name);
 			fprintf(f, "\tmov cx, .Lfarcall_%u\n", inslbl);
 			fprintf(f, "\tpush cs\n");
 			fprintf(f, "\tpush cx\n");
@@ -5165,7 +5172,8 @@ emitins(Ins *i, Fn *fn, FILE *f)
 			/* Kl spilled to a stack slot — call far through it directly.
 			 * NASM in `cpu 8086` mode rejects the `dword` size hint;
 			 * `call far` already implies a 32-bit memory operand. */
-			fprintf(f, "\tcall far [bp%+ld]\n", (long)slot(target, fn));
+			fprintf(f, "\tcall far [bp%+ld]%s\n",
+				(long)slot(target, fn), env);
 		} else if (rtype(target) == RCon) {
 			/* Direct far call to function */
 			Con *c = &fn->con[target.val];
@@ -5173,7 +5181,7 @@ emitins(Ins *i, Fn *fn, FILE *f)
 				/* Far call with segment prefix - linker resolves the segment */
 				fprintf(f, "\tcall far ");
 				emitaddr(c, f);
-				fputc('\n', f);
+				fprintf(f, "%s\n", env);
 			} else {
 				die("far call with non-address constant");
 			}
@@ -5783,9 +5791,10 @@ static const int calleesave[] = { RBX, RSI, RDI };
 /* The line that stands for an epilogue until the saves are known. */
 /* BX, SI and DI must be preserved across calls: rega keeps live values in
  * them there (i8086_rclob in targ.c).  A function saves those in `save`.  The
- * word of one it does not save is part of the frame, where slot() expects it. */
+ * word of one it does not save is part of the frame, where slot() expects it.
+ * `env`: the frame's last two words are DX and AX. */
 static void
-prologue(uint save, Fn *fn, FILE *f)
+prologue(uint save, int env, Fn *fn, FILE *f)
 {
 	int k, frame;
 
@@ -5797,7 +5806,14 @@ prologue(uint save, Fn *fn, FILE *f)
 			fprintf(f, "\tpush %s\n", rname[calleesave[k]]);
 		else
 			frame += 2;
-	if (fn->slot > 0)
+	if (env) {
+		if (frame > 2 * fn->slot)
+			fprintf(f, "\tsub sp, %d\n", frame - 2 * fn->slot);
+		fprintf(f, "\tpush dx\n\tpush ax\n");
+		frame = 2 * fn->slot - 4;
+		if (frame > 0)
+			fprintf(f, "\tsub sp, %d\n", frame);
+	} else if (fn->slot > 0)
 		fprintf(f, "\tsub sp, %d\n", frame);
 }
 
@@ -5833,7 +5849,7 @@ readback(FILE *t)
 	n = ftell(t);
 	if (n < 0 || ferror(t))
 		die("i8086: cannot write a function's text");
-	s = emalloc(n + 1);
+	s = emalloc(2*n + 1);	/* i8086_peep()'s */
 	rewind(t);
 	if (fread(s, 1, n, t) != (size_t)n)
 		die("i8086: cannot read a function's text");
@@ -5960,9 +5976,9 @@ i8086_emitfn(Fn *fn, FILE *out)
 	FILE *f;
 	Blk *b;
 	Ins *i;
-	char *text, *s;
+	char *text, *s, env[64];
 	uint save;
-	int hasasm, moved;
+	int hasasm, moved, n;
 
 	if (chk_on == -1)
 		chk_on = (getenv("QBE_EMIT_CHK") != 0);
@@ -6198,8 +6214,14 @@ i8086_emitfn(Fn *fn, FILE *out)
 	save = i8086_named(text);
 	if (fn->lnk.isr || hasasm)
 		save = GPRBIT(RBX) | GPRBIT(RSI) | GPRBIT(RDI);
-	prologue(save, fn, out);
-	for (s = text; *s; s++)
+	/* An environment stored first, in the frame's last words (pair.c), is
+	 * pushed: 30 clocks where the stores take 44. */
+	n = sprintf(env, "\tmov word [bp-%d], ax\n\tmov word [bp-%d], dx\n",
+		10, 8);
+	if (strncmp(text, env, n) != 0)
+		n = 0;
+	prologue(save, n != 0, fn, out);
+	for (s = text + n; *s; s++)
 		if (*s == EPILOGUE && s[1] == '\n') {
 			epilogue(save, moved, fn, out);
 			s++;

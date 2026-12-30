@@ -7,7 +7,8 @@
  * - Return value in AX (16-bit) or DX:AX (32-bit)
  * - Callee-save: BX, SI, DI, BP
  * - Caller-save: AX, CX, DX
- * - All arguments passed on stack (no register args in cdecl)
+ * - All arguments passed on stack (no register args in cdecl), but for the
+ *   environment, `env`, which is no part of cdecl: 32 bits in DX:AX
  *
  * Stack layout after prologue (near call - tiny/small models):
  *   [bp+6]  arg1 (second parameter)
@@ -48,13 +49,15 @@ uses_far_code(void)
 
 /* layout of call's second argument (RCall)
  *
- *  29    4  2  0
- *  |0..00|xx|xx|
- *        |  ` gp regs returned (0..2)  [AX or DX:AX]
- *        ` fp regs returned    (0)     [none for now]
+ *  29   5 4  2  0
+ *  |0.00|x|xx|xx|
+ *       | |  ` gp regs returned (0..2)  [AX or DX:AX]
+ *       | ` fp regs returned    (0)     [none for now]
+ *       ` an environment is passed      [DX:AX]
  *
- * All arguments go on stack for cdecl, so no arg regs encoded
+ * The other arguments go on the stack.
  */
+enum { CEnv = 1 << 4 };
 
 bits
 i8086_retregs(Ref r, int p[2])
@@ -84,18 +87,20 @@ i8086_retregs(Ref r, int p[2])
 bits
 i8086_argregs(Ref r, int p[2])
 {
-	/* cdecl: all args on stack, no register args */
+	int env;
+
+	env = rtype(r) == RCall && (r.val & CEnv);
 	if (p) {
-		p[0] = 0;
+		p[0] = env ? 2 : 0;
 		p[1] = 0;
 	}
-	return 0;
+	return env ? BIT(RAX) | BIT(RDX) : 0;
 }
 
 static void
 selpar(Fn *fn, Ins *i0, Ins *i1)
 {
-	Ins *i;
+	Ins *i, *env;
 	int s;  /* Slot number for parameters */
 
 	curi = &insb[NIns];
@@ -123,6 +128,8 @@ selpar(Fn *fn, Ins *i0, Ins *i1)
 		s = -3;  /* Far call: params start at [bp+6] */
 	else
 		s = -2;  /* Near call: params start at [bp+4] */
+
+	env = 0;
 
 	/* Process each parameter instruction */
 	for (i = i0; i < i1; i++) {
@@ -172,9 +179,20 @@ selpar(Fn *fn, Ins *i0, Ins *i1)
 			emit(Oload, i->cls, i->to, SLOT(s), R);
 			s--;
 			break;
+		case Opare:
+			if (fn->tmp[i->to.val].nuse)
+				env = i;
+			break;
 		default:
 			break;
 		}
+	}
+
+	/* The environment is copied first, as a call's result is: the copy
+	 * names AX alone, so that nothing before it may write DX. */
+	if (env) {
+		fn->reg = BIT(RAX);
+		emit(Ocopy, Kl, env->to, TMP(RAX), R);
 	}
 
 	/* Record the BP-relative byte offset of the first variadic argument
@@ -190,7 +208,7 @@ selcall(Fn *fn, Ins *i0, Ins *icall)
 {
 	int cty, nargs, stk, off;
 	Ins *i;
-	Ref r;
+	Ref env;
 
 	/* Calculate stack space needed for arguments
 	 * cdecl: all arguments on stack
@@ -199,9 +217,14 @@ selcall(Fn *fn, Ins *i0, Ins *icall)
 	 */
 	stk = 0;
 	nargs = 0;
+	env = R;
 	for (i = i0; i < icall; i++) {
 		if (!isarg(i->op))
 			continue;
+		if (i->op == Oarge) {
+			env = i->arg[0];
+			continue;
+		}
 		if (req(i->arg[0], R))
 			continue;  /* Skip variadic marker */
 		nargs++;
@@ -244,11 +267,27 @@ selcall(Fn *fn, Ins *i0, Ins *icall)
 		}
 	}
 
+	if (!req(env, R)) {
+		/* spill() and rega() learn of the registers a call reads from
+		 * the copy of its result */
+		if (cty == 0) {
+			emit(Ocopy, Kw, R, TMP(RAX), R);
+			cty = 1;
+		}
+		cty |= CEnv;
+	}
+
 	/* 3. Emit the call (far call for medium/large/huge models) */
 	if (uses_far_code())
 		emit(Ocallfar, 0, R, icall->arg[0], CALL(cty));
 	else
 		emit(Ocall, 0, R, icall->arg[0], CALL(cty));
+
+	/* The environment goes to its registers last, behind the stores. */
+	if (!req(env, R)) {
+		emit(Ofarseg, Kw, TMP(RDX), env, R);
+		emit(Ofaroff, Kw, TMP(RAX), env, R);
+	}
 
 	/* 2. Pass arguments via pre-reserved slots at the bottom of the
 	 * locals frame.  Slot indices 0..arg_words-1 always lie at the
@@ -267,7 +306,7 @@ selcall(Fn *fn, Ins *i0, Ins *icall)
 	if (stk > 0) {
 		off = 0;  /* slot index for first arg = bottom of arg region */
 		for (i = i0; i < icall; i++) {
-			if (!isarg(i->op))
+			if (!isarg(i->op) || i->op == Oarge)
 				continue;
 			if (req(i->arg[0], R))
 				continue;
@@ -476,7 +515,7 @@ i8086_abi(Fn *fn)
 		int call_words = 0;
 		for (i = b->ins; i < &b->ins[b->nins]; i++) {
 			if (isarg(i->op)) {
-				if (req(i->arg[0], R))
+				if (req(i->arg[0], R) || i->op == Oarge)
 					continue;
 				if (i->cls == Kl) call_words += 2;
 				else if (i->cls == Ks) call_words += 2;

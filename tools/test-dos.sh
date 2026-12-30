@@ -2046,6 +2046,49 @@ SSA
 	done
 }
 
+# An environment (`env`) goes in DX:AX.  One read once is not stored (once); one
+# a call goes through is in the frame, pushed there past the words of BX, SI and
+# DI that are not saved (through: the call reads what the pushes wrote, at
+# bp-10); a constant is loaded, not pushed (gives); one that is not used costs
+# nothing (unused).
+run_env_probe() {
+	ssa=/tmp/env_regs.ssa
+	asm=/tmp/env_regs.asm
+	cat > "$ssa" <<'SSA'
+export function w $once(env %p) {
+@start
+	%v =w loadfw %p
+	ret %v
+}
+export function $through(env %f, l %b) {
+@start
+	call %f(env %b)
+	ret
+}
+export function $gives() {
+@start
+	call $once(env 65538)
+	ret
+}
+export function w $unused(env %p, w %v) {
+@start
+	ret %v
+}
+SSA
+	for m in medium compact large; do
+		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/env_regs.err \
+			|| { echo "qbe -m $m failed:"; cat /tmp/env_regs.err; return 1; }
+		n() {	# n <fn> <regex>: the matching lines in fn
+			awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -cE "$2"
+		}
+		got="$(n once 'word \[bp|les') $(n gives 'push [^b]') $(n gives 'mov (ax|dx), [12]$') $(n unused '(ax|dx), (ax|dx)|push [ad]x')"
+		got="$got $(awk '$0=="_through:"{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -E 'sub sp, 6$|push [ad]x|call' | sed 's/;.*//' | tr -d '\t\n')"
+		echo "$m: $got" >&2
+		[ "$got" = "0 0 2 0 sub sp, 6push dxpush axcall far [bp-10]" ] \
+			|| { echo "want 0 0 2 0 sub sp, 6push dxpush axcall far [bp-10]" >&2; return 1; }
+	done
+}
+
 # Compile-time probe for a far address with uses on several paths (gcm.c, sink):
 # each access makes the sum itself, so that a loop's head does not make it for a
 # path few turns take (rare: no `les` of a slot).  Nor does k + 1 live there for the
@@ -3361,6 +3404,9 @@ run "far accesses (an index added to the base)" \
 
 run "far accesses (constant steps by addfo)" \
 	run_far_steps_probe
+
+run "an environment in DX:AX" \
+	run_env_probe
 
 run "far accesses (the sum made at each use)" \
 	run_far_sink_probe

@@ -105,6 +105,7 @@ int i8086_pairop(Ins *, Fn *, int[2]);
 uint i8086_named(const char *);
 void i8086_peep(char *, Fn *);
 #define EPILOGUE '\1'	/* a line of the text: undo the prologue here */
+#define ENVCALL "\t; reads dx:ax"	/* ends a call that passes an environment */
 
 /* emit.c */
 #define ISGPR(v)   ((v) >= RAX && (v) <= RDI)
