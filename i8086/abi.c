@@ -460,7 +460,6 @@ i8086_abi(Fn *fn)
 	int n0, n1, ioff;
 	int max_arg_words;
 
-	i8086_count(fn);
 
 	/* Pre-pass: compute the maximum arg-region size across all calls
 	 * in this function and reserve that many slots at the bottom of

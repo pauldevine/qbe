@@ -60,6 +60,16 @@ bits i8086_retregs(Ref, int[2]);
 bits i8086_argregs(Ref, int[2]);
 void i8086_abi(Fn *);
 
+/* sink.c */
+void i8086_sink(Fn *);
+
+/* range.c */
+void i8086_range(Fn *);
+uint64_t i8086_most(Ref, Blk *, Fn *);
+Ins *i8086_rangedef(Ref, Fn *);
+void i8086_rangeis(Ref, Ref);
+void i8086_rangeend(void);
+
 /* low.c */
 int i8086_mulsteps(uint32_t, int);
 void i8086_low(Fn *);

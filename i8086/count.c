@@ -72,15 +72,29 @@ counts(Ref i, Ref n, Blk *s, Fn *fn)
 	return 1;
 }
 
-/* needs use rpo dom pred */
+/* After low.c, for which `i < n` bounds i: what is 32 bits wide there stays so.
+ * Needs rpo dom pred. */
 void
 i8086_count(Fn *fn)
 {
 	Blk *b, *s;
 	Ins *c;
+	Phi *p;
 	Ref i, n;
 	int lt;
 
+	/* not filluse(), which forgets the class of a fast local's address */
+	for (b = fn->start; b; b = b->link) {
+		for (p = b->phi; p; p = p->link) {
+			fn->tmp[p->to.val].def = 0;
+			fn->tmp[p->to.val].bid = b->id;
+		}
+		for (c = b->ins; c < &b->ins[b->nins]; c++)
+			if (rtype(c->to) == RTmp) {
+				fn->tmp[c->to.val].def = c;
+				fn->tmp[c->to.val].bid = b->id;
+			}
+	}
 	for (b = fn->start; b; b = b->link) {
 		if (b->jmp.type != Jjnz || rtype(b->jmp.arg) != RTmp
 		 || b->s1 == b->s2 || !(c = fn->tmp[b->jmp.arg.val].def))
