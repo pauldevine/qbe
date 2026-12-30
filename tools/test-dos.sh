@@ -2102,6 +2102,88 @@ SSA
 	done
 }
 
+# 32-bit lengths known to fit in 16 bits (i8086/range.c, low.c, sink.c): in $sum
+# the frontend says so (`atmost`), in $mask a mask does, and the counter below
+# the length is a word too.  In $far the bound is a segment's whole 65536 and in
+# $any there is none: 32 bits.  In $find what each way out returns, `n - rest`, is
+# worked out there and not in the loop.
+run_lengths_probe() {
+	ssa=/tmp/lengths.ssa
+	asm=/tmp/lengths.asm
+	count() {	# count <fn> <what n is>
+		cat <<SSA
+export function w \$$1(l %p, l %m) {
+@start
+	%n =l $2
+@h
+	%i =l phi @start 0, @b %i1
+	%s =w phi @start 0, @b %s1
+	%c =w cultl %i, %n
+	jnz %c, @b, @x
+@b
+	%a =l addfo %p, %i
+	%v =w loadub %a
+	%s1 =w add %s, %v
+	%i1 =l add %i, 1
+	jmp @h
+@x
+	ret %s
+}
+SSA
+	}
+	{
+		count sum "atmost %m, 65520"
+		count mask "and %m, 4095"
+		count far "atmost %m, 65536"
+		count any "copy %m"
+		cat <<'SSA'
+export function l $find(l %p, l %m) {
+@start
+	%n =l atmost %m, 65520
+@h
+	%q =l phi @start %p, @s2 %q1
+	%r =l phi @start %n, @s2 %r1
+	%c =w cugel %r, 2
+	jnz %c, @b, @x
+@b
+	%v =w loadub %q
+	%d =w ceqw %v, 32
+	jnz %d, @y, @s
+@y
+	%k =l sub %n, %r
+	ret %k
+@s
+	%q2 =l addfo %q, 1
+	%v2 =w loadub %q2
+	%d2 =w ceqw %v2, 32
+	jnz %d2, @z, @s2
+@z
+	%k2 =l sub %n, %r
+	%k3 =l add %k2, 1
+	ret %k3
+@s2
+	%q1 =l addfo %q, 2
+	%r1 =l sub %r, 2
+	jmp @h
+@x
+	ret %n
+}
+SSA
+	} > "$ssa"
+	"$QBE_DIR/qbe" -t i8086 -m large "$ssa" > "$asm" 2>/tmp/lengths.err \
+		|| { echo "qbe failed:"; cat /tmp/lengths.err; return 1; }
+	got=
+	for fn in sum mask far any find; do
+		body=$(awk -v f="_$fn:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm")
+		got="$got $fn=$(echo "$body" | grep -cE '^	(adc|sbb) ')"
+	done
+	# the subtractions of $find: r's step, and one at each way out, behind it
+	got="$got subs=$(echo "$body" | grep -E '^	(sub|dec) ' | grep -vc 'sp,')"
+	want=" sum=0 mask=0 far=1 any=1 find=0 subs=3"
+	echo "carries:$got" >&2
+	[ "$got" = "$want" ] || { echo "want $want" >&2; cat "$asm" >&2; return 1; }
+}
+
 # Compile-time probe for counting loops (i8086/count.c): `i < n` is `i != n`, with no
 # sbb, where i begins at 0 and steps by 1 behind the test (up, down's `i >= n` and a
 # constant limit).  It stays an order where i may begin past n (from), jumps over it
@@ -3225,6 +3307,9 @@ run "far accesses (an index added to the base)" \
 
 run "far accesses (the sum made at each use)" \
 	run_far_sink_probe
+
+run "lengths of 16 bits (range.c, low.c, sink.c)" \
+	run_lengths_probe
 
 run "counting loops (i < n is i != n)" \
 	run_count_probe

@@ -34,7 +34,7 @@ char *tok[] = {
 	"copy", "dbgloc", "asm",
 	"loadfb", "loadfh", "loadfw", "loadfl", "loadfs",
 	"storefb", "storefh", "storefw", "storefl", "storefs",
-	"mkfar", "farseg", "faroff", "addfo", "subfo", "vargp",
+	"mkfar", "farseg", "faroff", "addfo", "subfo", "mulwl", "atmost", "vargp",
 
 	/* parse.c kwmap aliases */
 	"loadw", "loadl", "loads", "loadd", "alloc1", "alloc2",

@@ -792,6 +792,8 @@ i8086_isel(Fn *fn)
 	int al;
 	int64_t sz;
 
+	i8086_sink(fn);
+
 	/* Assign slots to "fast" allocs — constant-size Oalloc4/8/16 in
 	 * ANY block.  Mirrors amd64/isel.c, but slots are 2 bytes here
 	 * (vs. 4 on amd64), so divide by 2 instead of 4.  After this pass
@@ -880,6 +882,7 @@ i8086_isel(Fn *fn)
 
 	foldfar(fn);
 	i8086_low(fn);
+	i8086_count(fn);
 
 	/* Process blocks in forward order */
 	for (b = fn->start; b; b = b->link) {

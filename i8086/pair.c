@@ -87,6 +87,8 @@ static int ncall, ccall;
 static uint64_t *busy[NReg];	/* holds a value, or is written */
 static uint64_t *taken[NReg];	/* is scratch */
 static uint64_t *lost[NReg];	/* is written by a call, and holds nothing */
+static int *through;	/* by point: the web whose slot has the address that
+			 * the instruction there loads into its scratch, or -1 */
 
 static void *
 grow(void *p, int n, int *cap, size_t sz)
@@ -328,6 +330,13 @@ words(Ins *i, int n, Fn *fn)
 }
 
 static int
+wordfar(int op)
+{
+	return op == Oloadfb || op == Oloadfh || op == Oloadfw
+	    || op == Ostorefb || op == Ostorefh || op == Ostorefw;
+}
+
+static int
 isfar(int op)
 {
 	switch (op) {
@@ -369,10 +378,7 @@ scratch(Ins *i, Fn *fn, uint used)
 	 || i->op == Ostores) {
 		a = isstore(i->op);
 		p = *operand(i, a, fn);
-		wide = !(i->op == Oloadfb || i->op == Oloadfh
-			|| i->op == Oloadfw || i->op == Ostorefb
-			|| i->op == Ostorefh || i->op == Ostorefw
-			|| (i->op == Oload && i->cls == Kw));
+		wide = !wordfar(i->op) && !(i->op == Oload && i->cls == Kw);
 		if (isfar(i->op) || rtype(p) != RSlot
 		 || rsval(p) >= fn->arg_slot_top)
 			if ((isfar(i->op) || rtype(p) == RSlot)
@@ -574,6 +580,22 @@ mark(uint64_t *v[NReg], uint regs, int pt)
 			v[r][pt >> 6] |= (uint64_t)1 << (pt & 63);
 }
 
+/* Whether register r is scratch between two points, but for what loads w
+ * from its slot: with w in registers nothing does. */
+static int
+scratched(Web *w, int r, int beg, int end)
+{
+	int n;
+
+	if (!anyset(taken[r], beg, end))
+		return 0;
+	for (n = beg; n <= end; n++)
+		if (taken[r][n >> 6] >> (n & 63) & 1
+		 && (through[n] == -1 || &web[through[n]] != w))
+			return 1;
+	return 0;
+}
+
 static int
 fits(Web *w, int hi, int r, int save)
 {
@@ -583,7 +605,7 @@ fits(Web *w, int hi, int r, int save)
 	for (n = w->range[hi]; n != -1; n = g->next) {
 		g = &range[n];
 		if (anyset(busy[r], g->beg, g->end)
-		 || anyset(taken[r], g->beg + g->def, g->end)
+		 || scratched(w, r, g->beg + g->def, g->end)
 		 || (!save && anyset(lost[r], g->beg, g->end)))
 			return 0;
 	}
@@ -1018,6 +1040,9 @@ round1(Fn *fn)
 		taken[k] = emalloc((npt/64 + 1) * sizeof(uint64_t));
 		lost[k] = emalloc((npt/64 + 1) * sizeof(uint64_t));
 	}
+	through = emalloc((npt + 1) * sizeof through[0]);
+	for (n = 0; n <= npt; n++)
+		through[n] = -1;
 	end = emalloc((2 * (size_t)nweb + 1) * sizeof end[0]);
 	for (w = 0; w < 2*nweb; w++)
 		end[w] = -1;
@@ -1053,6 +1078,9 @@ round1(Fn *fn)
 			mark(lost, over, pt);
 			if (!iscall(i->op))
 				mark(taken, scratch(i, fn, wr), pt);
+			k = isstore(i->op);
+			if (wordfar(i->op) && op[k] != -1)
+				through[pt] = find(op[k]);
 			live = i8086_liveins(i, fn, live);
 			if (op[2] != -1)
 				for (h = 0; h < 2; h++) {
@@ -1154,6 +1182,7 @@ round1(Fn *fn)
 		free(busy[k]);
 		free(taken[k]);
 	}
+	free(through);
 	free(base);
 	free(in);
 	free(out);
