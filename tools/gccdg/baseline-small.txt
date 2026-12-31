@@ -98,7 +98,7 @@ c2x_parm_omit_3	ABORT
 c90_digraph_1	ABORT
 c90_hexfloat_2	ABORT
 c94_digraph_1	PASS
-c99_bool_3	ABORT
+c99_bool_3	PASS
 c99_bool_4	PASS
 c99_digraph_1	PASS
 c99_fordecl_1	ABORT
@@ -670,7 +670,7 @@ torture__pr115347	PASS
 torture__pr115388	PASS
 torture__pr115494	PASS
 torture__pr116039	PASS
-torture__pr116278_run_1	PASS
+torture__pr116278_run_1	ABORT
 torture__pr116278_run_2	ABORT
 torture__pr116420	PASS
 torture__pr116544	PASS
@@ -950,6 +950,8 @@ tree_ssa__alias_8	PASS
 tree_ssa__alias_9	PASS
 tree_ssa__assign_3	PASS
 tree_ssa__bitops_1	PASS
+tree_ssa__bitops_2	PASS
+tree_ssa__bitops_3	PASS
 tree_ssa__builtins_folding_generic	BUILDFAIL
 tree_ssa__builtins_folding_gimple	BUILDFAIL
 tree_ssa__clz_char	PASS

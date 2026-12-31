@@ -1,0 +1,6 @@
+literal types done
+compare and divide done
+shifts done
+widening done
+statics done, varargs 40000 40000 7
+literal_type_probe: ok

@@ -162,6 +162,21 @@ RUNTIME_TESTS=(
 	"minic/dos/examples/wconst_probe.c:minic/dos/tests/wconst_probe.golden.txt:medium"
 	"minic/dos/examples/wconst_probe.c:minic/dos/tests/wconst_probe.golden.txt:compact"
 	"minic/dos/examples/wconst_probe.c:minic/dos/tests/wconst_probe.golden.txt:large"
+	# An integer literal has a type of its own: U was dropped and everything up to
+	# 0xFFFF was int, so -1 < 1U was 1, 65535 > -1 was 0 and 40000 + 1 was -25535.
+	# Constant expressions follow the same rules, and an unsigned int widens to a
+	# long by zero extension (`long l = u` was sign-extended).
+	"minic/dos/examples/literal_type_probe.c:minic/dos/tests/literal_type_probe.golden.txt:small"
+	"minic/dos/examples/literal_type_probe.c:minic/dos/tests/literal_type_probe.golden.txt:medium"
+	"minic/dos/examples/literal_type_probe.c:minic/dos/tests/literal_type_probe.golden.txt:compact"
+	"minic/dos/examples/literal_type_probe.c:minic/dos/tests/literal_type_probe.golden.txt:large"
+	"minic/dos/examples/literal_type_probe.c:minic/dos/tests/literal_type_probe.golden.txt:huge"
+	# _Bool was an unsigned char: `b = 2` was 2 and `b = 256` was 0.
+	"minic/dos/examples/bool_probe.c:minic/dos/tests/bool_probe.golden.txt:small"
+	"minic/dos/examples/bool_probe.c:minic/dos/tests/bool_probe.golden.txt:medium"
+	"minic/dos/examples/bool_probe.c:minic/dos/tests/bool_probe.golden.txt:compact"
+	"minic/dos/examples/bool_probe.c:minic/dos/tests/bool_probe.golden.txt:large"
+	"minic/dos/examples/bool_probe.c:minic/dos/tests/bool_probe.golden.txt:huge"
 	# GVN took a long that is 1 or 0 by a branch for the branch's 16-bit
 	# condition (copy.c, phicopyref): its high half was garbage, `return s`
 	# included.  Found by rustc_codegen_qbe (f64 as f32, inlined).
@@ -917,7 +932,7 @@ build_runtime_probe() {
 	case "$base" in fardata_probe|farglobal_probe|farstruct_ptr_probe|slotarray_probe|gc_bigheap_probe|gc_churn_probe) farstatic=1 ;; esac
 	# Soft-float probes link the single-precision soft-float helper library.
 	sfflag=""
-	case "$base" in softfloat_probe|float_literal_probe|float_fardata_probe|softlibm_probe|softtrig_probe|double_float_probe|float_arg_coerce_probe|float_cmp_cx_probe|mathfns_probe|float_dblptr_probe|const_float_init_probe|float_narrow_probe|wconst_probe) sfflag="--softfloat" ;; esac
+	case "$base" in softfloat_probe|float_literal_probe|float_fardata_probe|softlibm_probe|softtrig_probe|double_float_probe|float_arg_coerce_probe|float_cmp_cx_probe|mathfns_probe|float_dblptr_probe|const_float_init_probe|float_narrow_probe|wconst_probe|bool_probe) sfflag="--softfloat" ;; esac
 	# Split-stack probe builds with SS in its own segment (qbe -s +
 	# omf_link --separate-stack); its ok8 asserts stack seg != DGROUP seg.
 	ssflag=""

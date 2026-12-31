@@ -1,4 +1,78 @@
-# Next session — C-KERMIT LINK CAMPAIGN (set 2026-09-18 after §9f; supersedes the §9e "consumer-driven" menu below)
+# Next session — RECOMMENDED ORDER (set 2026-12-31 after §9h)
+
+The literal and `_Bool` fixes (§9h) are done.  The steps below are in the
+recommended order; 1–3 are small, 5 is the large one.  The C-Kermit campaign
+that follows this section is still valid but paused: items 0–3 are done and
+**item 4 (libc fill) is where it resumes**, as step 4 here.  References to
+"the review" are to `COMPILER_REVIEW.md` (untracked, reviewed at `14bd5f3`).
+
+### Step 1 — make the test harnesses trustworthy again
+- **MAME option.**  Replace `-ramsize 896K` with `-ram 896k` in
+  `tools/run-victor-{baremetal,mame,sasi,wp}.sh`.  The installed MAME has no
+  `-ramsize`, so every Victor run now reports "serial capture is empty".
+  The change was tried in scratch copies of the first three; `wp` has the same
+  line but was not tried.
+- **Five bare-metal tests** fail on the old compiler too.  `driver_test`,
+  `pic_test`, `simple_interrupt_test`: 19200 baud and tick counts differ from
+  the goldens; confirm that is only the newer MAME before re-capturing.
+  `all_upstream_bm`, `console_upstream_bm`: the capture itself fails, cause
+  unknown; do not re-capture these until it is understood.
+- **`cold_load` gate entry** ("a load only a rare path needs"): the `sed` in
+  `run_cold_load_probe` uses `\|`, which BSD sed lacks.  Use `sed -E`.
+- Done when: test-dos has 0 failures on macOS and the bare-metal battery is
+  48/48, or each remaining failure has a known cause written down.
+
+### Step 2 — the three conversion bugs left from §9h
+Each needs a probe that fails on the current compiler, on all five models.
+- `sizeof` yields `int`; it must be `size_t` (unsigned int), so
+  `sizeof(int) > -1` is 0.
+- An `unsigned char` variable promotes to unsigned int; it must promote to
+  `int`, so `c > -1` is 1.  Check `unsigned char` bitfields as well.
+- `unsigned int` → `float` converts as signed (`40000U` goes negative):
+  `swtof` is chosen without looking at the sign (near `minic.y:2271`).
+  Check the opposite direction, float → unsigned, at the same time.
+- The first two will probably change MicroPython's bytes.  §9h found a header
+  type that only worked because of a conversion bug (`ssize_t`), so run the
+  MicroPython smoke test in DOSBox and on MAME, not just the build.
+
+### Step 3 — pointer-sized types agree with the memory model
+- `minic/include/stdint.h` picks `uintptr_t` by `FAR_DATA`, but
+  `build-example.sh` and `build-stevie.sh` never pass it to `cpp` (only
+  `build-micropython.sh` does).  In compact/large/huge `uintptr_t` is then 2
+  bytes and a pointer stored in it loses its segment.  Set the define in ONE
+  shared place that every build script uses.
+- Its `FAR_DATA` branch says `SIZE_MAX` is 4294967295UL while `stddef.h`'s
+  `size_t` is 16 bits.  `SIZE_MAX` should be `65535U` in every model.
+- Gate: one probe on all models: `sizeof(uintptr_t) == sizeof(void *)`, a
+  pointer round trip through `uintptr_t`, `SIZE_MAX == (size_t)-1`.
+
+### Step 4 — C-Kermit item 4 (libc fill)
+See below.  It comes after step 3 because its new code depends on these
+types, and before step 5 because a program that runs is a better check on a
+type-system rewrite than one that only compiles.
+
+### Step 5 — replace the packed type encoding
+- Types are packed into one integer.  The comments at `minic.y:75` list the
+  known collisions: `unsigned T ***`, `float ***`, and the innermost FAR of a
+  three-level far pointer.
+- Before starting, put the frontend checks that need no emulator
+  (`make check`, minic build, conflict count = 115, compile-only probes) into
+  CI, so every step of the change is tested.
+- Do it in two moves: first put functions around the existing encoding with
+  the emitted SSA byte-identical, then change what is behind them.
+
+### Not recommended yet
+A 64-bit `long long`, a real `double`, a unified `qcc` driver, splitting
+`emit.c`, and `const` diagnostics are all valid points in the review, but no
+current program needs them.  Take one up when a consumer does.
+
+**Known stale:** CLAUDE.md still gives the MicroPython compact body as
+689,760; it is 422,128 since §9h (422,096 just before it).  The figures in the
+C-Kermit section below (test-dos 462, body 689,760) are also from September.
+
+---
+
+# C-KERMIT LINK CAMPAIGN (set 2026-09-18 after §9f; paused after item 3, resumes at item 4)
 
 **Goal:** build C-Kermit (`~/projects/ckermit`, the Victor 9000 port, 24
 modules) with THIS toolchain, link it, and run it — DOSBox first, then MAME
@@ -248,6 +322,50 @@ unlink/rename/stat, isatty, setjmp, _qbe_div32*, tolower/toupper.
 
 # Next session (the §9d handoff completed the file-scope function-pointer grammar family and left only consumer-driven options; the user (AskUserQuestion) chose **HUNT A COMPILER TRACK**.  §9e [2026-06-19, this session] **CLOSED the MULTI-DECLARATOR bitfield list — `unsigned a:3, b:5, c:4;` (the common hardware-register form) plus the mixed `unsigned a:3, b;` / `unsigned a, b:5;` and arbitrary interleavings — all of which were hard parse errors; AND fixed a latent pre-existing bug in the same `sm_more_names` code path that silently dropped middle members from any struct declaration with 4+ comma-separated members.  The fix is a frontend `minic.y` change → no emit audit; test-dos 417 → 422; conflicts UNCHANGED at the §9a/§9b/§9d baseline 117 s/r, 0 r/r; MP compact body 689,760 BYTE-IDENTICAL → no Victor run; `make check` green.**  EMPIRICAL SCOPING FIRST (house rule): batch-probed ~30 C11/GNU constructs through `minic -m small < x.c` to find a REAL gap rather than assume one.  Genuine gaps surfaced — multi-declarator bitfields; block-scope/static-local/`__far`/array function-pointer VARIABLES (`int (*p)(int)` block-scope works, but `static int (*p)(int);`, `int __far (*p)(int);`, `int (*tab[3])(int);` all parse-error); pointer-to-array (`int (*p)[3];`); array-of-fn-ptr file-scope + typedef; unnamed fn-ptr parameter (`int f(int (*)(int))`); compound-literal-array (`(int[]){1,2,3}`); nested designated initializer (`{[0].x=1}`).  Picked **multi-declarator bitfields**: bounded, codegen already works (a single bitfield packs correctly with `and`/`shl`/`or` mask-shift), directly relevant to Victor 9000 hardware-register structs, and no consumer needed.  **THE GAP:** `smembers` had only a single-bitfield production (`type IDENT ':' expr ';'`) and a plain multi-NAME production (`type IDENT ',' sm_more_names ';'`, for `struct L *prev, *next;`) — there was no C11 struct-declarator-list (6.7.2.1) in which each comma-separated item can independently carry a `: width`.  **THE FIX (frontend `minic.y`, additive):** (1) a `sm_more_names` list node now carries an optional bitfield width-expr in `n->l` (NIL = a plain member); added a start item `IDENT ':' expr` and a chain item `sm_more_names ',' IDENT ':' expr`.  (2) a NEW production `smembers type IDENT ':' expr ',' sm_more_names ';'` handles a list whose FIRST declarator is a bitfield.  (3) the existing plain multi-name action was generalized to emit a bitfield (`structaddbitfield`) when a node's `n->l` is set, else `structaddmember` — so the plain-only path is byte-identical (every node keeps `n->l == NIL`, exactly the prior behavior) and an all-bitfield list emits SSA byte-identical to the equivalent separate-declaration form (verified by `diff`).  Lookahead distinguishes the single-bitfield rule (`;` after `expr`) from the new multi (`,` after `expr`), so it is conflict-free.  **THE LATENT BUG (found + fixed in the SAME code):** `sm_more_names` chained new items with `$1->r = n` — writing the HEAD node's link, not the tail's — so a list of 3+ TRAILING declarators (4+ comma-separated members total in one declaration) silently DROPPED its middle members: `struct L { int a, b, c, d; }` registered only 3 members (`alloc 6`, should be 8).  Latent because real `T a, b;` / `struct L *prev, *next;` lists rarely exceed ONE trailing name (the overwrite only bites the 2nd-and-later append); the new multi-declarator bitfield probe's 3-item tail (`n, o:4, r`) was the first construct to hit it.  Fixed all three `sm_more_names ','` chain productions to APPEND at the tail (`Node *tl = $1; while (tl->r) tl = tl->r; tl->r = n;`).  The MP body byte-compare being IDENTICAL proves MP contains no 4+-comma struct member lists (so the correctness fix changes no existing gated output).  **GATED bug-loud** by `minic/dos/examples/bitfield_multidecl_probe.c` (small+medium+compact+large+huge): on the pre-fix compiler the first multi-declarator bitfield is `error:46: parse error` so the program does not build (confirmed by `git stash`-ing the §9e `minic.y` change and recompiling); the probe covers form A all-bitfield / B bitfield+plain / C plain+bitfield / D mixed (bitfield,plain,bitfield,plain), field-independence (assigning `a = 13` to a 3-bit field wraps to `5` AND leaves `b`/`c` untouched — proving the per-field read-modify-write masking), and the four struct `sizeof`s (A=2 B=4 C=4 D=8).  All values are field contents and sizes (not addresses), so the golden is model-independent and byte-identical across all five models (golden ends `bitfield_multidecl_probe done`, no §8y trailing-blank trap).  **VALIDATION:** `make check` green; full gate **422/422 ok** (417 → 422, the 5 new probe entries, no regressions); MP compact body **689,760 BYTE-IDENTICAL** (the chaining fix + bitfield productions never alter MP's codegen → no Victor run); frontend-only (`minic.y`) → no emit audit.  **git scope:** qbe master (`minic.y` = the `smembers` bitfield-list productions + the generalized actions + the `sm_more_names` tail-append chaining fix; new `minic/dos/examples/bitfield_multidecl_probe.c` + `minic/dos/tests/bitfield_multidecl_probe.golden.txt`; 5 `tools/test-dos.sh` entries — NO compiler-backend/qbe/emit/build-script change, NO newlibc-tree change).  **NOTE on conflict figures:** they come from the SYSTEM yacc (`/usr/bin/yacc` = bison): `yacc -v minic/minic.y`, then sum the per-state `N shift/reduce` lines in `y.output` → 117 s/r, 0 r/r.  The vendored `minic/yacc` can no longer parse the current `minic.y` (the §9c finding, [[minic miniyacc and lexer quirks]]).  Rebuild minic staleness-safe: `rm -f minic/minic && touch minic/minic.y && make minic/minic`.  **⇒ Next session — still consumer-driven (pick with the user):** (1) hunt another bounded no-consumer compiler track — the scoping sweep above is a ready menu (block-scope/static-local/`__far`/array fn-ptr VARIABLES; ptr-to-array; unnamed fn-ptr param; compound-literal-array; nested designated init); (2) merge newlibc **PR #24** is ALREADY DONE (`victor9K_newlibc` `46eb8a7`, confirmed §9c/§9e); (3) deepen the capstone (cooked `/dev/console`; a far-code `interrupts.c` model); (4) Victor-native INT 1Ah/16h-free timer/keyboard DOS probes if wanted (the §8l/§8n bare-metal pattern already covers that ground).  NO QBE/minic codegen bug open; NO carried compiler track remains.)
 
+## §9h session notes (2026-12-31) — literal types and _Bool
+
+From an outside review of the compiler; frontend and headers only.
+
+**Integer literals have types (C11 6.4.4.1).**  The lexer dropped `U` and
+typed everything up to 0xFFFF `int`, so `-1 < 1U` was 1, `65535 > -1` was 0,
+`sizeof(32768)` was 2 and `40000 + 1` was -25535.  Now 40000 is a long, 40000U
+and 0x9C40 are unsigned.  `ceval()` evaluates constant expressions by the same
+conversions as run-time code (static initializers, `_Static_assert`).  One
+deliberate exception: signed int overflow in a constant expression keeps its
+full value, so `60*1024` is still 61440.
+
+**Conversions around them.**  `long = unsigned` (assign, return, initialize)
+zero-extends; `long op unsigned` is signed long; a shift has the type of its
+promoted LEFT operand; `c ? int : unsigned` is unsigned.
+
+**`_Bool` holds 0 or 1** through every store, cast, argument, return,
+initializer, bitfield and `++/--` (`tobool()`; `constfit()` for static data).
+`<stdbool.h>`'s `bool` is now `_Bool`: ONE byte, it was a 2-byte int.
+
+**`ssize_t` is `int`** in all three of our headers that had `long`.  With a
+16-bit unsigned `size_t`, `ssize_t d = a - b` is a large positive long when
+a < b; MicroPython's jump offsets only worked because minic wrongly
+sign-extended (its symptom: `RuntimeError: bytecode overflow`).
+
+Gated: `literal_type_probe`, `bool_probe`, five models each.
+
+gcc.dg small: `c99_bool_3`, `bitops_2`, `bitops_3` now pass;
+`pr116278_run_1` now aborts, correctly (it compares a 16-bit `int` with 65505,
+which is a long).  MicroPython compact body 422,128, smoke test identical to
+python3 in DOSBox and on MAME.
+
+**MAME harness:** the current MAME has no `-ramsize`; the run-victor scripts
+need `-ram 896k` (they report "serial capture is empty").  With that, 43 of
+the 48 bare-metal tests pass; all_upstream_bm, console_upstream_bm,
+driver_test, pic_test and simple_interrupt_test fail the same way on the
+previous compiler (19200 baud and tick counts vs. old goldens).
+
+**Still wrong, found on the way, not fixed:** `sizeof` yields int, not
+unsigned; an `unsigned char` variable promotes to unsigned int (`c > -1` is
+false); unsigned int -> float converts as signed.  The gate's "a load only a
+rare path needs" fails on macOS: its sed script uses `\|`, which BSD sed does
+not have.
+
 ## §9g session notes (2026-10-10) — gcc.dg runtime corpus (tools/gccdg) + 5 compiler bugs it found
 
 **Ask:** "would the newly open-sourced EDG compiler's tests help evaluate this
@@ -334,9 +452,7 @@ no Victor run; emit audit CLEAN (510 files, 157,067 regions, 0 live-register clo
    read the IMMEDIATE (`mov ax, 16` for `*(int *)16`) and a store did not
    assemble (`mov word 0, _e`, torture/pr69117).  Now `[16]`.
 
-**Known gaps the corpus documents (not fixed, no consumer):** `_Bool` is
-`unsigned char` in minic, so `b = 2` stores 2 (no 0/1 conversion;
-c99-bool-3 still FAILs at runtime by design); designated struct-array
+**Known gaps the corpus documents (not fixed, no consumer):** designated struct-array
 element `[2] = {…}` is a parse error; `sizeof x` without parens is a parse
 error; `typedef long unsigned int size_t` (GCC spelling order) is a parse
 error; the 12 "slot read but never stored to" rejects are tests that
