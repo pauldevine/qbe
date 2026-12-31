@@ -163,6 +163,10 @@ int memmodel = MSmall;
  * compatible either way.  NOT compatible with asm_to_omf --far-static-data. */
 #define NEAR_GLOBAL_MAX 128
 int near_globals;
+/* _Bool: an unsigned char that SHORT (meaningless on a CHR) marks as holding
+ * only 0 or 1.  Every conversion TO it goes through tobool(). */
+#define BOOLT (CHR | UNSIGNED | SHORT)
+#define ISBOOL(x) (KIND(x) == CHR && ((x) & SHORT))
 #define BASETYPE(x) (KIND(x) & ~UNSIGNED)
 /* Storage sizes — must match `irtyp`'s storage class so struct member
  * offsets agree with the layout emit_struct_array_data writes:
@@ -210,9 +214,8 @@ int neargloaddr(Symb s);
 
 struct Node {
 	char op;
-	unsigned char nlong;  /* 'N' nodes: 1 if the integer literal is `long`
-	                       * (L/l suffix, or value too wide for i8086's
-	                       * 16-bit int) so expr() types it LNG not INT.
+	unsigned char nlong;  /* 'N' nodes: NLONG and NUNS, the literal's type
+	                       * (see littype).
 	                       * 'F' nodes: 1 if the float literal carries an
 	                       * f/F suffix (single-precision Ks), 0 = double. */
 	unsigned char xptr;   /* ext_decl declarator nodes: extra leading `*`s
@@ -225,6 +228,10 @@ struct Node {
 	} u;
 	Node *l, *r;
 };
+
+enum { NLONG = 1, NUNS = 2 };
+#define NTYPE(n) (((n)->nlong & NLONG ? LNG : INT) | \
+	((n)->nlong & NUNS ? UNSIGNED : 0))
 
 struct Stmt {
 	enum {
@@ -1215,6 +1222,7 @@ structaddbitfield(int sidx, char *name, unsigned ctyp, int width)
  * each starts from the declaration's specifier plus its own `*`.  An item
  * named __anonbf* is an unnamed bitfield (G19). */
 int const_eval(Node *);
+int constfoldable(Node *);
 static void
 sm_rest_members(unsigned type, Node *list)
 {
@@ -1729,21 +1737,75 @@ emit_local_alloc(char *v, char klass, int align, int size)
 		var_isvolatile(v) ? " volatile" : "", size);
 }
 
-/* Evaluate a constant expression - returns the integer value */
-/* Used for case labels which require compile-time constants */
-int
-const_eval(Node *n)
+char irtyp(unsigned);
+static long constfit(unsigned, long);
+static int constbool(Node *);
+
+/* The usual arithmetic conversions of two promoted integer types.  A long
+ * holds every unsigned int here, so only an unsigned long makes a long
+ * operation unsigned (C11 6.3.1.8). */
+static unsigned
+arithtype(unsigned a, unsigned b)
 {
-	int l, r;
+	if (KIND(a) != LNG && KIND(b) != LNG)
+		return INT | ISUNSIGNED(a) | ISUNSIGNED(b);
+	return LNG | (KIND(a) == LNG ? ISUNSIGNED(a) : 0)
+	           | (KIND(b) == LNG ? ISUNSIGNED(b) : 0);
+}
+
+/* Convert a constant to the promoted type t.  An int that overflowed keeps
+ * its whole value: that is undefined in C, and `char heap[60*1024]` means
+ * 61440. */
+static long long
+constconv(long long v, unsigned t)
+{
+	if (KIND(t) == LNG)
+		return ISUNSIGNED(t) ? (long long)(unsigned)v : (int)v;
+	return ISUNSIGNED(t) ? v & 0xFFFF : v;
+}
+
+/* Convert a constant for a cast to `to`; *t gets the promoted type. */
+static long long
+constcast(long long v, unsigned to, unsigned *t)
+{
+	if (ISFLOAT(to))
+		return v;
+	switch (KIND(to)) {
+	case CHR:
+		*t = INT;
+		if (ISBOOL(to))
+			return v != 0;
+		return ISUNSIGNED(to) ? v & 0xFF : (signed char)v;
+	case INT:
+		*t = INT | ISUNSIGNED(to);
+		return ISUNSIGNED(to) ? v & 0xFFFF : (short)v;
+	case LNG:
+		*t = LNG | ISUNSIGNED(to);
+		return constconv(v, *t);
+	case PTR:
+		*t = (irtyp(to) == 'l' ? LNG : INT) | UNSIGNED;
+		return constconv(v, *t);
+	default:
+		return v;
+	}
+}
+
+/* Evaluate a constant expression to its value and its (promoted) type, by
+ * the rules expr() follows at run time. */
+static long long
+ceval(Node *n, unsigned *t)
+{
+	long long l, r;
+	unsigned tl, tr;
 	Symb *sv;
 
 	if (!n) die("null expression in const_eval");
 
+	*t = INT;
 	switch (n->op) {
 	case 'N':
-		/* Numeric constant (lexer creates 'N' nodes for numbers with u.n) */
-		return n->u.n;
-
+		*t = NTYPE(n);
+		return constconv(n->u.n, *t);
 	case 'V':
 		/* Identifier - could be an enum constant */
 		sv = varget(n->u.v);
@@ -1751,115 +1813,84 @@ const_eval(Node *n)
 			return sv->u.n;
 		die("non-constant in case label");
 		return 0;
-
-	case '+':
-		l = const_eval(n->l);
-		r = const_eval(n->r);
-		return l + r;
-
+	case 'K':
+		l = ceval(n->l, t);
+		return constcast(l, n->u.n, t);
+	case '~':
+		l = ceval(n->l, t);
+		return constconv(~l, *t);
+	case '!':
+		return !ceval(n->l, &tl);
+	case 'a':
+		return ceval(n->l, &tl) && ceval(n->r, &tr);
+	case 'o':
+		return ceval(n->l, &tl) || ceval(n->r, &tr);
+	case '?':
+		/* `'?'(cond, ':'(a, b))`; the arm not taken still has a say in
+		 * the type, unless it does not fold (a division by zero). */
+		l = ceval(n->l, &tl);
+		r = ceval(l ? n->r->l : n->r->r, t);
+		if (constfoldable(l ? n->r->r : n->r->l)) {
+			ceval(l ? n->r->r : n->r->l, &tr);
+			*t = arithtype(*t, tr);
+		}
+		return constconv(r, *t);
+	case 'L':
+	case 'R':
+		if (!n->r)
+			break;
+		l = ceval(n->l, t);
+		r = ceval(n->r, &tr);
+		if (r < 0 || r > 31)
+			return n->op == 'R' && l < 0 ? -1 : 0;
+		return constconv(n->op == 'L' ? l * (1LL << r) : l >> r, *t);
 	case '-':
 		if (n->r == 0) {
-			/* Unary minus */
-			return -const_eval(n->l);
+			l = ceval(n->l, t);
+			return constconv(-l, *t);
 		}
-		l = const_eval(n->l);
-		r = const_eval(n->r);
-		return l - r;
-
-	case '*':
-		l = const_eval(n->l);
-		r = const_eval(n->r);
-		return l * r;
-
-	case '/':
-		l = const_eval(n->l);
-		r = const_eval(n->r);
-		if (r == 0) die("division by zero in constant expression");
-		return l / r;
-
-	case '%':
-		l = const_eval(n->l);
-		r = const_eval(n->r);
-		if (r == 0) die("modulo by zero in constant expression");
-		return l % r;
-
-	case '&':
-		l = const_eval(n->l);
-		r = const_eval(n->r);
-		return l & r;
-
-	case '|':
-		l = const_eval(n->l);
-		r = const_eval(n->r);
-		return l | r;
-
-	case '^':
-		l = const_eval(n->l);
-		r = const_eval(n->r);
-		return l ^ r;
-
-	case '~':
-		/* Unary bitwise NOT */
-		return ~const_eval(n->l);
-
-	case 'L':
-		/* Left shift */
-		l = const_eval(n->l);
-		r = const_eval(n->r);
-		return l << r;
-
-	case 'R':
-		/* Right shift */
-		l = const_eval(n->l);
-		r = const_eval(n->r);
-		return l >> r;
-
-	case 'K':
-		/* Cast `(type)expr`: fold to the inner value.  MicroPython's
-		 * small-int / qstr tagging idiom casts integer constants, e.g.
-		 * `(mp_obj_t)((qstr << 3) | 2)`. */
-		return const_eval(n->l);
-
-	case '!':
-		/* Logical NOT. */
-		return !const_eval(n->l);
-
-	case 'e':
-		/* Equality `==`. */
-		return const_eval(n->l) == const_eval(n->r);
-
-	case 'n':
-		/* Inequality `!=`. */
-		return const_eval(n->l) != const_eval(n->r);
-
-	case '<':
-		/* Less-than (the parser also lowers `>` to `<` with swapped
-		 * operands). */
-		return const_eval(n->l) < const_eval(n->r);
-
-	case 'l':
-		/* Less-or-equal (the parser lowers `>=` likewise). */
-		return const_eval(n->l) <= const_eval(n->r);
-
-	case 'a':
-		/* Logical AND `&&`. */
-		return const_eval(n->l) && const_eval(n->r);
-
-	case 'o':
-		/* Logical OR `||`. */
-		return const_eval(n->l) || const_eval(n->r);
-
-	case '?':
-		/* Ternary `cond ? a : b`.  The parser builds the node as
-		 * `'?'(cond, ':'(a, b))`. */
-		if (const_eval(n->l))
-			return const_eval(n->r->l);
-		return const_eval(n->r->r);
-
-	default:
-		die("unsupported operation in constant expression");
-		return 0;
+		/* fall through */
+	case '+': case '*': case '/': case '%': case '&': case '|':
+	case '^': case 'e': case 'n': case '<': case 'l':
+		l = ceval(n->l, &tl);
+		r = ceval(n->r, &tr);
+		*t = arithtype(tl, tr);
+		l = constconv(l, *t);
+		r = constconv(r, *t);
+		switch (n->op) {
+		case '+': return constconv(l + r, *t);
+		case '-': return constconv(l - r, *t);
+		case '*': return constconv(l * r, *t);
+		case '&': return constconv(l & r, *t);
+		case '|': return constconv(l | r, *t);
+		case '^': return constconv(l ^ r, *t);
+		case '/':
+			if (r == 0) die("division by zero in constant expression");
+			return constconv(l / r, *t);
+		case '%':
+			if (r == 0) die("modulo by zero in constant expression");
+			return constconv(l % r, *t);
+		}
+		/* the parser lowers `>` and `>=` to these, operands swapped */
+		*t = INT;
+		switch (n->op) {
+		case 'e': return l == r;
+		case 'n': return l != r;
+		case '<': return l < r;
+		default:  return l <= r;
+		}
 	}
+	die("unsupported operation in constant expression");
+	return 0;
+}
+
+/* Evaluate a constant expression - returns the integer value */
+int
+const_eval(Node *n)
+{
+	unsigned t;
+
+	return (int)ceval(n, &t);
 }
 
 /* Non-dying companion to const_eval: returns 1 iff `n` is a pure
@@ -2267,15 +2298,50 @@ void
 widen_int_to_long(Symb *s)
 {
 	if (s->t == Con) {
-		s->ctyp = ISUNSIGNED(s->ctyp) ? (LNG | UNSIGNED) : LNG;
+		s->ctyp = LNG;
 		return;
 	}
 	fprintf(of, "\t%%t%d =l %s ", tmp, ISUNSIGNED(s->ctyp) ? "extuw" : "extsw");
 	psymb(*s);
 	fprintf(of, "\n");
 	s->t = Tmp;
-	s->ctyp = ISUNSIGNED(s->ctyp) ? (LNG | UNSIGNED) : LNG;
+	s->ctyp = LNG;  /* a long holds every unsigned int */
 	s->u.n = tmp++;
+}
+
+/* Convert the value s of the expression n (0 if there is none) to _Bool:
+ * 0 if it compares equal to 0, else 1 (C11 6.3.1.2).  The test is of the
+ * whole value; storing the low byte would make 256 false. */
+static Symb
+tobool(Node *n, Symb s)
+{
+	char c;
+
+	if (ISBOOL(s.ctyp))
+		return s;
+	if (s.t == Con) {
+		s.u.n = s.u.n != 0;
+	} else if (!n || !strchr("en<lao!", n->op)) {  /* those are 0 or 1 */
+		if (KIND(s.ctyp) == STRUCT_T || KIND(s.ctyp) == UNION_T)
+			die("struct converted to _Bool");
+		if (KIND(s.ctyp) == CHR) {
+			/* a cast to char leaves the high byte alone */
+			fprintf(of, "\t%%t%d =w extub ", tmp);
+			psymb(s);
+			fprintf(of, "\n");
+			s.t = Tmp;
+			s.u.n = tmp++;
+			s.ctyp = INT;
+		}
+		c = irtyp_ret(s.ctyp);
+		fprintf(of, "\t%%t%d =w cne%c ", tmp, c);
+		psymb(s);
+		fprintf(of, ", %s\n", c == 's' ? "s_0" : "0");
+		s.t = Tmp;
+		s.u.n = tmp++;
+	}
+	s.ctyp = BOOLT;
+	return s;
 }
 
 unsigned
@@ -3104,6 +3170,8 @@ coerce_arg(Symb s, unsigned ptyp)
 	/* By-value aggregates cross by pointer via eval_arg/emit_arg. */
 	if (is_aggr(s.ctyp) || is_aggr(ptyp))
 		return s;
+	if (ISBOOL(ptyp))
+		return tobool(0, s);
 	/* Integer argument to a prototyped FLOAT parameter: a real conversion,
 	 * not a width fix.  Without it the raw integer word lands in the
 	 * callee's binary32 slot and reads back as a denormal (~1e-44) — e.g.
@@ -3637,6 +3705,9 @@ static void
 clit_store(const char *dst, int off, unsigned ctyp, Symb val, int far, char klass)
 {
 	char tc = irtyp(ctyp);
+
+	if (ISBOOL(ctyp))
+		val = tobool(0, val);
 	/* storef has no float/double form; far float members
 	 * (no in-tree consumer) keep the plain store, as before. */
 	const char *spfx = (far && tc != 's' && tc != 'd') ? "storef" : "store";
@@ -3706,7 +3777,7 @@ expr(Node *n)
 	};
 	Symb sr, s0, s1, sl;
 	int o, l;
-	int s1_far_storage = 0;
+	int s1_far_storage = 0, uns;
 	char ty[2];
 
 	sr.t = Tmp;
@@ -3784,13 +3855,24 @@ expr(Node *n)
 		{
 			char w0 = irtyp_ret(s0.ctyp);
 			char w1 = irtyp_ret(s1.ctyp);
-			int widen0 = 0, widen1 = 0;
+			int widen0 = 0, widen1 = 0, prom0 = 0, prom1 = 0;
 			if (s0.ctyp == s1.ctyp)
 				sr.ctyp = s0.ctyp;
 			else if (w0 == 'l' && w1 == 'w') {
 				sr.ctyp = s0.ctyp; widen1 = 1;
 			} else if (w1 == 'l' && w0 == 'w') {
 				sr.ctyp = s1.ctyp; widen0 = 1;
+			} else if ((KIND(s0.ctyp) == INT || KIND(s0.ctyp) == CHR)
+			       && (KIND(s1.ctyp) == INT || KIND(s1.ctyp) == CHR)
+			       && !ISFLOAT(s0.ctyp) && !ISFLOAT(s1.ctyp)) {
+				/* both promote; an unsigned arm of int width wins */
+				sr.ctyp = INT;
+				if (KIND(s0.ctyp) == INT)
+					sr.ctyp |= ISUNSIGNED(s0.ctyp);
+				if (KIND(s1.ctyp) == INT)
+					sr.ctyp |= ISUNSIGNED(s1.ctyp);
+				prom0 = KIND(s0.ctyp) == CHR && s0.t != Con;
+				prom1 = KIND(s1.ctyp) == CHR && s1.t != Con;
 			} else if (s0.ctyp == LNG && s1.ctyp == INT)
 				sr.ctyp = LNG;
 			else if (s0.ctyp == INT && s1.ctyp == LNG)
@@ -3799,6 +3881,13 @@ expr(Node *n)
 				sr.ctyp = s0.ctyp;
 			/* Trailer-true: predecessor of the merge for the true arm. */
 			fprintf(of, "@l%d\n", l+2);
+			if (prom0) {
+				fprintf(of, "\t%%t%d =w %s ", tmp,
+					ISUNSIGNED(s0.ctyp) ? "extub" : "extsb");
+				psymb(s0);
+				fprintf(of, "\n");
+				s0.t = Tmp; s0.u.n = tmp++; s0.ctyp = INT;
+			}
 			if (widen0) {
 				Symb e;
 				e.t = Tmp; e.u.n = tmp++; e.ctyp = sr.ctyp;
@@ -3812,6 +3901,13 @@ expr(Node *n)
 			fprintf(of, "\tjmp @l%d\n", l+4);
 			/* Trailer-false. */
 			fprintf(of, "@l%d\n", l+3);
+			if (prom1) {
+				fprintf(of, "\t%%t%d =w %s ", tmp,
+					ISUNSIGNED(s1.ctyp) ? "extub" : "extsb");
+				psymb(s1);
+				fprintf(of, "\n");
+				s1.t = Tmp; s1.u.n = tmp++; s1.ctyp = INT;
+			}
 			if (widen1) {
 				Symb e;
 				e.t = Tmp; e.u.n = tmp++; e.ctyp = sr.ctyp;
@@ -3876,7 +3972,7 @@ expr(Node *n)
 			load(sr, s0);
 			/* Bytes and shorts are extended to words during load */
 			if (KIND(sr.ctyp) == CHR || ((sr.ctyp & SHORT) && KIND(sr.ctyp) == INT)) {
-				if (ISUNSIGNED(sr.ctyp))
+				if (ISUNSIGNED(sr.ctyp) && !ISBOOL(sr.ctyp))
 					sr.ctyp = INT | UNSIGNED;
 				else
 					sr.ctyp = INT;
@@ -3887,7 +3983,7 @@ expr(Node *n)
 	case 'N':
 		sr.t = Con;
 		sr.u.n = n->u.n;
-		sr.ctyp = n->nlong ? LNG : INT;
+		sr.ctyp = NTYPE(n);
 		break;
 
 	case 'F':
@@ -3969,6 +4065,8 @@ expr(Node *n)
 
 				while (init) {
 					Symb val = expr(init->l);
+					if (ISBOOL(elemtyp))
+						val = tobool(init->l, val);
 					if (i == 0) {
 						fprintf(of, "\tstore%c ", irtyp(elemtyp));
 						psymb(val);
@@ -3997,6 +4095,8 @@ expr(Node *n)
 				init = n->l;
 				if (init) {
 					Symb val = expr(init->l);
+					if (ISBOOL(ctyp))
+						val = tobool(init->l, val);
 					fprintf(of, "\tstore%c ", t);
 					psymb(val);
 					fprintf(of, ", %%_clit%d\n", clitnum);
@@ -4376,6 +4476,10 @@ expr(Node *n)
 		if (sr.ctyp == NIL) {
 			break;
 		}
+		if (ISBOOL(sr.ctyp)) {
+			sr = tobool(n->l, s0);
+			break;
+		}
 		/* For most casts, just copy the value with new type */
 		if (ISFLOAT(s0.ctyp) && !ISFLOAT(sr.ctyp)) {
 			/* Float to int conversion */
@@ -4493,6 +4597,8 @@ expr(Node *n)
 					 * integer type first (`bf = 0.2`, gcc.dg c99-bool-3)
 					 * -- the mask `and` below is an integer op. */
 					s0 = expr(n->r);
+					if (ISBOOL(m->ctyp))
+						s0 = tobool(n->r, s0);
 					if (ISFLOAT(s0.ctyp)) {
 						fprintf(of, "\t%%t%d =%c stosi ", tmp, opkls(m->ctyp));
 						psymb(s0);
@@ -4625,6 +4731,9 @@ expr(Node *n)
 		}
 		/* Type conversions for assignment */
 
+		if (ISBOOL(s1.ctyp)) {
+			sr = s0 = tobool(n->r, s0);
+		} else
 		/* Float/int conversions */
 		if (ISFLOAT(s1.ctyp) && !ISFLOAT(s0.ctyp)) {
 			/* Convert int to float/double */
@@ -4668,10 +4777,10 @@ expr(Node *n)
 		} else if (KIND(s1.ctyp) == LNG &&
 		           (KIND(s0.ctyp) == INT || KIND(s0.ctyp) == CHR) &&
 		           !ISFLOAT(s1.ctyp)) {
-			/* Widen int/short/char RHS to long.  The narrow value
-			 * sits in a `w` temp (loaded zero/sign-extended to 16
-			 * bits); extsw widens it to the 32-bit long. */
-			sext(&s0);
+			/* Widen int/short/char RHS to long, by its own
+			 * signedness.  The narrow value sits in a `w` temp
+			 * (loaded zero/sign-extended to 16 bits). */
+			widen_int_to_long(&s0);
 		} else if (KIND(s1.ctyp) != LNG && KIND(s0.ctyp) == LNG && !ISFLOAT(s0.ctyp)) {
 			/* Implicit narrowing from long to int/short/char.
 			 * QBE requires the value width to match the store, so emit a
@@ -4789,6 +4898,8 @@ expr(Node *n)
 			psymb(s1);
 			fprintf(of, "\n");
 		}
+		if (ISBOOL(sl.ctyp))
+			sr = tobool(0, sr);
 		/* Store new value (handle far pointer) */
 		if ((ISFAR(sl.ctyp) && KIND(sl.ctyp) != PTR && KIND(sl.ctyp) != FUN) || FARSTORAGE(sl)) {
 			char t = irtyp(sl.ctyp);
@@ -4846,7 +4957,22 @@ expr(Node *n)
 		s1 = expr(n->r);
 		o = n->op;
 	Binop:
+		if (strchr("LR", o) && KIND(s1.ctyp) == LNG && !ISFLOAT(s1.ctyp)
+		&& KIND(s0.ctyp) != LNG && KIND(s0.ctyp) != PTR) {
+			/* a shift's count does not widen what is shifted */
+			if (s1.t != Con) {
+				fprintf(of, "\t%%t%d =w copy ", tmp);
+				psymb(s1);
+				fprintf(of, "\n");
+				s1.t = Tmp;
+				s1.u.n = tmp++;
+			}
+			s1.ctyp = INT;
+		}
 		sr.ctyp = prom(o, &s0, &s1);
+		if (strchr("LR", o) && !ISFLOAT(sr.ctyp) && KIND(sr.ctyp) != PTR)
+			sr.ctyp = KIND(s0.ctyp) | ISUNSIGNED(s0.ctyp);
+		uns = ISUNSIGNED(sr.ctyp) != 0;
 
 		/* Under MHuge, pointer +/- offset must normalise; route the
 		 * arithmetic through libstub's _qbe_huge_add / _qbe_huge_sub
@@ -4999,7 +5125,7 @@ expr(Node *n)
 				fprintf(of, " cne%s ", ty);
 			else
 				fprintf(of, " %s%s ", otoa[o], ty);
-		} else if (strchr("<l", o) && (ISUNSIGNED(s0.ctyp) || ISUNSIGNED(s1.ctyp)
+		} else if (strchr("<l", o) && (uns
 		           || KIND(s0.ctyp) == PTR || KIND(s1.ctyp) == PTR)) {
 			/* Unsigned integer comparison.  POINTER relational compares
 			 * (C11 6.5.8) are address comparisons and must be UNSIGNED
@@ -5012,8 +5138,7 @@ expr(Node *n)
 			 * "negative", so signed ordering matches), but real; found
 			 * in §4o's VERIFY_PTR SSA audit. */
 			fprintf(of, " %s%s ", o == '<' ? "cult" : "cule", ty);
-		} else if ((o == '/' || o == '%')
-		           && (ISUNSIGNED(s0.ctyp) || ISUNSIGNED(s1.ctyp))) {
+		} else if ((o == '/' || o == '%') && uns) {
 			/* Unsigned integer divide / modulo. */
 			fprintf(of, " %s%s ", o == '/' ? "udiv" : "urem", ty);
 		} else if (o == 'R' && !ISUNSIGNED(s0.ctyp)) {
@@ -5042,6 +5167,8 @@ expr(Node *n)
 		sr.u.n = tmp++;
 	}
 	if (n->op == 'P' || n->op == 'M') {
+		if (ISBOOL(sl.ctyp))
+			sr = tobool(0, sr);
 		/* Store new value (see note on the p/m prefix case above). */
 		if ((ISFAR(sl.ctyp) && KIND(sl.ctyp) != PTR && KIND(sl.ctyp) != FUN) || FARSTORAGE(sl)) {
 			char t = irtyp(sl.ctyp);
@@ -5150,6 +5277,8 @@ lval(Node *n)
 				init = n->l;
 				if (init) {
 					Symb val = expr(init->l);
+					if (ISBOOL(ctyp))
+						val = tobool(init->l, val);
 					fprintf(of, "\tstore%c ", irtyp(ctyp));
 					psymb(val);
 					fprintf(of, ", %%_clit%d\n", clitnum);
@@ -5538,7 +5667,9 @@ stmt(Stmt *s, int b, int c)
 			 * `mp_uint_t readbyte(){ return *cur; }` returned garbage, which
 			 * the parser saw as MP_LEXER_INVALID_BYTE and hung).  Float and
 			 * narrowing conversions are handled too for completeness. */
-			if (ISFLOAT(curfntyp) && !ISFLOAT(x.ctyp)) {
+			if (ISBOOL(curfntyp)) {
+				x = tobool(s->p1, x);
+			} else if (ISFLOAT(curfntyp) && !ISFLOAT(x.ctyp)) {
 				fprintf(of, "\t%%t%d =%c ", tmp, irtyp(curfntyp));
 				fprintf(of, "%s ", itofop(x));
 				psymb(x);
@@ -5564,7 +5695,7 @@ stmt(Stmt *s, int b, int c)
 			           (KIND(x.ctyp) == INT || KIND(x.ctyp) == CHR) &&
 			           !ISFLOAT(curfntyp)) {
 				/* Widen a narrow integer value to the long return. */
-				sext(&x);
+				widen_int_to_long(&x);
 			} else if (KIND(curfntyp) != LNG && KIND(curfntyp) != PTR &&
 			           KIND(curfntyp) != FUN &&
 			           KIND(x.ctyp) == LNG && !ISFLOAT(x.ctyp)) {
@@ -6229,7 +6360,7 @@ emit_global_int_init(int value)
 		die("invalid void declaration");
 	if (nglo == NGlo)
 		die("too many globals");
-	sprintf(buf, "{ %c %d }", irtyp(parsed_type), value);
+	sprintf(buf, "{ %c %ld }", irtyp(parsed_type), constfit(parsed_type, value));
 	ini[nglo] = alloc(strlen(buf) + 1);
 	strcpy(ini[nglo], buf);
 	strcpy(gloname[nglo], parsed_ident);
@@ -6573,7 +6704,7 @@ emit_scalar_array_data(unsigned elemtyp, char *name)
 		if (sai_kind[i] == 'A')
 			buflen += sai_emit_sym(buf + buflen, ir, i);
 		else
-			buflen += sprintf(buf + buflen, " %c %ld", ir, sai_val[i]);
+			buflen += sprintf(buf + buflen, " %c %ld", ir, constfit(elemtyp, sai_val[i]));
 	}
 	buflen += sprintf(buf + buflen, " }");
 
@@ -6635,7 +6766,8 @@ emit_struct_array_data(int sidx, char *name)
 		} else if (sai_kind[i] == 'A') {
 			buflen += sai_emit_sym(buf + buflen, ir, i);
 		} else {
-			buflen += sprintf(buf + buflen, " %c %ld", ir, sai_val[i]);
+			buflen += sprintf(buf + buflen, " %c %ld", ir,
+			                  constfit(mctyp, sai_val[i]));
 		}
 		memidx++;
 		if (memidx == nmem)
@@ -6729,6 +6861,8 @@ cival_addr(Node *n, struct CIVal *o)
 }
 
 /* Constant-fold an initializer value to an integer or symbol+addend. */
+double const_eval_double(Node *);
+
 void
 cival_eval(Node *n, struct CIVal *o)
 {
@@ -6740,6 +6874,10 @@ cival_eval(Node *n, struct CIVal *o)
 	o->issym = 0;
 	o->sym[0] = 0;
 	o->off = 0;
+	if (constfoldable(n)) {
+		o->off = const_eval(n);
+		return;
+	}
 	switch (n->op) {
 	case 'N':
 		o->off = n->u.n;
@@ -6800,6 +6938,40 @@ cival_eval(Node *n, struct CIVal *o)
 	}
 }
 
+/* Does a constant expression have a floating literal in it? */
+static int
+hasfloat(Node *n)
+{
+	if (!n || n->op == 'V' || n->op == 'S' || n->op == 'N')
+		return 0;
+	return n->op == 'F' || hasfloat(n->l) || hasfloat(n->r);
+}
+
+/* A static initializer's value as an object of type ctyp holds it. */
+static long
+constfit(unsigned ctyp, long v)
+{
+	if (ISBOOL(ctyp))
+		return v != 0;
+	if (SIZE(ctyp) == 1 && (v < -128 || v > 255))
+		return v & 0xFF;
+	if (SIZE(ctyp) == 2 && (v < -32768 || v > 65535))
+		return v & 0xFFFF;
+	return v;
+}
+
+/* The value of a static _Bool's initializer.  An address is not null. */
+static int
+constbool(Node *n)
+{
+	struct CIVal v;
+
+	if (hasfloat(n))
+		return const_eval_double(n) != 0;
+	cival_eval(n, &v);
+	return v.issym || v.off != 0;
+}
+
 /* Item-separator helper: a `,` between QBE data items (none before the
  * first).  Every leaf (scalar or zero-fill) calls this first. */
 void
@@ -6843,6 +7015,7 @@ double
 const_eval_double(Node *n)
 {
 	double l, r;
+	unsigned t;
 
 	if (!n) die("null expression in float constant");
 	switch (n->op) {
@@ -6865,7 +7038,7 @@ const_eval_double(Node *n)
 		return const_eval_double(n->l) - const_eval_double(n->r);
 	default:
 		/* Integer constant promoted to float, e.g. `float x = 5;`. */
-		return (double)const_eval(n);
+		return (double)ceval(n, &t);
 	}
 }
 
@@ -6917,6 +7090,10 @@ agg_emit_scalar(unsigned ctyp, Node *init, char *buf, int *bl, int *first)
 		*bl += sprintf(buf + *bl, " s s_%s", ftext);
 		return;
 	}
+	if (ISBOOL(ctyp)) {
+		*bl += sprintf(buf + *bl, " b %d", constbool(init));
+		return;
+	}
 	cival_eval(init, &v);
 	if (v.issym) {
 		if (v.off)
@@ -6924,7 +7101,7 @@ agg_emit_scalar(unsigned ctyp, Node *init, char *buf, int *bl, int *first)
 		else
 			*bl += sprintf(buf + *bl, " %c $%s", ir, v.sym);
 	} else {
-		*bl += sprintf(buf + *bl, " %c %ld", ir, v.off);
+		*bl += sprintf(buf + *bl, " %c %ld", ir, constfit(ctyp, v.off));
 	}
 }
 
@@ -7100,7 +7277,8 @@ agg_emit_struct(int sidx, int isunion, Node *agg, char *buf, int *bl, int *first
 				if (!bm->bitwidth || bm->offset != bfbase)
 					break;
 				fval = agg_unwrap_scalar(memval[j]);
-				fv = fval ? (unsigned long)const_eval(fval) : 0;
+				fv = !fval ? 0 : ISBOOL(bm->ctyp) ? (unsigned long)constbool(fval)
+				    : (unsigned long)const_eval(fval);
 				fmask = bm->bitwidth >= 64 ? ~0UL
 				    : ((1UL << bm->bitwidth) - 1);
 				accum |= (fv & fmask) << bm->bitoffset;
@@ -7529,7 +7707,10 @@ emit_static_local_init(unsigned ctyp, Node *ident, Node *initexpr)
 	char buf[64];
 	if (ctyp == NIL)
 		die("invalid void declaration");
-	if (initexpr->op == 'S') {
+	if (ISBOOL(ctyp) && (constfoldable(initexpr) || hasfloat(initexpr))) {
+		sprintf(buf, "{ b %d }", constbool(initexpr));
+		emit_static_local(ident->u.v, ctyp, 0, buf);
+	} else if (initexpr->op == 'S') {
 		sprintf(buf, "{ %c $glo%d }", irtyp(ctyp), initexpr->u.n);
 		emit_static_local(ident->u.v, ctyp, 0, buf);
 	} else if (initexpr->op == 'N') {
@@ -7761,6 +7942,8 @@ emit_global_scalar_init(Node *init)
 {
 	if (ISFLOAT(parsed_type)) {
 		emit_global_float_init(init);
+	} else if (ISBOOL(parsed_type)) {
+		emit_global_int_init(constbool(init));
 	} else {
 		/* cival_eval extends const_eval with symbol addresses, so
 		 * `char **environ = __env;` and `int *p = &x;` emit a
@@ -9042,7 +9225,7 @@ typed_decl_rest: ansi_func_proto '{' dcls stmts '}'
 		die("invalid void declaration");
 	if (nglo == NGlo)
 		die("too many string literals");
-	sprintf(buf, "{ %c %d }", irtyp(parsed_type), $2->u.n);
+	sprintf(buf, "{ %c %ld }", irtyp(parsed_type), constfit(parsed_type, $2->u.n));
 	ini[nglo] = alloc(strlen(buf) + 1);
 	strcpy(ini[nglo], buf);
 	strcpy(gloname[nglo], parsed_ident);
@@ -10335,7 +10518,10 @@ type: type TFAR '*'                  { $$ = IDIR_FAR($1); starchain_note($1, $$)
     | TINT     { $$ = INT; }
     | TLNG     { $$ = LNG; }
     | TLNGLNG  { $$ = LNG; /* long long aliases to 32-bit long on i8086 */ }
-    | TBOOL    { $$ = CHR | UNSIGNED; }
+    | TBOOL    { $$ = BOOLT; }
+    | TBOOL CONST   { $$ = BOOLT; }
+    | CONST TBOOL   { $$ = BOOLT; }
+    | vol_qual TBOOL { $$ = BOOLT | QVOLATILE; g_decl_volatile = 1; }
     | TFLOAT   { $$ = INT | FLOAT; }
     | TDOUBLE  { $$ = INT | FLOAT; /* no 8087 / no soft-double on i8086: double aliases to single-precision (Ks) */ }
     | TLNG TDOUBLE  { $$ = INT | FLOAT; /* long double == double here (G7) */ }
@@ -11560,6 +11746,25 @@ yylex()
 	return t;
 }
 
+/* The type of an integer literal, as nlong's bits: the first of int,
+ * unsigned int, long and unsigned long that holds its value and that its
+ * suffixes and base allow (C11 6.4.4.1).  A decimal literal with no U is
+ * never unsigned int: 40000 is a long, 0x9C40 an unsigned int.  long long is
+ * long here, so a decimal literal past 2147483647 has only unsigned long. */
+static int
+littype(unsigned long v, int u, int l, int decimal)
+{
+	if (!l) {
+		if (!u && v <= 0x7FFF)
+			return 0;
+		if ((u || !decimal) && v <= 0xFFFF)
+			return NUNS;
+	}
+	if (!u && v <= 0x7FFFFFFF)
+		return NLONG;
+	return NLONG | NUNS;
+}
+
 int
 yylex_inner()
 {
@@ -11614,7 +11819,7 @@ yylex_inner()
 		{ 0, 0 }
 	};
 	int i, c, c1;
-	int suffix_l;  /* set when an integer literal carries an L/l suffix */
+	int suffix_l, suffix_u;  /* an integer literal's L/l and U/u suffixes */
 	int single_float;  /* set when a float literal carries an f/F suffix */
 	unsigned long n;
 	char v[NString], *p;
@@ -11658,7 +11863,7 @@ yylex_inner()
 
 	if (isdigit(c) || c == '.') {
 		int isfloat = 0;
-		suffix_l = 0;
+		suffix_l = suffix_u = 0;
 		single_float = 0;
 		p = v;
 
@@ -11700,16 +11905,16 @@ yylex_inner()
 					c = getchar();
 				}
 				/* Consume integer suffixes: U, L, UL, LU, ULL, LLU, etc. */
-				suffix_l = 0;
+				suffix_l = suffix_u = 0;
 				for (i = 0; i < 3; i++) {
 					if (c == 'l' || c == 'L') { suffix_l = 1; c = getchar(); }
-					else if (c == 'u' || c == 'U') c = getchar();
+					else if (c == 'u' || c == 'U') { suffix_u = 1; c = getchar(); }
 					else break;
 				}
 				ungetc(c, stdin);
 				yylval.n = mknode('N', 0, 0);
 				yylval.n->u.n = (int)n;
-				yylval.n->nlong = suffix_l || (n > 0xFFFFUL);
+				yylval.n->nlong = littype(n, suffix_u, suffix_l, 0);
 				return NUM;
 			} else if (c >= '0' && c <= '7') {
 				/* Octal */
@@ -11719,16 +11924,16 @@ yylex_inner()
 					c = getchar();
 				}
 				/* Consume integer suffixes: U, L, UL, LU, ULL, LLU, etc. */
-				suffix_l = 0;
+				suffix_l = suffix_u = 0;
 				for (i = 0; i < 3; i++) {
 					if (c == 'l' || c == 'L') { suffix_l = 1; c = getchar(); }
-					else if (c == 'u' || c == 'U') c = getchar();
+					else if (c == 'u' || c == 'U') { suffix_u = 1; c = getchar(); }
 					else break;
 				}
 				ungetc(c, stdin);
 				yylval.n = mknode('N', 0, 0);
 				yylval.n->u.n = (int)n;
-				yylval.n->nlong = suffix_l || (n > 0xFFFFUL);
+				yylval.n->nlong = littype(n, suffix_u, suffix_l, 0);
 				return NUM;
 			} else {
 				/* Could be 0, 0.5, or 0e10 */
@@ -11786,7 +11991,7 @@ yylex_inner()
 		 * - L / l: only marks long double when paired with a float
 		 *   literal (already had a `.` or `e` exponent).  On an integer
 		 *   literal, L means long integer (NOT float).
-		 * - U / u, LL / ll: integer suffixes, accept and discard.
+		 * - U / u: unsigned; LL / ll: long, the widest type here.
 		 */
 		if (c == 'f' || c == 'F') {
 			isfloat = 1;
@@ -11803,10 +12008,13 @@ yylex_inner()
 				if (c == 'l' || c == 'L')
 					c = getchar();
 				/* Optional trailing U/u for `LU` etc. */
-				if (c == 'u' || c == 'U')
+				if (c == 'u' || c == 'U') {
+					suffix_u = 1;
 					c = getchar();
+				}
 			}
 		} else if (c == 'u' || c == 'U') {
+			suffix_u = 1;
 			c = getchar();
 			/* Optional trailing L/l for `UL` etc. — the L still
 			 * means LONG (12345UL pushed as 2 words, not 1); this
@@ -11832,7 +12040,7 @@ yylex_inner()
 		} else {
 			yylval.n = mknode('N', 0, 0);
 			yylval.n->u.n = (int)n;
-			yylval.n->nlong = suffix_l || (n > 0xFFFFUL);
+			yylval.n->nlong = littype(n, suffix_u, suffix_l, 1);
 			return NUM;
 		}
 	}

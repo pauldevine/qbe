@@ -6,7 +6,7 @@
 
 #include <stddef.h>
 
-typedef long ssize_t;
+typedef int ssize_t;
 
 #define STDIN_FILENO  0
 #define STDOUT_FILENO 1

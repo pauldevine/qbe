@@ -44,7 +44,7 @@ typedef unsigned int uintptr_t;
 #define INT8_MIN    (-128)
 #define UINT8_MAX   255
 #define INT16_MAX   32767
-#define INT16_MIN   (-32768)
+#define INT16_MIN   (-32767-1)
 #define UINT16_MAX  65535U
 #define INT32_MAX   2147483647L
 #define INT32_MIN   (-2147483647L-1)
@@ -64,7 +64,7 @@ typedef unsigned int uintptr_t;
 #define SIZE_MAX    4294967295UL
 #else
 #define INTPTR_MAX  32767
-#define INTPTR_MIN  (-32768)
+#define INTPTR_MIN  (-32767-1)
 #define UINTPTR_MAX 65535U
 #define SIZE_MAX    65535U
 #endif

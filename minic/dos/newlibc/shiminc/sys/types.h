@@ -12,7 +12,7 @@ typedef int mode_t;
 typedef unsigned int uid_t;
 typedef unsigned int gid_t;
 typedef unsigned long time_t;
-typedef long ssize_t;
+typedef int ssize_t;
 typedef short dev_t;
 typedef unsigned short ino_t;
 typedef unsigned short nlink_t;

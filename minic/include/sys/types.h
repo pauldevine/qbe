@@ -15,6 +15,6 @@ typedef int mode_t;
 typedef unsigned int uid_t;
 typedef unsigned int gid_t;
 typedef unsigned long time_t;
-typedef long ssize_t;
+typedef int ssize_t;  /* size_t, signed: `ssize_t d = a - b` of two size_t may be < 0 */
 
 #endif /* _SYS_TYPES_H */
