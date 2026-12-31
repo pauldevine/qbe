@@ -1,4 +1,78 @@
-# Next session — C-KERMIT LINK CAMPAIGN (set 2026-09-18 after §9f; supersedes the §9e "consumer-driven" menu below)
+# Next session — RECOMMENDED ORDER (set 2026-12-31 after §9h)
+
+The literal and `_Bool` fixes (§9h) are done.  The steps below are in the
+recommended order; 1–3 are small, 5 is the large one.  The C-Kermit campaign
+that follows this section is still valid but paused: items 0–3 are done and
+**item 4 (libc fill) is where it resumes**, as step 4 here.  References to
+"the review" are to `COMPILER_REVIEW.md` (untracked, reviewed at `14bd5f3`).
+
+### Step 1 — make the test harnesses trustworthy again
+- **MAME option.**  Replace `-ramsize 896K` with `-ram 896k` in
+  `tools/run-victor-{baremetal,mame,sasi,wp}.sh`.  The installed MAME has no
+  `-ramsize`, so every Victor run now reports "serial capture is empty".
+  The change was tried in scratch copies of the first three; `wp` has the same
+  line but was not tried.
+- **Five bare-metal tests** fail on the old compiler too.  `driver_test`,
+  `pic_test`, `simple_interrupt_test`: 19200 baud and tick counts differ from
+  the goldens; confirm that is only the newer MAME before re-capturing.
+  `all_upstream_bm`, `console_upstream_bm`: the capture itself fails, cause
+  unknown; do not re-capture these until it is understood.
+- **`cold_load` gate entry** ("a load only a rare path needs"): the `sed` in
+  `run_cold_load_probe` uses `\|`, which BSD sed lacks.  Use `sed -E`.
+- Done when: test-dos has 0 failures on macOS and the bare-metal battery is
+  48/48, or each remaining failure has a known cause written down.
+
+### Step 2 — the three conversion bugs left from §9h
+Each needs a probe that fails on the current compiler, on all five models.
+- `sizeof` yields `int`; it must be `size_t` (unsigned int), so
+  `sizeof(int) > -1` is 0.
+- An `unsigned char` variable promotes to unsigned int; it must promote to
+  `int`, so `c > -1` is 1.  Check `unsigned char` bitfields as well.
+- `unsigned int` → `float` converts as signed (`40000U` goes negative):
+  `swtof` is chosen without looking at the sign (near `minic.y:2271`).
+  Check the opposite direction, float → unsigned, at the same time.
+- The first two will probably change MicroPython's bytes.  §9h found a header
+  type that only worked because of a conversion bug (`ssize_t`), so run the
+  MicroPython smoke test in DOSBox and on MAME, not just the build.
+
+### Step 3 — pointer-sized types agree with the memory model
+- `minic/include/stdint.h` picks `uintptr_t` by `FAR_DATA`, but
+  `build-example.sh` and `build-stevie.sh` never pass it to `cpp` (only
+  `build-micropython.sh` does).  In compact/large/huge `uintptr_t` is then 2
+  bytes and a pointer stored in it loses its segment.  Set the define in ONE
+  shared place that every build script uses.
+- Its `FAR_DATA` branch says `SIZE_MAX` is 4294967295UL while `stddef.h`'s
+  `size_t` is 16 bits.  `SIZE_MAX` should be `65535U` in every model.
+- Gate: one probe on all models: `sizeof(uintptr_t) == sizeof(void *)`, a
+  pointer round trip through `uintptr_t`, `SIZE_MAX == (size_t)-1`.
+
+### Step 4 — C-Kermit item 4 (libc fill)
+See below.  It comes after step 3 because its new code depends on these
+types, and before step 5 because a program that runs is a better check on a
+type-system rewrite than one that only compiles.
+
+### Step 5 — replace the packed type encoding
+- Types are packed into one integer.  The comments at `minic.y:75` list the
+  known collisions: `unsigned T ***`, `float ***`, and the innermost FAR of a
+  three-level far pointer.
+- Before starting, put the frontend checks that need no emulator
+  (`make check`, minic build, conflict count = 115, compile-only probes) into
+  CI, so every step of the change is tested.
+- Do it in two moves: first put functions around the existing encoding with
+  the emitted SSA byte-identical, then change what is behind them.
+
+### Not recommended yet
+A 64-bit `long long`, a real `double`, a unified `qcc` driver, splitting
+`emit.c`, and `const` diagnostics are all valid points in the review, but no
+current program needs them.  Take one up when a consumer does.
+
+**Known stale:** CLAUDE.md still gives the MicroPython compact body as
+689,760; it is 422,128 since §9h (422,096 just before it).  The figures in the
+C-Kermit section below (test-dos 462, body 689,760) are also from September.
+
+---
+
+# C-KERMIT LINK CAMPAIGN (set 2026-09-18 after §9f; paused after item 3, resumes at item 4)
 
 **Goal:** build C-Kermit (`~/projects/ckermit`, the Victor 9000 port, 24
 modules) with THIS toolchain, link it, and run it — DOSBox first, then MAME
