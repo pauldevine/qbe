@@ -1,0 +1,9 @@
+param   0 5
+nested  4321
+for     8 50 111 50
+lists   437
+self    1
+arrays  11
+statics 5 9 6 10
+fnptr   32
+proto   4

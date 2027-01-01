@@ -101,7 +101,7 @@ c94_digraph_1	PASS
 c99_bool_3	PASS
 c99_bool_4	PASS
 c99_digraph_1	PASS
-c99_fordecl_1	ABORT
+c99_fordecl_1	PASS
 c99_func_1	ABORT
 c99_func_3	PASS
 c99_hexfloat_2	PASS

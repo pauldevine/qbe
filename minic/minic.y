@@ -305,28 +305,29 @@ unsigned forinit_basetyp = 0;  /* base type of the current C99 for-init declarat
  * pointer-to-volatile are not yet covered.  See [[minic-volatile]]. */
 int g_decl_volatile = 0;
 
-/* Inner-block scope via alpha-renaming.  minic has a single flat local
- * symbol table and emits function bodies lazily (uses are resolved by
- * name at emit time via varget), so a name reused across distinct blocks
- * with *different* types cannot share one symtab slot.  When a local
- * declaration collides with a still-live local of a different type, the
- * new declarator is given a unique mangled name (`name$N`) and a rename
- * binding `name -> name$N` is pushed; the lexer then stamps that mangled
- * name into every subsequent *use* of the source name (uses are lexed
- * after the colliding decl reduces — verified: miniyacc default-reduces
- * the `type IDENT [= expr] ;` rules before reading the next token).  On
- * block exit the binding is popped (at the next yylex, by which point any
- * last-statement decl in the block has already reduced).  Renaming only
- * fires on a different-type collision — same-type re-declaration still
- * folds in varadd (stevie's sibling for-bodies), and the files with no
- * such collision are byte-for-byte unchanged. */
-enum { NRename = 256 };
+/* Block scope via alpha-renaming.  minic has a single flat local symbol
+ * table and emits function bodies lazily (uses are resolved by name at emit
+ * time via varget), so two variables that are both alive, or differ in
+ * type, cannot share a name there.  renamestk[] holds the locals whose
+ * scope is open, innermost last.  A declaration that would hide one of them
+ * (or any file-scope name) gets a unique name (`name$N`), and the lexer
+ * stamps it into every later *use* of the source name (uses are lexed
+ * after the decl reduces: miniyacc default-reduces the `type IDENT
+ * [= expr] ;` rules before reading the next token).  Initializers lexed
+ * before the declaration reduced are corrected by scope_fix().  At block
+ * exit the binding is popped (at the next yylex, by which point any
+ * last-statement decl in the block has already reduced); a for-init's at
+ * the end of its statement (scope_end_for).  Scalars of one type in blocks
+ * that follow each other keep sharing a name, and so a slot. */
+enum { NRename = 1024 };
 struct {
 	char canon[NString];   /* source name */
-	char mangled[NString]; /* unique replacement, e.g. t$3 */
-	int depth;             /* brace_depth at the colliding decl */
+	char mangled[NString]; /* name in the symbol table: canon, or t$3 */
+	int depth;             /* brace_depth at the declaration */
 } renamestk[NRename];
 int renamestksp = 0;
+int scope_for = 0;       /* declaring a for-init variable: a scope of its own */
+char scope_from[NString], scope_to[NString]; /* last declaration's rename, for scope_fix */
 int rename_serial = 0;   /* monotonic counter for unique mangled names */
 Symb expr(Node *), lval(Node *);
 static Node *bindlval(Node *);
@@ -731,6 +732,9 @@ varclr()
 	}
 }
 
+static int scope_isopen(char *mangled);
+static void scope_push(char *canon, char *mangled);
+
 void
 varadd(char *v, int glo, unsigned ctyp, int isarray)
 {
@@ -765,6 +769,8 @@ varadd(char *v, int glo, unsigned ctyp, int isarray)
 			varh[h].istentative = 0;
 			varh[h].fpid = -1;
 			varh[h].isvolatile = vol;
+			if (glo == 0 && !scope_isopen(v))
+				scope_push(v, v);
 			return;
 		}
 		if (strcmp(varh[h].v, v) == 0) {
@@ -779,19 +785,15 @@ varadd(char *v, int glo, unsigned ctyp, int isarray)
 			if (KIND(varh[h].ctyp) == FUN && KIND(ctyp) == FUN &&
 			    varh[h].ctyp == ctyp)
 				return;
-			/* Permit re-declaration of a same-typed local in a nested
-			 * block.  Stevie does this in distinct for-bodies:
+			/* Permit re-declaration of a same-typed local in a block
+			 * that FOLLOWS the first one's.  Stevie does this in
+			 * distinct for-bodies:
 			 *   for (...) { LPTR *pos; ... }
 			 *   for (...) { LPTR *pos; ... }
 			 * QBE accepts the duplicate alloc (it isn't strict-SSA on
 			 * input); the second decl effectively rebinds %name.
-			 * Different-typed re-declaration across sibling blocks
-			 * (e.g. MicroPython's `{const byte *t;}` then `{size_t
-			 * t;}`) is handled *before* reaching varadd, by
-			 * block_scope_decl() — it alpha-renames the new declarator
-			 * so the two bindings stay distinct.  By the time a
-			 * different-typed name reaches varadd unrenamed, it is a
-			 * genuine redefinition. */
+			 * Anything else was given another name by
+			 * block_scope_rename() before it got here. */
 			if (glo == 0 && varh[h].glo == 0 && !varh[h].isextern &&
 			    !varh[h].enumconst && varh[h].ctyp == ctyp) {
 				varh[h].isarray = isarray;
@@ -802,6 +804,62 @@ varadd(char *v, int glo, unsigned ctyp, int isarray)
 		h = (h+1) % NVar;
 	} while(h != h0);
 	die("too many variables");
+}
+
+char *rename_lookup(char *v);
+
+static int
+scope_isopen(char *mangled)
+{
+	int i;
+	for (i = renamestksp - 1; i >= 0; i--)
+		if (strcmp(renamestk[i].mangled, mangled) == 0)
+			return 1;
+	return 0;
+}
+
+static void
+scope_push(char *canon, char *mangled)
+{
+	if (renamestksp >= NRename)
+		die("too many local variables in scope");
+	strcpy(renamestk[renamestksp].canon, canon);
+	strcpy(renamestk[renamestksp].mangled, mangled);
+	renamestk[renamestksp].depth = brace_depth;
+	renamestksp++;
+}
+
+/* The parameter names of a block-scope prototype end with it. */
+static void
+scope_drop_params(Node *n)
+{
+	int i;
+	for (; n; n = n->r)
+		for (i = renamestksp - 1; i >= 0; i--)
+			if (strcmp(renamestk[i].mangled, n->u.v) == 0) {
+				renamestksp--;
+				memmove(&renamestk[i], &renamestk[i+1],
+					(renamestksp - i) * sizeof renamestk[0]);
+				break;
+			}
+}
+
+static void scope_end_for(char *mangled);  /* after the grammar: needs yylval */
+
+/* A declarator's initializer, and those after it in the same declaration,
+ * were lexed before it got its name: `int a = f(), b = a;`, `struct list
+ * head = { &head };`.  Give their uses of it the new name.  Member names
+ * are another namespace. */
+static void
+scope_fix(Node *n)
+{
+	if (!scope_from[0])
+		return;
+	for (; n; n = (n->op == '.' || n->op == 'D') ? 0 : n->r) {
+		if (n->op == 'V' && strcmp(n->u.v, scope_from) == 0)
+			strcpy(n->u.v, scope_to);
+		scope_fix(n->l);
+	}
 }
 
 /* Return the active mangled name for a source identifier, or NULL.  The
@@ -827,52 +885,63 @@ rename_pop_closed(void)
 		renamestksp--;
 }
 
-/* Inner-block scope hook for a local declaration.  If `node`'s name
- * collides with a still-live local of a *different* type, give the
- * declarator a unique mangled name, register a rename so subsequent uses
- * resolve to it, and return the mangled name; otherwise return the name
- * unchanged.  Mutates node->u.v in place so an initializer assignment
- * built from the same node targets the renamed slot. */
-/* Core renamer: operate on a name buffer `v` (NString-sized, mutated in
- * place when a rename fires) rather than a Node, so callers that hold only
- * a char* (e.g. the static-local path) can shadow too. */
+/* Scope hook for a local declaration, called before varadd.  Returns the
+ * name to use in the symbol table: the source name, or a unique one when
+ * that is taken by
+ *   - a file-scope binding (§6a: newlibc vfs_open has a local `fat_mount`
+ *     next to the function fat_mount());
+ *   - a local whose scope is still open, whatever its type;
+ *   - a local of an earlier block that cannot share its slot: another type,
+ *     an array (its size may differ), another prototype or qualifier.
+ * Operates on a name buffer (NString-sized, changed in place) so callers
+ * that hold only a char* (e.g. the static-local path) can use it too. */
 char *
 block_scope_rename(char *v, unsigned ctyp, int isarray)
 {
+	char canon[NString];
 	unsigned h0, h;
+	int i, hides, taken, vol;
 
+	/* `int *p` and `int a, p` have p stamped already, as if it were a use */
+	strcpy(scope_from, v);
+	strcpy(canon, v);
+	for (i = renamestksp - 1; i >= 0; i--)
+		if (strcmp(renamestk[i].mangled, v) == 0) {
+			strcpy(canon, renamestk[i].canon);
+			break;
+		}
+	strcpy(v, canon);
+	hides = 0;
+	for (i = renamestksp - 1; i >= 0; i--)
+		if (strcmp(renamestk[i].canon, canon) == 0) {
+			hides = scope_for || renamestk[i].depth < brace_depth;
+			strcpy(scope_from, renamestk[i].mangled);
+			break;
+		}
+	vol = g_decl_volatile || ISVOLATILE(ctyp);
+	ctyp &= ~QVOLATILE;
+	taken = 0;
 	h0 = hash(v);
 	h = h0;
 	do {
 		if (varh[h].v[0] == 0)
 			break;
 		if (strcmp(varh[h].v, v) == 0) {
-			/* Rename when the new local would collide with (a) a
-			 * same-named LOCAL of a different type (the original
-			 * §1k inner-block case), or (b) ANY global, extern,
-			 * function, or enum constant — C says a block-scope
-			 * declaration shadows the file-scope binding (§6a:
-			 * newlibc vfs_open has a local `fat_mount` next to the
-			 * file-scope function fat_mount()). */
-			if ((varh[h].glo == 0 && !varh[h].isextern &&
-			    !varh[h].enumconst &&
-			    (varh[h].ctyp != ctyp || varh[h].isarray != isarray))
-			    || varh[h].glo != 0 || varh[h].isextern
-			    || varh[h].enumconst) {
-				if (renamestksp >= NRename)
-					die("too many block-scoped renames");
-				sprintf(renamestk[renamestksp].mangled,
-					"%s$%d", v, ++rename_serial);
-				strcpy(renamestk[renamestksp].canon, v);
-				renamestk[renamestksp].depth = brace_depth;
-				strcpy(v, renamestk[renamestksp].mangled);
-				renamestksp++;
-				return v;
-			}
+			taken = hides || varh[h].glo != 0 || varh[h].isextern
+			    || varh[h].enumconst || varh[h].ctyp != ctyp
+			    || isarray || varh[h].isarray
+			    || varh[h].fpid >= 0 || g_td_fpid >= 0
+			    || varh[h].isvolatile != vol;
 			break;
 		}
 		h = (h+1) % NVar;
 	} while (h != h0);
+	if (taken)
+		sprintf(v, "%.*s$%d", NString - 16, canon, ++rename_serial);
+	scope_push(canon, v);
+	strcpy(scope_to, v);
+	if (strcmp(scope_from, scope_to) == 0)
+		scope_from[0] = 0;
 	return v;
 }
 
@@ -2251,7 +2320,7 @@ emit_static_local(char *name, unsigned sym_ctyp, int isarray, char *init_buf)
 	char mangled[NString];
 	char srcname[NString];
 	unsigned h0, h;
-	int n;
+	int i, n, serial;
 
 	if (cur_fn_name[0] == 0)
 		die("static local outside function context");
@@ -2263,6 +2332,15 @@ emit_static_local(char *name, unsigned sym_ctyp, int isarray, char *init_buf)
 		die("static-local mangled name too long");
 	if (nglo == NGlo)
 		die("too many globals");
+	/* ... and another block's static of that name is another object */
+	n = strlen(mangled);
+	for (i = 0, serial = 1; i < nglo; i++)
+		if (strcmp(gloname[i], mangled) == 0) {
+			if (n + 12 >= (int)sizeof mangled)
+				die("static-local mangled name too long");
+			sprintf(mangled + n, "_%d", ++serial);
+			i = -1;
+		}
 	ini[nglo] = alloc(strlen(init_buf) + 1);
 	strcpy(ini[nglo], init_buf);
 	strcpy(gloname[nglo], mangled);
@@ -7937,7 +8015,8 @@ emit_local_init(unsigned ctyp, Node *ident, Node *initexpr)
 
 	if (ctyp == NIL)
 		die("invalid void declaration");
-	v = ident->u.v;
+	v = block_scope_decl(ident, ctyp, 0);
+	scope_fix(initexpr);
 	s = SIZE(ctyp);
 	varadd(v, 0, ctyp, 0);
 	emit_local_alloc(v, ALLOC_T(), iralign(ctyp), s);
@@ -8054,6 +8133,7 @@ emit_local_decl_item(unsigned start, Node *n, Node *chain)
 		unsigned elem = g_td_arrayelem;
 		int total = SIZE(elem) * g_td_arraydim;
 		v = block_scope_decl(n, IDIR(elem), 1);
+		scope_fix(n);
 		varadd(v, 0, IDIR(elem), 1);
 		fprintf(of, "\t%%%s =%c alloc%d %d\n", v, ALLOC_T(), iralign(elem), total);
 		return chain;
@@ -8081,6 +8161,7 @@ emit_local_decl_item(unsigned start, Node *n, Node *chain)
 		int total = count * SIZE(e) * (aoa > 0 ? aoa : 1);
 		/* Inner-block shadow rename (see emit_local_multi_decl). */
 		v = block_scope_decl(n, IDIR(e), 1);
+		scope_fix(n);
 		varadd(v, 0, IDIR(e), 1);
 		fprintf(of, "\t%%%s =%c alloc%d %d\n", v, ALLOC_T(), iralign(e), total);
 		var_set_arraybytes(v, total);
@@ -8094,6 +8175,7 @@ emit_local_decl_item(unsigned start, Node *n, Node *chain)
 	 * outer local is alpha-renamed instead of dying "double
 	 * definition" in varadd (single-decl already does this). */
 	v = block_scope_decl(n, t, n->op == 'A' ? 1 : 0);
+	scope_fix(n);
 	varadd(v, 0, t, n->op == 'A' ? 1 : 0);
 	fprintf(of, "\t%%%s =%c alloc%d %d\n", v, ALLOC_T(), iralign(t), SIZE(t));
 	if ((KIND(t) == STRUCT_T || KIND(t) == UNION_T) && struct_has_bitfield(DREF(t)))
@@ -8119,6 +8201,7 @@ local_init_rest_item(unsigned base0, Node *n, Node *chain)
 	if (base0 == NIL)
 		die("invalid void declaration");
 	nv = block_scope_decl(n, base0, 0);
+	scope_fix(n);
 	varadd(nv, 0, base0, 0);
 	emit_local_alloc(nv, ALLOC_T(), iralign(base0), SIZE(base0));
 	return n->l ? multi_decl_chain_init(chain, nv, n->l) : chain;
@@ -8141,6 +8224,20 @@ emit_local_multi_decl_full(unsigned base, Node *list, int first_in_list)
 	for (n = list; n; n = n->r)
 		chain = emit_local_decl_item((first_in_list && n == list) ? base : base0, n, chain);
 	return chain;
+}
+
+/* A for-init declarator after the first. */
+static void
+forinit_alloc(Node *n)
+{
+	char *v;
+
+	scope_for = 1;
+	v = block_scope_decl(n, forinit_basetyp, 0);
+	scope_for = 0;
+	scope_fix(n);
+	varadd(v, 0, forinit_basetyp, 0);
+	fprintf(of, "\t%%%s =%c alloc%d %d\n", v, ALLOC_T(), iralign(forinit_basetyp), SIZE(forinit_basetyp));
 }
 
 /* Emit a multi-name local declaration: `type IDENT, ext_decllist;`.
@@ -8172,6 +8269,7 @@ emit_local_multi_decl(unsigned base, Node *firstnode, Node *rest)
 		unsigned elem = g_td_arrayelem;
 		int total = SIZE(elem) * g_td_arraydim;
 		v = block_scope_decl(firstnode, IDIR(elem), 1);
+		scope_fix(rest);
 		varadd(v, 0, IDIR(elem), 1);
 		fprintf(of, "\t%%%s =%c alloc%d %d\n", v, ALLOC_T(), iralign(elem), total);
 		goto rest_items;
@@ -8180,6 +8278,7 @@ emit_local_multi_decl(unsigned base, Node *firstnode, Node *rest)
 	 * multi-declarator local shadowing a global/different-typed outer
 	 * local is alpha-renamed rather than dying "double definition". */
 	v = block_scope_decl(firstnode, base, 0);
+	scope_fix(rest);
 	varadd(v, 0, base, 0);
 	fprintf(of, "\t%%%s =%c alloc%d %d\n", v, ALLOC_T(), iralign(base), s);
 	if ((KIND(base) == STRUCT_T || KIND(base) == UNION_T) && struct_has_bitfield(DREF(base)))
@@ -8717,7 +8816,7 @@ mkfor(Node *ini, Node *tst, Node *inc, Stmt *s)
 
 %type <u> type
 %type <s> stmt stmts asmstmt
-%type <n> expr exp0 pref post arg0 arg1 par0 par1 fptpar0 fptpar1 initlist inititem generic_list generic_assoc idlist kr_idlist kr_namelist kr_name sm_more_names ext_decllist ext_decl comma_expr comma_exp0 init_decllist init_decl gaggr gilist gitem gival forinit_var gfnptr_decllist gfnptr_decl
+%type <n> expr exp0 pref post arg0 arg1 par0 par1 fptpar0 fptpar1 initlist inititem generic_list generic_assoc idlist kr_idlist kr_namelist kr_name sm_more_names ext_decllist ext_decl comma_expr comma_exp0 init_decllist init_decl gaggr gilist gitem gival forinit_var gfnptr_decllist gfnptr_decl forinit_ptr forinit_more
 %type <n> asmoutputs asmoutputlist asmoutput asminputs asminputlist asminput asmclobbers asmclobberlist
 %token <u> TNAME
 
@@ -10140,6 +10239,7 @@ dcls:
 	if ($2 == NIL)
 		die("invalid void declaration");
 	v = block_scope_decl($3, $2, 0);
+	scope_fix($5);
 	s = SIZE($2);
 	varadd(v, 0, $2, 0);
 	/* fn-ptr typedef variable with initializer (`F fp = somefunc;`):
@@ -10165,6 +10265,7 @@ dcls:
 	if ($2 == NIL)
 		die("invalid void declaration");
 	v = block_scope_decl($3, $2, 0);
+	scope_fix($6);
 	s = SIZE($2);
 	varadd(v, 0, $2, 0);
 	fprintf(of, "\t%%%s =%c alloc%d %d\n", v, ALLOC_T(), iralign($2), s);
@@ -10218,6 +10319,7 @@ dcls:
 	Node *n, *ch;
 	unsigned base0 = decl_base0($2);
 	emit_local_init($2, $3, $5);
+	scope_fix($7);
 	for (n = $7; n; n = n->r) {
 		ch = local_init_rest_item(base0, n, 0);
 		if (ch)
@@ -10235,6 +10337,7 @@ dcls:
 	/* Local ANSI prototype with typed args. */
 	varadd($3->u.v, 1, FUNC($2), 0);
 	fnproto_record($3->u.v, $5, $2);
+	scope_drop_params($5);
 }
     | dcls ALIGNAS '(' NUM ')' type IDENT ';'
 {
@@ -10245,7 +10348,7 @@ dcls:
 
 	if ($6 == NIL)
 		die("invalid void declaration");
-	v = $7->u.v;
+	v = block_scope_decl($7, $6, 0);
 	s = SIZE($6);
 	align = $4->u.n;
 
@@ -10267,7 +10370,7 @@ dcls:
 
 	if ($6 == NIL)
 		die("invalid void declaration");
-	v = $7->u.v;
+	v = block_scope_decl($7, $6, 0);
 	s = SIZE($6);
 
 	/* Calculate alignment from type */
@@ -10401,6 +10504,7 @@ dcls:
 	/* Local extern ANSI prototype:  extern int g(int); */
 	varadd($4->u.v, 1, FUNC($3), 0);
 	fnproto_record($4->u.v, $6, $3);
+	scope_drop_params($6);
 }
     | dcls EXTERN type ext_decllist ';'
 {
@@ -10671,8 +10775,8 @@ dcls:
 	unsigned fptr_type;
 
 	/* void-returning function pointer (`void (*fp)(...)`) is legal. */
-	v = $5->u.v;
 	fptr_type = IDIR(FUNC($2));  /* Pointer to function returning type */
+	v = block_scope_decl($5, fptr_type, 0);
 	varadd(v, 0, fptr_type, 0);  /* Not an array */
 	varsetfpid(v, fpproto_alloc($2, $8));  /* args + float ret (§2q/§5b) */
 	fprintf(of, "\t%%%s =%c alloc4 %d\n", v, CODEPTR_T(), CODEPTR_SZ());
@@ -10686,11 +10790,12 @@ dcls:
 	Node *init_node;
 
 	/* void-returning function pointer is legal. */
-	v = $5->u.v;
 	fptr_type = IDIR(FUNC($2));
+	v = block_scope_decl($5, fptr_type, 0);
 	varadd(v, 0, fptr_type, 0);
 	varsetfpid(v, fpproto_alloc($2, $8));  /* args + float ret (§2q/§5b) */
 	fprintf(of, "\t%%%s =%c alloc4 %d\n", v, CODEPTR_T(), CODEPTR_SZ());
+	scope_fix($11);
 	init_node = mknode('=', $5, $11);
 	expr(init_node);
 }
@@ -10705,8 +10810,8 @@ dcls:
 	Node *first;
 
 	/* void-returning function pointer is legal. */
-	v = $5->u.v;
 	fptr_type = IDIR(FUNC($2));
+	v = block_scope_decl($5, fptr_type, 0);
 	varadd(v, 0, fptr_type, 0);
 	fprintf(of, "\t%%%s =%c alloc4 %d\n", v, CODEPTR_T(), CODEPTR_SZ());
 	(void)first;
@@ -10977,6 +11082,7 @@ stmt: ';'                            { $$ = 0; }
         if ($1 == NIL)
             die("invalid void declaration");
         v = block_scope_decl($2, $1, 0);
+        scope_fix($4);
         s = SIZE($1);
         varadd(v, 0, $1, 0);
         emit_local_alloc(v, ALLOC_T(), iralign($1), s);
@@ -10995,6 +11101,7 @@ stmt: ';'                            { $$ = 0; }
         if ($1 == NIL)
             die("invalid void declaration");
         v = block_scope_decl($2, $1, 0);
+        scope_fix($5);
         s = SIZE($1);
         varadd(v, 0, $1, 0);
         fprintf(of, "\t%%%s =%c alloc%d %d\n", v, ALLOC_T(), iralign($1), s);
@@ -11170,6 +11277,8 @@ stmt: ';'                            { $$ = 0; }
         if ($1 == NIL)
             die("invalid void declaration");
         v = block_scope_decl($2, $1, 0);
+        scope_fix($4);
+        scope_fix($6);
         varadd(v, 0, $1, 0);
         emit_local_alloc(v, ALLOC_T(), iralign($1), SIZE($1));
         chain = mknode('=', $2, $4);
@@ -11182,8 +11291,8 @@ stmt: ';'                            { $$ = 0; }
         char *v;
         unsigned fptr_type;
         /* void-returning function pointer is legal. */
-        v = $4->u.v;
         fptr_type = IDIR(FUNC($1));
+        v = block_scope_decl($4, fptr_type, 0);
         varadd(v, 0, fptr_type, 0);
         fprintf(of, "\t%%%s =%c alloc4 %d\n", v, CODEPTR_T(), CODEPTR_SZ());
         $$ = 0;
@@ -11195,10 +11304,11 @@ stmt: ';'                            { $$ = 0; }
         unsigned fptr_type;
         Node *init_node;
         /* void-returning function pointer is legal. */
-        v = $4->u.v;
         fptr_type = IDIR(FUNC($1));
+        v = block_scope_decl($4, fptr_type, 0);
         varadd(v, 0, fptr_type, 0);
         fprintf(of, "\t%%%s =%c alloc4 %d\n", v, CODEPTR_T(), CODEPTR_SZ());
+        scope_fix($10);
         init_node = mknode('=', $4, $10);
         $$ = mkstmt(Expr, init_node, 0, 0);
     }
@@ -11322,6 +11432,7 @@ stmt: ';'                            { $$ = 0; }
         /* statement-scope ANSI prototype:  char *homedir(void); */
         varadd($2->u.v, 1, FUNC($1), 0);
         fnproto_record($2->u.v, $4, $1);
+        scope_drop_params($4);
         $$ = 0;
     }
     | STATIC_ASSERT '(' expr ',' STR ')' ';' {
@@ -11350,45 +11461,37 @@ stmt: ';'                            { $$ = 0; }
         Node *init_expr;
         init_expr = mknode('=', $3, $4);
         $$ = mkfor(init_expr, $6, $8, $10);
+        scope_end_for($3->u.v);
     }
-    | FOR '(' forinit_var expr ',' '*' IDENT '=' expr ';' comma_exp0 ';' comma_exp0 ')' stmt
+    | FOR '(' forinit_var expr ',' forinit_ptr expr ';' comma_exp0 ';' comma_exp0 ')' stmt
                                      {
         /* Two-pointer-declarator C99 for-init: the symmetric
          * `for (T *a = e1, *b = e2; ...)` form.  The first star is
          * folded into the base type, so both vars share forinit_basetyp.
          * Inits run left-to-right via a comma node.  Covers the
          * MicroPython spelling in py objstr.c and py qstr.c. */
-        int s;
-        Node *i2, *ini;
-        s = SIZE(forinit_basetyp);
-        varadd($7->u.v, 0, forinit_basetyp, 0);
-        fprintf(of, "\t%%%s =%c alloc%d %d\n", $7->u.v, ALLOC_T(), iralign(forinit_basetyp), s);
-        i2 = mknode('=', $7, $9);
-        ini = mknode(',', mknode('=', $3, $4), i2);
-        $$ = mkfor(ini, $11, $13, $15);
+        Node *ini;
+        ini = mknode(',', mknode('=', $3, $4), mknode('=', $6, $7));
+        $$ = mkfor(ini, $9, $11, $13);
+        scope_end_for($3->u.v);
     }
-    | FOR '(' forinit_var expr ',' init_decllist ';' comma_exp0 ';' comma_exp0 ')' stmt
+    | FOR '(' forinit_var expr ',' forinit_more comma_exp0 ';' comma_exp0 ')' stmt
                                      {
         /* Multi-scalar-declarator C99 for-init sharing one base type:
          *   for (size_t block = 0, len = 0, len_free = 0; !finish;)
-         * in py gc.c.  Allocate each declarator now (like every local);
-         * chain the initializers into one comma-expression that mkfor
+         * in py gc.c.  forinit_more allocates the declarators; chain the initializers into one comma-expression that mkfor
          * runs at loop entry.  Distinguished from the two-pointer form
          * by the token after the comma (IDENT here vs a star there). */
-        int s;
         Node *ini, *id, *n;
-        s = SIZE(forinit_basetyp);
         ini = mknode('=', $3, $4);
-        for (n = $6; n; n = n->r) {
-            varadd(n->u.v, 0, forinit_basetyp, 0);
-            fprintf(of, "\t%%%s =%c alloc%d %d\n", n->u.v, ALLOC_T(), iralign(forinit_basetyp), s);
+        for (n = $6; n; n = n->r)
             if (n->l) {
                 id = mknode('V', 0, 0);
                 strcpy(id->u.v, n->u.v);
                 ini = mknode(',', ini, mknode('=', id, n->l));
             }
-        }
-        $$ = mkfor(ini, $8, $10, $12);
+        $$ = mkfor(ini, $7, $9, $11);
+        scope_end_for($3->u.v);
     }
     | SWITCH '(' expr ')' stmt       { $$ = mkstmt(Switch, $3, $5, 0); }
     | CASE pref ':' stmt             { Stmt *s = mkstmt(Case, 0, $4, 0); s->val = const_eval($2); $$ = s; }
@@ -11421,11 +11524,31 @@ forinit_var: type IDENT '='
     if ($1 == NIL)
         die("invalid void declaration");
     forinit_basetyp = $1;
+    scope_for = 1;
     v = block_scope_decl($2, $1, 0);
+    scope_for = 0;
     s = SIZE($1);
     varadd(v, 0, $1, 0);
     emit_local_alloc(v, ALLOC_T(), iralign($1), s);
     $$ = $2;
+}
+    ;
+
+forinit_ptr: '*' IDENT '='
+{
+    /* The second declarator of the two-pointer form; its own reduction for
+     * the same reason as forinit_var. */
+    forinit_alloc($2);
+    $$ = $2;
+}
+    ;
+
+forinit_more: init_decllist ';'
+{
+    Node *n;
+    for (n = $1; n; n = n->r)
+        forinit_alloc(n);
+    $$ = $1;
 }
     ;
 
@@ -11963,6 +12086,34 @@ arg1: expr          { $$ = mknode(0, $1, 0); }
     ;
 
 %%
+
+/* The end of a for statement whose init declared `mangled`: its scope goes,
+ * with everything declared after it.  The parser may have read one token
+ * past the statement; if that is an identifier, resolve it again. */
+static void
+scope_end_for(char *mangled)
+{
+	char canon[NString], *m;
+	int i, top;
+
+	canon[0] = 0;
+	top = renamestksp;
+	if (prevtok == IDENT)
+		for (i = top - 1; i >= 0; i--)
+			if (strcmp(renamestk[i].mangled, yylval.n->u.v) == 0) {
+				strcpy(canon, renamestk[i].canon);
+				break;
+			}
+	for (i = top - 1; i >= 0; i--)
+		if (strcmp(renamestk[i].mangled, mangled) == 0) {
+			renamestksp = i;
+			break;
+		}
+	if (canon[0]) {
+		m = rename_lookup(canon);
+		strcpy(yylval.n->u.v, m ? m : canon);
+	}
+}
 
 /* Public lexer entry: tracks the previously returned token so the
  * identifier directly after struct/union/enum can be resolved in the
