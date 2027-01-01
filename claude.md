@@ -54,7 +54,7 @@ Compile **`~/projects/newlibc`** — a much-progressed Victor 9000 C library + d
 
 ```sh
 make check                      # QBE SSA tests
-tools/test-dos.sh -j 4          # the 592-entry per-model runtime gate (DOSBox)
+tools/test-dos.sh -j 4          # the 597-entry per-model runtime gate (DOSBox)
 tools/build-example.sh --model=<tiny|small|medium|compact|large|huge> <file.c>
 tools/build-stevie.sh --exe     # stevie editor
 tools/build-micropython.sh --model=compact   # the MP regression corpus

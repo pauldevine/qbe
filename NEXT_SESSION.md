@@ -1,6 +1,7 @@
 # Next session — RECOMMENDED ORDER (set 2026-12-31 after §9h)
 
-Steps 1–3 are DONE (§9i, below).  **Resume at step 4.**  The C-Kermit campaign
+Steps 1–3 are DONE (§9i, below).  Step 4 is under way:
+**resume at 4b** (item 4b in the C-Kermit section).  The C-Kermit campaign
 that follows this section is still valid: items 0–3 are done and item 4 (libc
 fill) is step 4 here.  References to "the review" are to `COMPILER_REVIEW.md`
 (untracked, reviewed at `14bd5f3`).
@@ -25,7 +26,7 @@ A 64-bit `long long`, a real `double`, a unified `qcc` driver, splitting
 `emit.c`, and `const` diagnostics are all valid points in the review, but no
 current program needs them.  Take one up when a consumer does.
 
-**Figures:** test-dos 592, MicroPython compact body 422,544, grammar conflicts
+**Figures:** test-dos 597, MicroPython compact body 422,544, grammar conflicts
 115 s/r.  Those in the C-Kermit section below are from September.
 
 ---
@@ -214,16 +215,19 @@ From `build/ckermit-triage/undefined.txt` (84 symbols, Watcom headers).
 Already provided by the libstub-free runtime: printf family + far bridges,
 str/mem, malloc/free, fopen/fread/fputs/fseek/fgetc, open/read/write/close,
 unlink/rename/stat, isatty, setjmp, _qbe_div32*, tolower/toupper.
-- **4a. Replace stubs with real code** — `dos_libc.c` copies libstub's
-  STUBS: `atoi` returns 0, `getenv` returns NULL, `signal` NULL.  C-Kermit
-  parses numbers and reads `TERM`.  Real versions change the
-  `dos_libc_probe` libstub-equivalence story — decide whether real
-  impls replace the stubs or live in a C-Kermit-specific TU.
+- **4a. Real `atoi`, `atol`, `getenv`, `signal`, `raise` — DONE
+  (2026-12-31)**, in the shared `dos_libc.c`; gate `stdlib_probe`, five models.
+  They left the libstub comparison in `dos_libc_probe`.  `signal` behaves as
+  Watcom's: a handler fires once and must re-arm itself, SIGINT hooks INT 23h,
+  and a handler may `longjmp` out.  `minic/include/signal.h` now has Watcom's
+  numbers, so one `signal` serves both header sets.  `getenv` ignores case; in
+  near-data models the next call overwrites the value.  Setting a variable
+  (`putenv`) is part of 4b and needs a list that `getenv` looks at first.
 - **4b. Missing:** directory (`opendir`/`readdir`/`closedir` over INT 21h
   4Eh/4Fh, `getcwd`, `chdir`, `mkdir`, `rmdir`); time (`time`, `localtime`,
   `gmtime`, `ctime`, `asctime`, `tzset`, `utime` over INT 21h 2Ah/2Ch/57h);
   misc (`umask`, `dup2`, `perror`, `putenv`, `setbuf`, `fdopen`, `memchr`,
-  `atexit`, `_exit`, `atol`); `execl`/`execvp` may stub.
+  `atexit`, `_exit`); `execl`/`execvp` may stub.
 - Each new function gets a probe (DOS-hosted, golden) before C-Kermit relies
   on it.  Far-data: remember the far_stdlib bridge names (`_far_X`) for any
   function minic mangles.

@@ -235,6 +235,12 @@ RUNTIME_TESTS=(
 	"minic/dos/examples/ptrint_probe.c:minic/dos/tests/ptrint_probe.golden.txt:compact"
 	"minic/dos/examples/ptrint_probe.c:minic/dos/tests/ptrint_probe.golden.txt:large"
 	"minic/dos/examples/ptrint_probe.c:minic/dos/tests/ptrint_probe.golden.txt:huge"
+	# atoi, atol, getenv, signal and raise are real in dos_libc.c.
+	"minic/dos/examples/stdlib_probe.c:minic/dos/tests/stdlib_probe.golden.txt:small"
+	"minic/dos/examples/stdlib_probe.c:minic/dos/tests/stdlib_probe.golden.txt:medium"
+	"minic/dos/examples/stdlib_probe.c:minic/dos/tests/stdlib_probe.golden.txt:compact"
+	"minic/dos/examples/stdlib_probe.c:minic/dos/tests/stdlib_probe.golden.txt:large"
+	"minic/dos/examples/stdlib_probe.c:minic/dos/tests/stdlib_probe.golden.txt:huge"
 	# GVN took a long that is 1 or 0 by a branch for the branch's 16-bit
 	# condition (copy.c, phicopyref): its high half was garbage, `return s`
 	# included.  Found by rustc_codegen_qbe (f64 as f32, inlined).
@@ -3367,10 +3373,8 @@ done
 # §7r (Phase-6 libstub retirement, the stevie libc surface): the wider
 # str/ctype/stdlib fill a normal minic program (stevie) needs beyond §7q's
 # printf/malloc — strncmp/strchr/strrchr/strcat/strncpy, the ctype family,
-# and atoi/getenv/system/signal/exit.  dos_libc.c implements the real ones and
-# matches libstub's stubs (atoi->0, getenv->NULL, system->0, signal->NULL) so
-# the libstub-free build stays behavior-identical to the interactively-verified
-# libstub stevie.  Same 4-way gate as the printf probe: small + medium ×
+# and system/exit.  dos_libc.c implements the real ones and matches libstub's
+# system stub.  atoi/getenv/signal are real only there: see stdlib_probe.  Same 4-way gate as the printf probe: small + medium ×
 # {libstub anchor (libstub's own str/ctype/atoi/...), libstub-free (dos_libc.c
 # fill)}, all diffing ONE golden — bug-loud: a wrong range, a non-matching
 # stub, or a missing libc symbol (fails the link) all diff the golden.  getc
