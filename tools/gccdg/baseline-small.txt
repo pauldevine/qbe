@@ -151,7 +151,7 @@ fastmath_1	PASS
 field_merge_14	PASS
 field_merge_18	PASS
 field_merge_21	PASS
-field_merge_22	ABORT
+field_merge_22	PASS
 field_merge_23	PASS
 field_merge_24	PASS
 field_merge_26	PASS
@@ -258,7 +258,7 @@ pie_static_1	PASS
 pie_static_2	PASS
 postincr_1	PASS
 pr101062	PASS
-pr101223	ABORT
+pr101223	PASS
 pr101254	ABORT
 pr101403	BUILDFAIL
 pr101885	PASS
@@ -407,7 +407,7 @@ pr81020	PASS
 pr81588	PASS
 pr82703	ABORT
 pr82916	PASS
-pr83363	ABORT
+pr83363	PASS
 pr83364	PASS
 pr83393	ABORT
 pr84309	BUILDFAIL
@@ -730,7 +730,7 @@ torture__pr36373_8	PASS
 torture__pr36373_9	PASS
 torture__pr37731_1	PASS
 torture__pr37731_2	PASS
-torture__pr38405	ABORT
+torture__pr38405	PASS
 torture__pr39074	PASS
 torture__pr39132	PASS
 torture__pr39855	PASS
@@ -863,7 +863,7 @@ torture__pr70724	PASS
 torture__pr70780	PASS
 torture__pr71055	PASS
 torture__pr71062	PASS
-torture__pr71423	ABORT
+torture__pr71423	PASS
 torture__pr71452	PASS
 torture__pr71532	PASS
 torture__pr71598_1	PASS
@@ -910,7 +910,7 @@ torture__pr87147	PASS
 torture__pr87176	PASS
 torture__pr87177	PASS
 torture__pr87665	PASS
-torture__pr88621	HANG
+torture__pr88621	PASS
 torture__pr88792	PASS
 torture__pr88936_1	PASS
 torture__pr88936_2	PASS
@@ -933,7 +933,7 @@ torture__pr95172	PASS
 torture__pr96522	PASS
 torture__pr96760	PASS
 torture__pr97135	PASS
-torture__pr98117	HANG
+torture__pr98117	PASS
 torture__pr98640	ABORT
 torture__pr98773	PASS
 torture__pta_escape_1	PASS
