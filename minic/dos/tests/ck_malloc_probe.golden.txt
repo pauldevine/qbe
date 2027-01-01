@@ -1,0 +1,7 @@
+big     1
+small   11
+reuse   1
+full    111
+toobig  11
+joined  111
+guard   1

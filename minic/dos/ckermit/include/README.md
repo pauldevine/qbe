@@ -44,7 +44,7 @@ against these headers, and the shared files leave them out under `CK_LIBC`
 | `off_t`, `lseek` | `long` | shiminc `off_t` is `int`; `vfs_lseek` returns the low word |
 | `struct dirent` / `DIR` | Watcom layout, `DIR` = `struct dirent` | newlibc `libgloss/dirent.c`, a different struct |
 | `O_TEXT`, `O_BINARY` | 0x10, 0x20 (free bits in shiminc's scheme) | ignored by `vfs_open` |
-| `_fmode` | `extern int` in stdlib.h | none |
+| `_fmode` | `extern int` in stdlib.h | `libc/ck_main.c`; never read, files are always binary |
 | time (`struct tm`, `localtime`, ...) | declared | none |
 | `union REGS` | adds Watcom's `.w` view to `.x`/`.h` | same word layout as `dos_syscall*.asm` expects |
 

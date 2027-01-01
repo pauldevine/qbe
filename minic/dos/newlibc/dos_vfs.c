@@ -40,7 +40,16 @@
 #define NFDS 20			/* handles DOS gives a process */
 #define FD_EOF 1
 #define FD_ERR 2
+#ifdef CK_LIBC
+/* C-Kermit expects Watcom's library, where handles 0 to 2 start in text mode:
+ * a newline goes out as CR LF, and coming in CR is dropped and ^Z is the end.
+ * Every file it opens is binary (it sets _fmode).  dup2() copies the mode. */
+#define FD_TEXT 4
+#define TEXTFD(fd) ((fd) >= 0 && (fd) < NFDS && (dos_fdflags[fd] & FD_TEXT))
+unsigned char dos_fdflags[NFDS] = { FD_TEXT, FD_TEXT, FD_TEXT };
+#else
 unsigned char dos_fdflags[NFDS];
+#endif
 
 static void fd_mark(int fd, int flag)
 {
@@ -162,7 +171,7 @@ int vfs_close(int fd)
 	return 0;
 }
 
-ssize_t vfs_read(int fd, void *buf, size_t count)
+static ssize_t raw_read(int fd, void *buf, size_t count)
 {
 	union REGS r;
 
@@ -181,7 +190,7 @@ ssize_t vfs_read(int fd, void *buf, size_t count)
 }
 
 /* A full disk is not an error to DOS: it writes what fits. */
-ssize_t vfs_write(int fd, const void *buf, size_t count)
+static ssize_t raw_write(int fd, const void *buf, size_t count)
 {
 	union REGS r;
 
@@ -198,6 +207,60 @@ ssize_t vfs_write(int fd, const void *buf, size_t count)
 		fd_mark(fd, FD_ERR);
 	return (ssize_t)r.x.ax;		/* bytes actually written */
 }
+
+#ifdef CK_LIBC
+ssize_t vfs_read(int fd, void *buf, size_t count)
+{
+	char *p = (char *)buf;
+	ssize_t got, i, n;
+
+	if (!TEXTFD(fd) || count == 0)
+		return raw_read(fd, buf, count);
+	do {				/* again if there was only a CR */
+		got = raw_read(fd, buf, count);
+		if (got <= 0)
+			return got;
+		for (i = n = 0; i < got && p[i] != 0x1A; i++)
+			if (p[i] != '\r')
+				p[n++] = p[i];
+	} while (n == 0 && i == got);
+	if (n == 0)
+		fd_mark(fd, FD_EOF);
+	return n;
+}
+
+ssize_t vfs_write(int fd, const void *buf, size_t count)
+{
+	const char *p = (const char *)buf;
+	char out[128];
+	size_t done = 0, from;
+	int n;
+
+	if (!TEXTFD(fd))
+		return raw_write(fd, buf, count);
+	while (done < count) {
+		from = done;
+		for (n = 0; done < count && n < (int)sizeof(out) - 1; done++) {
+			if (p[done] == '\n')
+				out[n++] = '\r';
+			out[n++] = p[done];
+		}
+		if (raw_write(fd, out, n) != n)
+			return from ? (ssize_t)from : -EIO;
+	}
+	return (ssize_t)count;
+}
+#else
+ssize_t vfs_read(int fd, void *buf, size_t count)
+{
+	return raw_read(fd, buf, count);
+}
+
+ssize_t vfs_write(int fd, const void *buf, size_t count)
+{
+	return raw_write(fd, buf, count);
+}
+#endif
 
 off_t vfs_lseek(int fd, off_t offset, int whence)
 {

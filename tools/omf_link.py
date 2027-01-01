@@ -1288,6 +1288,18 @@ class Linker:
         frame_para = self._frame_para(m, mi, fix, tgt_out_idx, tgt_byte_in_out)
         frame_byte = frame_para * 16
 
+        # An offset `wrt` a group only means anything for a member of the
+        # group.  For anything else it would wrap to an unrelated address.
+        if fix.frame_method == 1 and not fix.self_relative and \
+                fix.location in (1, 5):
+            g = self.out_groups[m.groups[fix.frame_index].name]
+            if tgt_out_idx not in g.member_out_segs:
+                tm = fix.target_method & 0x3
+                what = m.externs[fix.target_index] if tm == 2 else \
+                    self.out_segs[tgt_out_idx].name
+                die('%s: %s is in segment %s, outside %s' % (
+                    m.name, what, self.out_segs[tgt_out_idx].name, g.name))
+
         # Site absolute byte address (where the fixup field lives)
         site_abs_byte = site_out.byte_base + mod_base_in_out + fix.where
 

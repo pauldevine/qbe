@@ -140,6 +140,7 @@ void *memmove(void *dest, const void *src, size_t n)
  * compare.  --gc-sections drops the whole chain (malloc → _sbrk → heap) from
  * any --no-libstub build that never calls malloc. */
 
+#if !defined(CK_LIBC) || !defined(FAR_DATA)	/* ck_malloc.c has a far heap */
 typedef long Align;		/* worst-case alignment for the payload */
 
 union header {
@@ -230,6 +231,10 @@ void free(void *ap)
 
 	freep = p;
 }
+#else
+void *malloc(size_t nbytes);
+void free(void *ap);
+#endif
 
 /* ===========================================================================
  * §7r (Phase-6 libstub retirement, stevie): the wider libc surface a normal

@@ -1,0 +1,5 @@
+asm read C's bytes: bad=0 head=600
+C read asm's bytes: bad=0 n=600 tail=600
+rec 1234
+rec -5
+others: bad=0 kept=99

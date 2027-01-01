@@ -305,28 +305,29 @@ unsigned forinit_basetyp = 0;  /* base type of the current C99 for-init declarat
  * pointer-to-volatile are not yet covered.  See [[minic-volatile]]. */
 int g_decl_volatile = 0;
 
-/* Inner-block scope via alpha-renaming.  minic has a single flat local
- * symbol table and emits function bodies lazily (uses are resolved by
- * name at emit time via varget), so a name reused across distinct blocks
- * with *different* types cannot share one symtab slot.  When a local
- * declaration collides with a still-live local of a different type, the
- * new declarator is given a unique mangled name (`name$N`) and a rename
- * binding `name -> name$N` is pushed; the lexer then stamps that mangled
- * name into every subsequent *use* of the source name (uses are lexed
- * after the colliding decl reduces — verified: miniyacc default-reduces
- * the `type IDENT [= expr] ;` rules before reading the next token).  On
- * block exit the binding is popped (at the next yylex, by which point any
- * last-statement decl in the block has already reduced).  Renaming only
- * fires on a different-type collision — same-type re-declaration still
- * folds in varadd (stevie's sibling for-bodies), and the files with no
- * such collision are byte-for-byte unchanged. */
-enum { NRename = 256 };
+/* Block scope via alpha-renaming.  minic has a single flat local symbol
+ * table and emits function bodies lazily (uses are resolved by name at emit
+ * time via varget), so two variables that are both alive, or differ in
+ * type, cannot share a name there.  renamestk[] holds the locals whose
+ * scope is open, innermost last.  A declaration that would hide one of them
+ * (or any file-scope name) gets a unique name (`name$N`), and the lexer
+ * stamps it into every later *use* of the source name (uses are lexed
+ * after the decl reduces: miniyacc default-reduces the `type IDENT
+ * [= expr] ;` rules before reading the next token).  Initializers lexed
+ * before the declaration reduced are corrected by scope_fix().  At block
+ * exit the binding is popped (at the next yylex, by which point any
+ * last-statement decl in the block has already reduced); a for-init's at
+ * the end of its statement (scope_end_for).  Scalars of one type in blocks
+ * that follow each other keep sharing a name, and so a slot. */
+enum { NRename = 1024 };
 struct {
 	char canon[NString];   /* source name */
-	char mangled[NString]; /* unique replacement, e.g. t$3 */
-	int depth;             /* brace_depth at the colliding decl */
+	char mangled[NString]; /* name in the symbol table: canon, or t$3 */
+	int depth;             /* brace_depth at the declaration */
 } renamestk[NRename];
 int renamestksp = 0;
+int scope_for = 0;       /* declaring a for-init variable: a scope of its own */
+char scope_from[NString], scope_to[NString]; /* last declaration's rename, for scope_fix */
 int rename_serial = 0;   /* monotonic counter for unique mangled names */
 Symb expr(Node *), lval(Node *);
 static Node *bindlval(Node *);
@@ -731,6 +732,9 @@ varclr()
 	}
 }
 
+static int scope_isopen(char *mangled);
+static void scope_push(char *canon, char *mangled);
+
 void
 varadd(char *v, int glo, unsigned ctyp, int isarray)
 {
@@ -765,6 +769,8 @@ varadd(char *v, int glo, unsigned ctyp, int isarray)
 			varh[h].istentative = 0;
 			varh[h].fpid = -1;
 			varh[h].isvolatile = vol;
+			if (glo == 0 && !scope_isopen(v))
+				scope_push(v, v);
 			return;
 		}
 		if (strcmp(varh[h].v, v) == 0) {
@@ -779,19 +785,15 @@ varadd(char *v, int glo, unsigned ctyp, int isarray)
 			if (KIND(varh[h].ctyp) == FUN && KIND(ctyp) == FUN &&
 			    varh[h].ctyp == ctyp)
 				return;
-			/* Permit re-declaration of a same-typed local in a nested
-			 * block.  Stevie does this in distinct for-bodies:
+			/* Permit re-declaration of a same-typed local in a block
+			 * that FOLLOWS the first one's.  Stevie does this in
+			 * distinct for-bodies:
 			 *   for (...) { LPTR *pos; ... }
 			 *   for (...) { LPTR *pos; ... }
 			 * QBE accepts the duplicate alloc (it isn't strict-SSA on
 			 * input); the second decl effectively rebinds %name.
-			 * Different-typed re-declaration across sibling blocks
-			 * (e.g. MicroPython's `{const byte *t;}` then `{size_t
-			 * t;}`) is handled *before* reaching varadd, by
-			 * block_scope_decl() — it alpha-renames the new declarator
-			 * so the two bindings stay distinct.  By the time a
-			 * different-typed name reaches varadd unrenamed, it is a
-			 * genuine redefinition. */
+			 * Anything else was given another name by
+			 * block_scope_rename() before it got here. */
 			if (glo == 0 && varh[h].glo == 0 && !varh[h].isextern &&
 			    !varh[h].enumconst && varh[h].ctyp == ctyp) {
 				varh[h].isarray = isarray;
@@ -802,6 +804,62 @@ varadd(char *v, int glo, unsigned ctyp, int isarray)
 		h = (h+1) % NVar;
 	} while(h != h0);
 	die("too many variables");
+}
+
+char *rename_lookup(char *v);
+
+static int
+scope_isopen(char *mangled)
+{
+	int i;
+	for (i = renamestksp - 1; i >= 0; i--)
+		if (strcmp(renamestk[i].mangled, mangled) == 0)
+			return 1;
+	return 0;
+}
+
+static void
+scope_push(char *canon, char *mangled)
+{
+	if (renamestksp >= NRename)
+		die("too many local variables in scope");
+	strcpy(renamestk[renamestksp].canon, canon);
+	strcpy(renamestk[renamestksp].mangled, mangled);
+	renamestk[renamestksp].depth = brace_depth;
+	renamestksp++;
+}
+
+/* The parameter names of a block-scope prototype end with it. */
+static void
+scope_drop_params(Node *n)
+{
+	int i;
+	for (; n; n = n->r)
+		for (i = renamestksp - 1; i >= 0; i--)
+			if (strcmp(renamestk[i].mangled, n->u.v) == 0) {
+				renamestksp--;
+				memmove(&renamestk[i], &renamestk[i+1],
+					(renamestksp - i) * sizeof renamestk[0]);
+				break;
+			}
+}
+
+static void scope_end_for(char *mangled);  /* after the grammar: needs yylval */
+
+/* A declarator's initializer, and those after it in the same declaration,
+ * were lexed before it got its name: `int a = f(), b = a;`, `struct list
+ * head = { &head };`.  Give their uses of it the new name.  Member names
+ * are another namespace. */
+static void
+scope_fix(Node *n)
+{
+	if (!scope_from[0])
+		return;
+	for (; n; n = (n->op == '.' || n->op == 'D') ? 0 : n->r) {
+		if (n->op == 'V' && strcmp(n->u.v, scope_from) == 0)
+			strcpy(n->u.v, scope_to);
+		scope_fix(n->l);
+	}
 }
 
 /* Return the active mangled name for a source identifier, or NULL.  The
@@ -827,52 +885,63 @@ rename_pop_closed(void)
 		renamestksp--;
 }
 
-/* Inner-block scope hook for a local declaration.  If `node`'s name
- * collides with a still-live local of a *different* type, give the
- * declarator a unique mangled name, register a rename so subsequent uses
- * resolve to it, and return the mangled name; otherwise return the name
- * unchanged.  Mutates node->u.v in place so an initializer assignment
- * built from the same node targets the renamed slot. */
-/* Core renamer: operate on a name buffer `v` (NString-sized, mutated in
- * place when a rename fires) rather than a Node, so callers that hold only
- * a char* (e.g. the static-local path) can shadow too. */
+/* Scope hook for a local declaration, called before varadd.  Returns the
+ * name to use in the symbol table: the source name, or a unique one when
+ * that is taken by
+ *   - a file-scope binding (§6a: newlibc vfs_open has a local `fat_mount`
+ *     next to the function fat_mount());
+ *   - a local whose scope is still open, whatever its type;
+ *   - a local of an earlier block that cannot share its slot: another type,
+ *     an array (its size may differ), another prototype or qualifier.
+ * Operates on a name buffer (NString-sized, changed in place) so callers
+ * that hold only a char* (e.g. the static-local path) can use it too. */
 char *
 block_scope_rename(char *v, unsigned ctyp, int isarray)
 {
+	char canon[NString];
 	unsigned h0, h;
+	int i, hides, taken, vol;
 
+	/* `int *p` and `int a, p` have p stamped already, as if it were a use */
+	strcpy(scope_from, v);
+	strcpy(canon, v);
+	for (i = renamestksp - 1; i >= 0; i--)
+		if (strcmp(renamestk[i].mangled, v) == 0) {
+			strcpy(canon, renamestk[i].canon);
+			break;
+		}
+	strcpy(v, canon);
+	hides = 0;
+	for (i = renamestksp - 1; i >= 0; i--)
+		if (strcmp(renamestk[i].canon, canon) == 0) {
+			hides = scope_for || renamestk[i].depth < brace_depth;
+			strcpy(scope_from, renamestk[i].mangled);
+			break;
+		}
+	vol = g_decl_volatile || ISVOLATILE(ctyp);
+	ctyp &= ~QVOLATILE;
+	taken = 0;
 	h0 = hash(v);
 	h = h0;
 	do {
 		if (varh[h].v[0] == 0)
 			break;
 		if (strcmp(varh[h].v, v) == 0) {
-			/* Rename when the new local would collide with (a) a
-			 * same-named LOCAL of a different type (the original
-			 * §1k inner-block case), or (b) ANY global, extern,
-			 * function, or enum constant — C says a block-scope
-			 * declaration shadows the file-scope binding (§6a:
-			 * newlibc vfs_open has a local `fat_mount` next to the
-			 * file-scope function fat_mount()). */
-			if ((varh[h].glo == 0 && !varh[h].isextern &&
-			    !varh[h].enumconst &&
-			    (varh[h].ctyp != ctyp || varh[h].isarray != isarray))
-			    || varh[h].glo != 0 || varh[h].isextern
-			    || varh[h].enumconst) {
-				if (renamestksp >= NRename)
-					die("too many block-scoped renames");
-				sprintf(renamestk[renamestksp].mangled,
-					"%s$%d", v, ++rename_serial);
-				strcpy(renamestk[renamestksp].canon, v);
-				renamestk[renamestksp].depth = brace_depth;
-				strcpy(v, renamestk[renamestksp].mangled);
-				renamestksp++;
-				return v;
-			}
+			taken = hides || varh[h].glo != 0 || varh[h].isextern
+			    || varh[h].enumconst || varh[h].ctyp != ctyp
+			    || isarray || varh[h].isarray
+			    || varh[h].fpid >= 0 || g_td_fpid >= 0
+			    || varh[h].isvolatile != vol;
 			break;
 		}
 		h = (h+1) % NVar;
 	} while (h != h0);
+	if (taken)
+		sprintf(v, "%.*s$%d", NString - 16, canon, ++rename_serial);
+	scope_push(canon, v);
+	strcpy(scope_to, v);
+	if (strcmp(scope_from, scope_to) == 0)
+		scope_from[0] = 0;
 	return v;
 }
 
@@ -1684,6 +1753,34 @@ varh_index(char *v)
 
 char glonear[NGlo];  /* -G: slot was accessed DS-relative, must stay in DGROUP */
 
+/* Objects declared `T __near name`: their storage stays in DGROUP whatever
+ * their size, so assembly code may reach them through DS.  Only the placement
+ * changes; C code reaches the object as its type says. */
+enum { NNearPin = 256 };
+static char nearpin[NNearPin][NString];
+static int nnearpin;
+
+static int
+near_pinned(char *v)
+{
+	int i;
+
+	for (i = 0; i < nnearpin; i++)
+		if (strcmp(nearpin[i], v) == 0)
+			return 1;
+	return 0;
+}
+
+static void
+near_pin(char *v)
+{
+	if (near_pinned(v))
+		return;
+	if (nnearpin == NNearPin)
+		die("too many __near objects");
+	strcpy(nearpin[nnearpin++], v);
+}
+
 /* -G: 1 when Symb `s` (a Glo/Ext object, NOT an address) qualifies for a
  * DGROUP-resident near access.  See NEAR_GLOBAL_MAX. */
 static int
@@ -2195,6 +2292,8 @@ maybe_mark_huge_global(int idx, char *symname, int total_bytes)
 	if (memmodel != MHuge) return 0;
 	if (total_bytes <= 65536) return 0;
 	if (symname == 0 || symname[0] == 0) return 0;
+	if (near_pinned(symname))
+		die("__near object does not fit in DGROUP");
 	n = snprintf(glosec[idx], sizeof glosec[idx], "_HUGE_%s", symname);
 	if (n < 0 || n >= (int)sizeof glosec[idx])
 		die("huge-section name too long");
@@ -2221,7 +2320,7 @@ emit_static_local(char *name, unsigned sym_ctyp, int isarray, char *init_buf)
 	char mangled[NString];
 	char srcname[NString];
 	unsigned h0, h;
-	int n;
+	int i, n, serial;
 
 	if (cur_fn_name[0] == 0)
 		die("static local outside function context");
@@ -2233,9 +2332,20 @@ emit_static_local(char *name, unsigned sym_ctyp, int isarray, char *init_buf)
 		die("static-local mangled name too long");
 	if (nglo == NGlo)
 		die("too many globals");
+	/* ... and another block's static of that name is another object */
+	n = strlen(mangled);
+	for (i = 0, serial = 1; i < nglo; i++)
+		if (strcmp(gloname[i], mangled) == 0) {
+			if (n + 12 >= (int)sizeof mangled)
+				die("static-local mangled name too long");
+			sprintf(mangled + n, "_%d", ++serial);
+			i = -1;
+		}
 	ini[nglo] = alloc(strlen(init_buf) + 1);
 	strcpy(ini[nglo], init_buf);
 	strcpy(gloname[nglo], mangled);
+	if (near_pinned(name))
+		near_pin(mangled);
 	glostatic[nglo] = 1;  /* function-local static: internal linkage (§6b) */
 	/* A static local shadows any file-scope binding of the same name: route
 	 * the SOURCE name through the block-scope renamer (§7d) so body uses
@@ -2262,7 +2372,9 @@ psymb(Symb s)
 {
 	switch (s.t) {
 	case Tmp:
-		fprintf(of, "%%t%d", s.u.n);
+		/* The dot keeps our temporaries apart from the program's own
+		 * names: a C variable may be called t0, but not t.0. */
+		fprintf(of, "%%t.%d", s.u.n);
 		break;
 	case Var:
 		fprintf(of, "%%%s", s.u.v);
@@ -2294,7 +2406,7 @@ symb_operand(Symb s, char *buf, size_t n)
 {
 	switch (s.t) {
 	case Tmp:
-		snprintf(buf, n, "%%t%d", s.u.n);
+		snprintf(buf, n, "%%t.%d", s.u.n);
 		break;
 	case Var:
 		snprintf(buf, n, "%%%s", s.u.v);
@@ -2362,7 +2474,7 @@ sext(Symb *s)
 		s->ctyp = LNG;
 		return;
 	}
-	fprintf(of, "\t%%t%d =l extsw ", tmp);
+	fprintf(of, "\t%%t.%d =l extsw ", tmp);
 	psymb(*s);
 	fprintf(of, "\n");
 	s->t = Tmp;
@@ -2377,7 +2489,7 @@ widen_int_to_long(Symb *s)
 		s->ctyp = LNG;
 		return;
 	}
-	fprintf(of, "\t%%t%d =l %s ", tmp, ISUNSIGNED(s->ctyp) ? "extuw" : "extsw");
+	fprintf(of, "\t%%t.%d =l %s ", tmp, ISUNSIGNED(s->ctyp) ? "extuw" : "extsw");
 	psymb(*s);
 	fprintf(of, "\n");
 	s->t = Tmp;
@@ -2392,7 +2504,7 @@ cleanchar(Symb *s)
 {
 	if (KIND(s->ctyp) != CHR || ISBOOL(s->ctyp))
 		return;
-	fprintf(of, "\t%%t%d =w %s ", tmp, ISUNSIGNED(s->ctyp) ? "extub" : "extsb");
+	fprintf(of, "\t%%t.%d =w %s ", tmp, ISUNSIGNED(s->ctyp) ? "extub" : "extsb");
 	psymb(*s);
 	fprintf(of, "\n");
 	s->t = Tmp;
@@ -2416,7 +2528,7 @@ tobool(Node *n, Symb s)
 			die("struct converted to _Bool");
 		if (KIND(s.ctyp) == CHR) {
 			/* an argument's high byte is not clean */
-			fprintf(of, "\t%%t%d =w extub ", tmp);
+			fprintf(of, "\t%%t.%d =w extub ", tmp);
 			psymb(s);
 			fprintf(of, "\n");
 			s.t = Tmp;
@@ -2424,7 +2536,7 @@ tobool(Node *n, Symb s)
 			s.ctyp = INT;
 		}
 		c = irtyp_ret(s.ctyp);
-		fprintf(of, "\t%%t%d =w cne%c ", tmp, c);
+		fprintf(of, "\t%%t.%d =w cne%c ", tmp, c);
 		psymb(s);
 		fprintf(of, ", %s\n", c == 's' ? "s_0" : "0");
 		s.t = Tmp;
@@ -2456,7 +2568,7 @@ prom(int op, Symb *l, Symb *r)
 
 		/* Convert integer to floating-point if needed */
 		if (!ISFLOAT(l->ctyp)) {
-			fprintf(of, "\t%%t%d =%c ", tmp, irtyp(target_type));
+			fprintf(of, "\t%%t.%d =%c ", tmp, irtyp(target_type));
 			fprintf(of, "%s ", itofop(*l));
 			psymb(*l);
 			fprintf(of, "\n");
@@ -2468,7 +2580,7 @@ prom(int op, Symb *l, Symb *r)
 			 * precision change (compare KIND, not the full ctyp, so the
 			 * far-data FAR bit on a float value doesn't force a bogus
 			 * float->float truncd). */
-			fprintf(of, "\t%%t%d =%c ", tmp, irtyp(target_type));
+			fprintf(of, "\t%%t.%d =%c ", tmp, irtyp(target_type));
 			if (KIND(target_type) == LNG)
 				fprintf(of, "exts ");  /* float to double */
 			else
@@ -2481,7 +2593,7 @@ prom(int op, Symb *l, Symb *r)
 		}
 
 		if (!ISFLOAT(r->ctyp)) {
-			fprintf(of, "\t%%t%d =%c ", tmp, irtyp(target_type));
+			fprintf(of, "\t%%t.%d =%c ", tmp, irtyp(target_type));
 			fprintf(of, "%s ", itofop(*r));
 			psymb(*r);
 			fprintf(of, "\n");
@@ -2492,7 +2604,7 @@ prom(int op, Symb *l, Symb *r)
 			/* Convert float to double or vice versa — only on a real
 			 * precision change (compare KIND, not the full ctyp; see the
 			 * matching note on the left operand above). */
-			fprintf(of, "\t%%t%d =%c ", tmp, irtyp(target_type));
+			fprintf(of, "\t%%t.%d =%c ", tmp, irtyp(target_type));
 			if (KIND(target_type) == LNG)
 				fprintf(of, "exts ");  /* float to double */
 			else
@@ -2511,13 +2623,13 @@ prom(int op, Symb *l, Symb *r)
 	 * Honor each operand's signedness: an unsigned char zero-extends (extub),
 	 * a signed char sign-extends (extsb) — see the int=char assignment note. */
 	if (strchr("ne<l", op) && KIND(l->ctyp) == CHR && KIND(r->ctyp) == CHR) {
-		fprintf(of, "\t%%t%d =w %s ", tmp, ISUNSIGNED(l->ctyp) ? "extub" : "extsb");
+		fprintf(of, "\t%%t.%d =w %s ", tmp, ISUNSIGNED(l->ctyp) ? "extub" : "extsb");
 		psymb(*l);
 		fprintf(of, "\n");
 		l->t = Tmp;
 		l->ctyp = INT;
 		l->u.n = tmp++;
-		fprintf(of, "\t%%t%d =w %s ", tmp, ISUNSIGNED(r->ctyp) ? "extub" : "extsb");
+		fprintf(of, "\t%%t.%d =w %s ", tmp, ISUNSIGNED(r->ctyp) ? "extub" : "extsb");
 		psymb(*r);
 		fprintf(of, "\n");
 		r->t = Tmp;
@@ -2534,13 +2646,13 @@ prom(int op, Symb *l, Symb *r)
 	 * as the comparison path above does, so a char temp whose high byte is
 	 * not normalised (a narrowing cast, a char-returning call) is safe. */
 	if (KIND(l->ctyp) == CHR && KIND(r->ctyp) == CHR) {
-		fprintf(of, "\t%%t%d =w %s ", tmp, ISUNSIGNED(l->ctyp) ? "extub" : "extsb");
+		fprintf(of, "\t%%t.%d =w %s ", tmp, ISUNSIGNED(l->ctyp) ? "extub" : "extsb");
 		psymb(*l);
 		fprintf(of, "\n");
 		l->t = Tmp;
 		l->ctyp = INT;
 		l->u.n = tmp++;
-		fprintf(of, "\t%%t%d =w %s ", tmp, ISUNSIGNED(r->ctyp) ? "extub" : "extsb");
+		fprintf(of, "\t%%t.%d =w %s ", tmp, ISUNSIGNED(r->ctyp) ? "extub" : "extsb");
 		psymb(*r);
 		fprintf(of, "\n");
 		r->t = Tmp;
@@ -2555,7 +2667,7 @@ prom(int op, Symb *l, Symb *r)
 	/* Promote char to int (zero-extend unsigned char, sign-extend signed) */
 	if (KIND(l->ctyp) == CHR && KIND(r->ctyp) != CHR) {
 		/* Extend char to int */
-		fprintf(of, "\t%%t%d =w %s ", tmp, ISUNSIGNED(l->ctyp) ? "extub" : "extsb");
+		fprintf(of, "\t%%t.%d =w %s ", tmp, ISUNSIGNED(l->ctyp) ? "extub" : "extsb");
 		psymb(*l);
 		fprintf(of, "\n");
 		l->t = Tmp;
@@ -2563,7 +2675,7 @@ prom(int op, Symb *l, Symb *r)
 		l->u.n = tmp++;
 	}
 	if (KIND(r->ctyp) == CHR && KIND(l->ctyp) != CHR) {
-		fprintf(of, "\t%%t%d =w %s ", tmp, ISUNSIGNED(r->ctyp) ? "extub" : "extsb");
+		fprintf(of, "\t%%t.%d =w %s ", tmp, ISUNSIGNED(r->ctyp) ? "extub" : "extsb");
 		psymb(*r);
 		fprintf(of, "\n");
 		r->t = Tmp;
@@ -2661,7 +2773,7 @@ Scale:
 			else
 				sext(r);
 		}
-		fprintf(of, "\t%%t%d =%c mul %d, ", tmp, pt, sz);
+		fprintf(of, "\t%%t.%d =%c mul %d, ", tmp, pt, sz);
 		psymb(*r);
 		fprintf(of, "\n");
 		r->u.n = tmp++;
@@ -2987,8 +3099,8 @@ emit_zero_aggr(const char *addr, int s)
 		if (off == 0)
 			fprintf(of, "\t%s 0, %s\n", sl, addr);
 		else {
-			fprintf(of, "\t%%t%d =%c add %s, %d\n", tmp, klass, addr, off);
-			fprintf(of, "\t%s 0, %%t%d\n", sl, tmp);
+			fprintf(of, "\t%%t.%d =%c add %s, %d\n", tmp, klass, addr, off);
+			fprintf(of, "\t%s 0, %%t.%d\n", sl, tmp);
 			tmp++;
 		}
 		off += 4;
@@ -2997,8 +3109,8 @@ emit_zero_aggr(const char *addr, int s)
 		if (off == 0)
 			fprintf(of, "\t%s 0, %s\n", sw, addr);
 		else {
-			fprintf(of, "\t%%t%d =%c add %s, %d\n", tmp, klass, addr, off);
-			fprintf(of, "\t%s 0, %%t%d\n", sw, tmp);
+			fprintf(of, "\t%%t.%d =%c add %s, %d\n", tmp, klass, addr, off);
+			fprintf(of, "\t%s 0, %%t.%d\n", sw, tmp);
 			tmp++;
 		}
 		off += 2;
@@ -3007,8 +3119,8 @@ emit_zero_aggr(const char *addr, int s)
 		if (off == 0)
 			fprintf(of, "\t%s 0, %s\n", sb, addr);
 		else {
-			fprintf(of, "\t%%t%d =%c add %s, %d\n", tmp, klass, addr, off);
-			fprintf(of, "\t%s 0, %%t%d\n", sb, tmp);
+			fprintf(of, "\t%%t.%d =%c add %s, %d\n", tmp, klass, addr, off);
+			fprintf(of, "\t%s 0, %%t.%d\n", sb, tmp);
 			tmp++;
 		}
 	}
@@ -3115,7 +3227,7 @@ static int
 alloc_sret_slot(unsigned aggr_ctyp)
 {
 	int slot = tmp++;
-	fprintf(of, "\t%%t%d =%c alloc%d %d\n", slot, ALLOC_T(),
+	fprintf(of, "\t%%t.%d =%c alloc%d %d\n", slot, ALLOC_T(),
 		iralign(aggr_ctyp), SIZE(aggr_ctyp));
 	return slot;
 }
@@ -3283,7 +3395,7 @@ coerce_arg(Symb s, unsigned ptyp)
 	 * decimal-exponent scaling of every MicroPython float literal was a
 	 * silent no-op (§4x). */
 	if (ISFLOAT(ptyp) && !ISFLOAT(s.ctyp)) {
-		fprintf(of, "\t%%t%d =%c %s ", tmp, irtyp_ret(ptyp),
+		fprintf(of, "\t%%t.%d =%c %s ", tmp, irtyp_ret(ptyp),
 		    itofop(s));
 		psymb(s);
 		fprintf(of, "\n");
@@ -3298,7 +3410,7 @@ coerce_arg(Symb s, unsigned ptyp)
 	 * (the §3z Ostosi-with-Kl-result path); dtosi would fail QBE's
 	 * typecheck (it wants a Kd operand, which never exists here). */
 	if (!ISFLOAT(ptyp) && ISFLOAT(s.ctyp)) {
-		fprintf(of, "\t%%t%d =%c %s ", tmp, irtyp_ret(ptyp),
+		fprintf(of, "\t%%t.%d =%c %s ", tmp, irtyp_ret(ptyp),
 		    ftoiop(ptyp));
 		psymb(s);
 		fprintf(of, "\n");
@@ -3321,7 +3433,7 @@ coerce_arg(Symb s, unsigned ptyp)
 			return s;
 		}
 		if (ISUNSIGNED(s.ctyp)) {
-			fprintf(of, "\t%%t%d =l extuw ", tmp);
+			fprintf(of, "\t%%t.%d =l extuw ", tmp);
 			psymb(s);
 			fprintf(of, "\n");
 			s.t = Tmp; s.ctyp = LNG | UNSIGNED; s.u.n = tmp++;
@@ -3337,7 +3449,7 @@ coerce_arg(Symb s, unsigned ptyp)
 			s.ctyp = rc;
 			return s;
 		}
-		fprintf(of, "\t%%t%d =w copy ", tmp);
+		fprintf(of, "\t%%t.%d =w copy ", tmp);
 		psymb(s);
 		fprintf(of, "\n");
 		s.t = Tmp; s.ctyp = rc; s.u.n = tmp++;
@@ -3397,7 +3509,7 @@ bind_param(char *name, Symb *s, int t)
 		src.t = Tmp; src.u.n = t; src.ctyp = s->ctyp | fbit;
 		emit_struct_copy(dst, src);
 	} else {
-		fprintf(of, "\tstore%c %%t%d, %%%s\n", irtyp(s->ctyp), t, name);
+		fprintf(of, "\tstore%c %%t.%d, %%%s\n", irtyp(s->ctyp), t, name);
 	}
 }
 
@@ -3482,7 +3594,7 @@ call(Node *n, Symb *sr)
 			if (sret) {
 				fprintf(of, "\tcall ");
 				psymb(fptr);
-				fprintf(of, "(%c %%t%d, ", DATAPTR_T(), sret_slot);
+				fprintf(of, "(%c %%t.%d, ", DATAPTR_T(), sret_slot);
 			} else if (sr->ctyp == NIL) {
 				/* Void function pointer - no return value */
 				fprintf(of, "\tcall ");
@@ -3549,7 +3661,7 @@ call(Node *n, Symb *sr)
 	if (sret) {
 		/* Hidden return pointer first; the returned pointer is
 		 * discarded since we already hold the slot address. */
-		fprintf(of, "\tcall $%s(%c %%t%d, ", cf, DATAPTR_T(), sret_slot);
+		fprintf(of, "\tcall $%s(%c %%t.%d, ", cf, DATAPTR_T(), sret_slot);
 	} else if (sr->ctyp == NIL) {
 		/* Void function - no return value */
 		fprintf(of, "\tcall $%s(", cf);
@@ -3630,7 +3742,7 @@ huge_ptr_binop(int op, Symb dst, Symb lhs, Symb rhs)
 	 * call signature (we emit `l <N>`), so they need no extension. */
 	if (soff.t == Tmp && irtyp(soff.ctyp) != 'l') {
 		const char *ext = ISUNSIGNED(soff.ctyp) ? "extuw" : "extsw";
-		fprintf(of, "\t%%t%d =l %s ", tmp, ext);
+		fprintf(of, "\t%%t.%d =l %s ", tmp, ext);
 		psymb(soff);
 		fprintf(of, "\n");
 		soff.t = Tmp;
@@ -3803,7 +3915,7 @@ emit_clit_aggr(const char *dst, int base_off, int sidx, Node *init)
 				a.t = Tmp;
 				a.u.n = tmp++;
 				a.ctyp = m->ctyp | (far ? FAR : 0);
-				fprintf(of, "\t%%t%d =%c add %s, %d\n",
+				fprintf(of, "\t%%t.%d =%c add %s, %d\n",
 					a.u.n, klass, dst, off);
 				bfstore(m, asgconv(item, val, m->ctyp), a);
 			} else
@@ -3829,10 +3941,10 @@ clit_store(const char *dst, int off, unsigned ctyp, Symb val, int far, char klas
 	 * (no in-tree consumer) keep the plain store, as before. */
 	const char *spfx = (far && tc != 's' && tc != 'd') ? "storef" : "store";
 	if (off > 0) {
-		fprintf(of, "\t%%t%d =%c add %s, %d\n", tmp, klass, dst, off);
+		fprintf(of, "\t%%t.%d =%c add %s, %d\n", tmp, klass, dst, off);
 		fprintf(of, "\t%s%c ", spfx, tc);
 		psymb(val);
-		fprintf(of, ", %%t%d\n", tmp);
+		fprintf(of, ", %%t.%d\n", tmp);
 		tmp++;
 	} else {
 		fprintf(of, "\t%s%c ", spfx, tc);
@@ -3885,7 +3997,7 @@ asgconv(Node *n, Symb s0, unsigned to)
 	/* Float/int conversions */
 	if (ISFLOAT(to) && !ISFLOAT(s0.ctyp)) {
 		/* Convert int to float/double */
-		fprintf(of, "\t%%t%d =%c ", tmp, irtyp(to));
+		fprintf(of, "\t%%t.%d =%c ", tmp, irtyp(to));
 		fprintf(of, "%s ", itofop(s0));
 		psymb(s0);
 		fprintf(of, "\n");
@@ -3895,7 +4007,7 @@ asgconv(Node *n, Symb s0, unsigned to)
 	} else if (!ISFLOAT(to) && ISFLOAT(s0.ctyp)) {
 		/* Convert float/double to int (opkls: a char/short target
 		 * converts at word width, `=h stosi` is not a QBE class) */
-		fprintf(of, "\t%%t%d =%c ", tmp, opkls(to));
+		fprintf(of, "\t%%t.%d =%c ", tmp, opkls(to));
 		fprintf(of, "%s ", ftoiop(to));
 		psymb(s0);
 		fprintf(of, "\n");
@@ -3909,7 +4021,7 @@ asgconv(Node *n, Symb s0, unsigned to)
 		 * not the full ctyp — under a far-data model the RHS value
 		 * carries an extra FAR bit, so `float = float` must NOT be
 		 * mistaken for a precision change and emit a bogus truncd. */
-		fprintf(of, "\t%%t%d =%c ", tmp, irtyp(to));
+		fprintf(of, "\t%%t.%d =%c ", tmp, irtyp(to));
 		if (KIND(to) == LNG)
 			fprintf(of, "exts ");  /* float to double */
 		else
@@ -3930,7 +4042,7 @@ asgconv(Node *n, Symb s0, unsigned to)
 		/* Implicit narrowing from long to int/short/char.
 		 * QBE requires the value width to match the store, so emit a
 		 * truncating copy.  Result type matches the LHS. */
-		fprintf(of, "\t%%t%d =w copy ", tmp);
+		fprintf(of, "\t%%t.%d =w copy ", tmp);
 		psymb(s0);
 		fprintf(of, "\n");
 		s0.t = Tmp;
@@ -3946,7 +4058,7 @@ asgconv(Node *n, Symb s0, unsigned to)
 		 * sign-extending its low byte would corrupt any value with
 		 * bit 7 set (e.g. a 0x8D table index → 0xFF8D).  Signed char
 		 * keeps extsb. */
-		fprintf(of, "\t%%t%d =w %s ", tmp, ISUNSIGNED(s0.ctyp) ? "extub" : "extsb");
+		fprintf(of, "\t%%t.%d =w %s ", tmp, ISUNSIGNED(s0.ctyp) ? "extub" : "extsb");
 		psymb(s0);
 		fprintf(of, "\n");
 		s0.t = Tmp;
@@ -4096,7 +4208,7 @@ bfstore(struct Member *m, Symb v, Symb a)
 	if (m->bitoffset > 0)
 		v = bfop(m, "shl", v, m->bitoffset);
 	old = bfop(m, "and", old, unit & ~(mask << m->bitoffset));
-	fprintf(of, "\t%%t%d =%c or ", tmp, opkls(m->ctyp));
+	fprintf(of, "\t%%t.%d =%c or ", tmp, opkls(m->ctyp));
 	psymb(old);
 	fprintf(of, ", ");
 	psymb(v);
@@ -4246,7 +4358,7 @@ expr(Node *n)
 			/* Trailer-true: predecessor of the merge for the true arm. */
 			fprintf(of, "@l%d\n", l+2);
 			if (prom0) {
-				fprintf(of, "\t%%t%d =w %s ", tmp,
+				fprintf(of, "\t%%t.%d =w %s ", tmp,
 					ISUNSIGNED(s0.ctyp) ? "extub" : "extsb");
 				psymb(s0);
 				fprintf(of, "\n");
@@ -4266,7 +4378,7 @@ expr(Node *n)
 			/* Trailer-false. */
 			fprintf(of, "@l%d\n", l+3);
 			if (prom1) {
-				fprintf(of, "\t%%t%d =w %s ", tmp,
+				fprintf(of, "\t%%t.%d =w %s ", tmp,
 					ISUNSIGNED(s1.ctyp) ? "extub" : "extsb");
 				psymb(s1);
 				fprintf(of, "\n");
@@ -4438,10 +4550,10 @@ expr(Node *n)
 						psymb(val);
 						fprintf(of, ", %%_clit%d\n", clitnum);
 					} else {
-						fprintf(of, "\t%%t%d =w add %%_clit%d, %d\n", tmp, clitnum, i * elems);
+						fprintf(of, "\t%%t.%d =w add %%_clit%d, %d\n", tmp, clitnum, i * elems);
 						fprintf(of, "\tstore%c ", irtyp(elemtyp));
 						psymb(val);
-						fprintf(of, ", %%t%d\n", tmp);
+						fprintf(of, ", %%t.%d\n", tmp);
 						tmp++;
 					}
 					init = init->r;
@@ -4556,7 +4668,7 @@ expr(Node *n)
 			if (sret) {
 				fprintf(of, "\tcall ");
 				psymb(fptr);
-				fprintf(of, "(%c %%t%d, ", DATAPTR_T(), sret_slot);
+				fprintf(of, "(%c %%t.%d, ", DATAPTR_T(), sret_slot);
 			} else if (sr.ctyp == NIL) {
 				/* Void-returning function pointer - no result. */
 				fprintf(of, "\tcall ");
@@ -4778,7 +4890,7 @@ expr(Node *n)
 		if (KIND(s0.ctyp) == CHR) {
 			/* Integer promotion: ~c is an INT (so ~(unsigned char)5 is
 			 * -6, not 250); extend per the operand's own signedness. */
-			fprintf(of, "\t%%t%d =w %s ", tmp, ISUNSIGNED(s0.ctyp) ? "extub" : "extsb");
+			fprintf(of, "\t%%t.%d =w %s ", tmp, ISUNSIGNED(s0.ctyp) ? "extub" : "extsb");
 			psymb(s0);
 			fprintf(of, "\n");
 			s0.t = Tmp;
@@ -5114,7 +5226,7 @@ expr(Node *n)
 		&& KIND(s0.ctyp) != LNG && KIND(s0.ctyp) != PTR) {
 			/* a shift's count does not widen what is shifted */
 			if (s1.t != Con) {
-				fprintf(of, "\t%%t%d =w copy ", tmp);
+				fprintf(of, "\t%%t.%d =w copy ", tmp);
 				psymb(s1);
 				fprintf(of, "\n");
 				s1.t = Tmp;
@@ -5180,7 +5292,7 @@ expr(Node *n)
 		&& KIND(s0.ctyp) == PTR && KIND(s1.ctyp) == PTR
 		&& KIND(DREF(s0.ctyp)) != FUN) {
 			int ct = tmp++;
-			fprintf(of, "\t%%t%d =l call $qbe_huge_cmp(l ", ct);
+			fprintf(of, "\t%%t.%d =l call $qbe_huge_cmp(l ", ct);
 			psymb(s0);
 			fprintf(of, ", l ");
 			psymb(s1);
@@ -5188,7 +5300,7 @@ expr(Node *n)
 			sr.ctyp = INT;
 			fprintf(of, "\t");
 			psymb(sr);
-			fprintf(of, " =%c %s %%t%d, 0\n", irtyp_ret(sr.ctyp),
+			fprintf(of, " =%c %s %%t.%d, 0\n", irtyp_ret(sr.ctyp),
 				o == '<' ? "csltl" : "cslel", ct);
 			break;
 		}
@@ -5213,7 +5325,7 @@ expr(Node *n)
 		&& KIND(s0.ctyp) == PTR && KIND(s1.ctyp) == PTR
 		&& KIND(DREF(s0.ctyp)) != FUN) {
 			int ct = tmp++;
-			fprintf(of, "\t%%t%d =l call $qbe_huge_cmp(l ", ct);
+			fprintf(of, "\t%%t.%d =l call $qbe_huge_cmp(l ", ct);
 			psymb(s0);
 			fprintf(of, ", l ");
 			psymb(s1);
@@ -5221,7 +5333,7 @@ expr(Node *n)
 			sr.ctyp = INT;
 			fprintf(of, "\t");
 			psymb(sr);
-			fprintf(of, " =%c %s %%t%d, 0\n", irtyp_ret(sr.ctyp),
+			fprintf(of, " =%c %s %%t.%d, 0\n", irtyp_ret(sr.ctyp),
 				o == 'e' ? "ceql" : "cnel", ct);
 			break;
 		}
@@ -5313,7 +5425,7 @@ expr(Node *n)
 	if (n->op == '-'
 	&&  KIND(s0.ctyp) == PTR
 	&&  KIND(s1.ctyp) == PTR) {
-		fprintf(of, "\t%%t%d =%c div ", tmp, irtyp(sr.ctyp));
+		fprintf(of, "\t%%t.%d =%c div ", tmp, irtyp(sr.ctyp));
 		psymb(sr);
 		fprintf(of, ", %d\n", SIZE(DREF(s0.ctyp)));
 		sr.u.n = tmp++;
@@ -5633,10 +5745,10 @@ genswitch(Symb val, Stmt *body, int brk, int cont)
 	/* Generate case comparisons */
 	for (i = 0; i < ncase; i++) {
 		if (cases[i]->t == Case) {
-			fprintf(of, "\t%%t%d =w ceqw ", tmp);
+			fprintf(of, "\t%%t.%d =w ceqw ", tmp);
 			psymb(val);
 			fprintf(of, ", %d\n", cases[i]->val);
-			fprintf(of, "\tjnz %%t%d, @l%d, @l%d\n", tmp++, caselbl[i], lbl);
+			fprintf(of, "\tjnz %%t.%d, @l%d, @l%d\n", tmp++, caselbl[i], lbl);
 			fprintf(of, "@l%d\n", lbl++);
 		}
 	}
@@ -5810,7 +5922,7 @@ stmt(Stmt *s, int b, int c)
 			if (!NEAR_DATA())
 				src.ctyp |= FAR;
 			emit_struct_copy(dst, src);
-			fprintf(of, "\tret %%t%d\n", dst.u.n);
+			fprintf(of, "\tret %%t.%d\n", dst.u.n);
 			return 1;
 		}
 		if (s->p1) {
@@ -5826,13 +5938,13 @@ stmt(Stmt *s, int b, int c)
 			if (ISBOOL(curfntyp)) {
 				x = tobool(s->p1, x);
 			} else if (ISFLOAT(curfntyp) && !ISFLOAT(x.ctyp)) {
-				fprintf(of, "\t%%t%d =%c ", tmp, irtyp(curfntyp));
+				fprintf(of, "\t%%t.%d =%c ", tmp, irtyp(curfntyp));
 				fprintf(of, "%s ", itofop(x));
 				psymb(x);
 				fprintf(of, "\n");
 				x.t = Tmp; x.ctyp = curfntyp; x.u.n = tmp++;
 			} else if (!ISFLOAT(curfntyp) && ISFLOAT(x.ctyp)) {
-				fprintf(of, "\t%%t%d =%c ", tmp, irtyp_ret(curfntyp));
+				fprintf(of, "\t%%t.%d =%c ", tmp, irtyp_ret(curfntyp));
 				fprintf(of, "%s ", ftoiop(curfntyp));
 				psymb(x);
 				fprintf(of, "\n");
@@ -5842,7 +5954,7 @@ stmt(Stmt *s, int b, int c)
 				/* Convert between float and double only on a real
 				 * precision change (compare KIND, not the full ctyp —
 				 * the far-data FAR bit must not force a bogus truncd). */
-				fprintf(of, "\t%%t%d =%c ", tmp, irtyp(curfntyp));
+				fprintf(of, "\t%%t.%d =%c ", tmp, irtyp(curfntyp));
 				fprintf(of, KIND(curfntyp) == LNG ? "exts " : "truncd ");
 				psymb(x);
 				fprintf(of, "\n");
@@ -5856,7 +5968,7 @@ stmt(Stmt *s, int b, int c)
 			           KIND(curfntyp) != FUN &&
 			           KIND(x.ctyp) == LNG && !ISFLOAT(x.ctyp)) {
 				/* Narrow a long value to an int/char return. */
-				fprintf(of, "\t%%t%d =w copy ", tmp);
+				fprintf(of, "\t%%t.%d =w copy ", tmp);
 				psymb(x);
 				fprintf(of, "\n");
 				x.t = Tmp;
@@ -7903,7 +8015,8 @@ emit_local_init(unsigned ctyp, Node *ident, Node *initexpr)
 
 	if (ctyp == NIL)
 		die("invalid void declaration");
-	v = ident->u.v;
+	v = block_scope_decl(ident, ctyp, 0);
+	scope_fix(initexpr);
 	s = SIZE(ctyp);
 	varadd(v, 0, ctyp, 0);
 	emit_local_alloc(v, ALLOC_T(), iralign(ctyp), s);
@@ -8020,6 +8133,7 @@ emit_local_decl_item(unsigned start, Node *n, Node *chain)
 		unsigned elem = g_td_arrayelem;
 		int total = SIZE(elem) * g_td_arraydim;
 		v = block_scope_decl(n, IDIR(elem), 1);
+		scope_fix(n);
 		varadd(v, 0, IDIR(elem), 1);
 		fprintf(of, "\t%%%s =%c alloc%d %d\n", v, ALLOC_T(), iralign(elem), total);
 		return chain;
@@ -8047,6 +8161,7 @@ emit_local_decl_item(unsigned start, Node *n, Node *chain)
 		int total = count * SIZE(e) * (aoa > 0 ? aoa : 1);
 		/* Inner-block shadow rename (see emit_local_multi_decl). */
 		v = block_scope_decl(n, IDIR(e), 1);
+		scope_fix(n);
 		varadd(v, 0, IDIR(e), 1);
 		fprintf(of, "\t%%%s =%c alloc%d %d\n", v, ALLOC_T(), iralign(e), total);
 		var_set_arraybytes(v, total);
@@ -8060,6 +8175,7 @@ emit_local_decl_item(unsigned start, Node *n, Node *chain)
 	 * outer local is alpha-renamed instead of dying "double
 	 * definition" in varadd (single-decl already does this). */
 	v = block_scope_decl(n, t, n->op == 'A' ? 1 : 0);
+	scope_fix(n);
 	varadd(v, 0, t, n->op == 'A' ? 1 : 0);
 	fprintf(of, "\t%%%s =%c alloc%d %d\n", v, ALLOC_T(), iralign(t), SIZE(t));
 	if ((KIND(t) == STRUCT_T || KIND(t) == UNION_T) && struct_has_bitfield(DREF(t)))
@@ -8085,6 +8201,7 @@ local_init_rest_item(unsigned base0, Node *n, Node *chain)
 	if (base0 == NIL)
 		die("invalid void declaration");
 	nv = block_scope_decl(n, base0, 0);
+	scope_fix(n);
 	varadd(nv, 0, base0, 0);
 	emit_local_alloc(nv, ALLOC_T(), iralign(base0), SIZE(base0));
 	return n->l ? multi_decl_chain_init(chain, nv, n->l) : chain;
@@ -8107,6 +8224,20 @@ emit_local_multi_decl_full(unsigned base, Node *list, int first_in_list)
 	for (n = list; n; n = n->r)
 		chain = emit_local_decl_item((first_in_list && n == list) ? base : base0, n, chain);
 	return chain;
+}
+
+/* A for-init declarator after the first. */
+static void
+forinit_alloc(Node *n)
+{
+	char *v;
+
+	scope_for = 1;
+	v = block_scope_decl(n, forinit_basetyp, 0);
+	scope_for = 0;
+	scope_fix(n);
+	varadd(v, 0, forinit_basetyp, 0);
+	fprintf(of, "\t%%%s =%c alloc%d %d\n", v, ALLOC_T(), iralign(forinit_basetyp), SIZE(forinit_basetyp));
 }
 
 /* Emit a multi-name local declaration: `type IDENT, ext_decllist;`.
@@ -8138,6 +8269,7 @@ emit_local_multi_decl(unsigned base, Node *firstnode, Node *rest)
 		unsigned elem = g_td_arrayelem;
 		int total = SIZE(elem) * g_td_arraydim;
 		v = block_scope_decl(firstnode, IDIR(elem), 1);
+		scope_fix(rest);
 		varadd(v, 0, IDIR(elem), 1);
 		fprintf(of, "\t%%%s =%c alloc%d %d\n", v, ALLOC_T(), iralign(elem), total);
 		goto rest_items;
@@ -8146,6 +8278,7 @@ emit_local_multi_decl(unsigned base, Node *firstnode, Node *rest)
 	 * multi-declarator local shadowing a global/different-typed outer
 	 * local is alpha-renamed rather than dying "double definition". */
 	v = block_scope_decl(firstnode, base, 0);
+	scope_fix(rest);
 	varadd(v, 0, base, 0);
 	fprintf(of, "\t%%%s =%c alloc%d %d\n", v, ALLOC_T(), iralign(base), s);
 	if ((KIND(base) == STRUCT_T || KIND(base) == UNION_T) && struct_has_bitfield(DREF(base)))
@@ -8546,7 +8679,7 @@ emit_knr_func(char *fname, Node *params)
 		for (;;) {
 			s = varget(n->u.v);
 			fprintf(of, "%c ", is_aggr(s->ctyp) ? DATAPTR_T() : irtyp_ret(s->ctyp));
-			fprintf(of, "%%t%d", tmp++);
+			fprintf(of, "%%t.%d", tmp++);
 			n = n->r;
 			if (n)
 				fprintf(of, ", ");
@@ -8593,7 +8726,7 @@ emit_knr_func_typed(char *fname, Node *params)
 	else
 		fprintf(of, "%s %c $%s(", fn_export_kw(), irtyp_ret(curfntyp), fname);
 	if (cur_fn_sret) {
-		fprintf(of, "%c %%t%d", DATAPTR_T(), tmp++);
+		fprintf(of, "%c %%t.%d", DATAPTR_T(), tmp++);
 		if (params)
 			fprintf(of, ", ");
 	}
@@ -8602,7 +8735,7 @@ emit_knr_func_typed(char *fname, Node *params)
 		for (;;) {
 			s = varget(n->u.v);
 			fprintf(of, "%c ", is_aggr(s->ctyp) ? DATAPTR_T() : irtyp_ret(s->ctyp));
-			fprintf(of, "%%t%d", tmp++);
+			fprintf(of, "%%t.%d", tmp++);
 			n = n->r;
 			if (n)
 				fprintf(of, ", ");
@@ -8613,7 +8746,7 @@ emit_knr_func_typed(char *fname, Node *params)
 	fprintf(of, "@l%d\n", lbl++);
 	if (cur_fn_sret) {
 		fprintf(of, "\t%%__sret =%c alloc4 %d\n", ALLOC_T(), DATAPTR_SZ());
-		fprintf(of, "\tstore%c %%t0, %%__sret\n", DATAPTR_T());
+		fprintf(of, "\tstore%c %%t.0, %%__sret\n", DATAPTR_T());
 	}
 	for (t = (cur_fn_sret ? 1 : 0), n = params; n; t++, n = n->r) {
 		s = varget(n->u.v);
@@ -8683,7 +8816,7 @@ mkfor(Node *ini, Node *tst, Node *inc, Stmt *s)
 
 %type <u> type
 %type <s> stmt stmts asmstmt
-%type <n> expr exp0 pref post arg0 arg1 par0 par1 fptpar0 fptpar1 initlist inititem generic_list generic_assoc idlist kr_idlist kr_namelist kr_name sm_more_names ext_decllist ext_decl comma_expr comma_exp0 init_decllist init_decl gaggr gilist gitem gival forinit_var gfnptr_decllist gfnptr_decl
+%type <n> expr exp0 pref post arg0 arg1 par0 par1 fptpar0 fptpar1 initlist inititem generic_list generic_assoc idlist kr_idlist kr_namelist kr_name sm_more_names ext_decllist ext_decl comma_expr comma_exp0 init_decllist init_decl gaggr gilist gitem gival forinit_var gfnptr_decllist gfnptr_decl forinit_ptr forinit_more
 %type <n> asmoutputs asmoutputlist asmoutput asminputs asminputlist asminput asmclobbers asmclobberlist
 %token <u> TNAME
 
@@ -9721,7 +9854,7 @@ ansi_func_proto: '(' init_ansi par0 ')'
 		fprintf(of, "%s %c $%s(", fn_export_kw(), irtyp_ret(curfntyp), parsed_ident);
 	if (cur_fn_sret) {
 		/* Hidden return pointer occupies %t0; real params follow. */
-		fprintf(of, "%c %%t%d", DATAPTR_T(), tmp++);
+		fprintf(of, "%c %%t.%d", DATAPTR_T(), tmp++);
 		if ($3)
 			fprintf(of, ", ");
 	}
@@ -9730,7 +9863,7 @@ ansi_func_proto: '(' init_ansi par0 ')'
 		for (;;) {
 			s = varget(n->u.v);
 			fprintf(of, "%c ", is_aggr(s->ctyp) ? DATAPTR_T() : irtyp_ret(s->ctyp));
-			fprintf(of, "%%t%d", tmp++);
+			fprintf(of, "%%t.%d", tmp++);
 			n = n->r;
 			if (n)
 				fprintf(of, ", ");
@@ -9743,7 +9876,7 @@ ansi_func_proto: '(' init_ansi par0 ')'
 		/* Spill the hidden pointer to a fixed-name slot so `ret` can
 		 * reload it from whichever basic block it lands in. */
 		fprintf(of, "\t%%__sret =%c alloc4 %d\n", ALLOC_T(), DATAPTR_SZ());
-		fprintf(of, "\tstore%c %%t0, %%__sret\n", DATAPTR_T());
+		fprintf(of, "\tstore%c %%t.0, %%__sret\n", DATAPTR_T());
 	}
 	for (t = (cur_fn_sret ? 1 : 0), n=$3; n; t++, n=n->r) {
 		s = varget(n->u.v);
@@ -9868,7 +10001,7 @@ prot_knr: IDENT '(' par0 ')'
 		for (;;) {
 			s = varget(n->u.v);
 			fprintf(of, "%c ", irtyp_ret(s->ctyp));
-			fprintf(of, "%%t%d", tmp++);
+			fprintf(of, "%%t.%d", tmp++);
 			n = n->r;
 			if (n)
 				fprintf(of, ", ");
@@ -9881,7 +10014,7 @@ prot_knr: IDENT '(' par0 ')'
 		s = varget(n->u.v);
 		m = SIZE(s->ctyp);
 		emit_local_alloc(n->u.v, ALLOC_T(), iralign(s->ctyp), m);
-		fprintf(of, "\tstore%c %%t%d", irtyp(s->ctyp), t);
+		fprintf(of, "\tstore%c %%t.%d", irtyp(s->ctyp), t);
 		fprintf(of, ", %%%s\n", n->u.v);
 	}
 }
@@ -10106,6 +10239,7 @@ dcls:
 	if ($2 == NIL)
 		die("invalid void declaration");
 	v = block_scope_decl($3, $2, 0);
+	scope_fix($5);
 	s = SIZE($2);
 	varadd(v, 0, $2, 0);
 	/* fn-ptr typedef variable with initializer (`F fp = somefunc;`):
@@ -10131,6 +10265,7 @@ dcls:
 	if ($2 == NIL)
 		die("invalid void declaration");
 	v = block_scope_decl($3, $2, 0);
+	scope_fix($6);
 	s = SIZE($2);
 	varadd(v, 0, $2, 0);
 	fprintf(of, "\t%%%s =%c alloc%d %d\n", v, ALLOC_T(), iralign($2), s);
@@ -10184,6 +10319,7 @@ dcls:
 	Node *n, *ch;
 	unsigned base0 = decl_base0($2);
 	emit_local_init($2, $3, $5);
+	scope_fix($7);
 	for (n = $7; n; n = n->r) {
 		ch = local_init_rest_item(base0, n, 0);
 		if (ch)
@@ -10201,6 +10337,7 @@ dcls:
 	/* Local ANSI prototype with typed args. */
 	varadd($3->u.v, 1, FUNC($2), 0);
 	fnproto_record($3->u.v, $5, $2);
+	scope_drop_params($5);
 }
     | dcls ALIGNAS '(' NUM ')' type IDENT ';'
 {
@@ -10211,7 +10348,7 @@ dcls:
 
 	if ($6 == NIL)
 		die("invalid void declaration");
-	v = $7->u.v;
+	v = block_scope_decl($7, $6, 0);
 	s = SIZE($6);
 	align = $4->u.n;
 
@@ -10233,7 +10370,7 @@ dcls:
 
 	if ($6 == NIL)
 		die("invalid void declaration");
-	v = $7->u.v;
+	v = block_scope_decl($7, $6, 0);
 	s = SIZE($6);
 
 	/* Calculate alignment from type */
@@ -10367,6 +10504,7 @@ dcls:
 	/* Local extern ANSI prototype:  extern int g(int); */
 	varadd($4->u.v, 1, FUNC($3), 0);
 	fnproto_record($4->u.v, $6, $3);
+	scope_drop_params($6);
 }
     | dcls EXTERN type ext_decllist ';'
 {
@@ -10448,9 +10586,9 @@ dcls:
 	} else {
 		int j;
 		for (j = 0; j < n; j++) {
-			fprintf(of, "\t%%t%d =w add ", tmp);
+			fprintf(of, "\t%%t.%d =w add ", tmp);
 			fprintf(of, "%%%s, %d\n", v, j * s);
-			fprintf(of, "\tstore%c 0, %%t%d\n", irtyp($2), tmp);
+			fprintf(of, "\tstore%c 0, %%t.%d\n", irtyp($2), tmp);
 			tmp++;
 		}
 	}
@@ -10488,11 +10626,11 @@ dcls:
 			}
 			val = expr(rhs);
 
-			fprintf(of, "\t%%t%d =w add ", tmp);
+			fprintf(of, "\t%%t.%d =w add ", tmp);
 			fprintf(of, "%%%s, %d\n", v, idx * s);
 			fprintf(of, "\tstore%c ", irtyp($2));
 			psymb(val);
-			fprintf(of, ", %%t%d\n", tmp);
+			fprintf(of, ", %%t.%d\n", tmp);
 			tmp++;
 			init = init->r;
 
@@ -10579,10 +10717,10 @@ dcls:
 				continue;
 			}
 			val = expr(rhs);
-			fprintf(of, "\t%%t%d =w add %%%s, %d\n", tmp, v, idx * s);
+			fprintf(of, "\t%%t.%d =w add %%%s, %d\n", tmp, v, idx * s);
 			fprintf(of, "\tstore%c ", irtyp($2));
 			psymb(val);
-			fprintf(of, ", %%t%d\n", tmp);
+			fprintf(of, ", %%t.%d\n", tmp);
 			tmp++;
 			init = init->r;
 		}
@@ -10637,8 +10775,8 @@ dcls:
 	unsigned fptr_type;
 
 	/* void-returning function pointer (`void (*fp)(...)`) is legal. */
-	v = $5->u.v;
 	fptr_type = IDIR(FUNC($2));  /* Pointer to function returning type */
+	v = block_scope_decl($5, fptr_type, 0);
 	varadd(v, 0, fptr_type, 0);  /* Not an array */
 	varsetfpid(v, fpproto_alloc($2, $8));  /* args + float ret (§2q/§5b) */
 	fprintf(of, "\t%%%s =%c alloc4 %d\n", v, CODEPTR_T(), CODEPTR_SZ());
@@ -10652,11 +10790,12 @@ dcls:
 	Node *init_node;
 
 	/* void-returning function pointer is legal. */
-	v = $5->u.v;
 	fptr_type = IDIR(FUNC($2));
+	v = block_scope_decl($5, fptr_type, 0);
 	varadd(v, 0, fptr_type, 0);
 	varsetfpid(v, fpproto_alloc($2, $8));  /* args + float ret (§2q/§5b) */
 	fprintf(of, "\t%%%s =%c alloc4 %d\n", v, CODEPTR_T(), CODEPTR_SZ());
+	scope_fix($11);
 	init_node = mknode('=', $5, $11);
 	expr(init_node);
 }
@@ -10671,8 +10810,8 @@ dcls:
 	Node *first;
 
 	/* void-returning function pointer is legal. */
-	v = $5->u.v;
 	fptr_type = IDIR(FUNC($2));
+	v = block_scope_decl($5, fptr_type, 0);
 	varadd(v, 0, fptr_type, 0);
 	fprintf(of, "\t%%%s =%c alloc4 %d\n", v, CODEPTR_T(), CODEPTR_SZ());
 	(void)first;
@@ -10943,6 +11082,7 @@ stmt: ';'                            { $$ = 0; }
         if ($1 == NIL)
             die("invalid void declaration");
         v = block_scope_decl($2, $1, 0);
+        scope_fix($4);
         s = SIZE($1);
         varadd(v, 0, $1, 0);
         emit_local_alloc(v, ALLOC_T(), iralign($1), s);
@@ -10961,6 +11101,7 @@ stmt: ';'                            { $$ = 0; }
         if ($1 == NIL)
             die("invalid void declaration");
         v = block_scope_decl($2, $1, 0);
+        scope_fix($5);
         s = SIZE($1);
         varadd(v, 0, $1, 0);
         fprintf(of, "\t%%%s =%c alloc%d %d\n", v, ALLOC_T(), iralign($1), s);
@@ -11136,6 +11277,8 @@ stmt: ';'                            { $$ = 0; }
         if ($1 == NIL)
             die("invalid void declaration");
         v = block_scope_decl($2, $1, 0);
+        scope_fix($4);
+        scope_fix($6);
         varadd(v, 0, $1, 0);
         emit_local_alloc(v, ALLOC_T(), iralign($1), SIZE($1));
         chain = mknode('=', $2, $4);
@@ -11148,8 +11291,8 @@ stmt: ';'                            { $$ = 0; }
         char *v;
         unsigned fptr_type;
         /* void-returning function pointer is legal. */
-        v = $4->u.v;
         fptr_type = IDIR(FUNC($1));
+        v = block_scope_decl($4, fptr_type, 0);
         varadd(v, 0, fptr_type, 0);
         fprintf(of, "\t%%%s =%c alloc4 %d\n", v, CODEPTR_T(), CODEPTR_SZ());
         $$ = 0;
@@ -11161,10 +11304,11 @@ stmt: ';'                            { $$ = 0; }
         unsigned fptr_type;
         Node *init_node;
         /* void-returning function pointer is legal. */
-        v = $4->u.v;
         fptr_type = IDIR(FUNC($1));
+        v = block_scope_decl($4, fptr_type, 0);
         varadd(v, 0, fptr_type, 0);
         fprintf(of, "\t%%%s =%c alloc4 %d\n", v, CODEPTR_T(), CODEPTR_SZ());
+        scope_fix($10);
         init_node = mknode('=', $4, $10);
         $$ = mkstmt(Expr, init_node, 0, 0);
     }
@@ -11288,6 +11432,7 @@ stmt: ';'                            { $$ = 0; }
         /* statement-scope ANSI prototype:  char *homedir(void); */
         varadd($2->u.v, 1, FUNC($1), 0);
         fnproto_record($2->u.v, $4, $1);
+        scope_drop_params($4);
         $$ = 0;
     }
     | STATIC_ASSERT '(' expr ',' STR ')' ';' {
@@ -11316,45 +11461,37 @@ stmt: ';'                            { $$ = 0; }
         Node *init_expr;
         init_expr = mknode('=', $3, $4);
         $$ = mkfor(init_expr, $6, $8, $10);
+        scope_end_for($3->u.v);
     }
-    | FOR '(' forinit_var expr ',' '*' IDENT '=' expr ';' comma_exp0 ';' comma_exp0 ')' stmt
+    | FOR '(' forinit_var expr ',' forinit_ptr expr ';' comma_exp0 ';' comma_exp0 ')' stmt
                                      {
         /* Two-pointer-declarator C99 for-init: the symmetric
          * `for (T *a = e1, *b = e2; ...)` form.  The first star is
          * folded into the base type, so both vars share forinit_basetyp.
          * Inits run left-to-right via a comma node.  Covers the
          * MicroPython spelling in py objstr.c and py qstr.c. */
-        int s;
-        Node *i2, *ini;
-        s = SIZE(forinit_basetyp);
-        varadd($7->u.v, 0, forinit_basetyp, 0);
-        fprintf(of, "\t%%%s =%c alloc%d %d\n", $7->u.v, ALLOC_T(), iralign(forinit_basetyp), s);
-        i2 = mknode('=', $7, $9);
-        ini = mknode(',', mknode('=', $3, $4), i2);
-        $$ = mkfor(ini, $11, $13, $15);
+        Node *ini;
+        ini = mknode(',', mknode('=', $3, $4), mknode('=', $6, $7));
+        $$ = mkfor(ini, $9, $11, $13);
+        scope_end_for($3->u.v);
     }
-    | FOR '(' forinit_var expr ',' init_decllist ';' comma_exp0 ';' comma_exp0 ')' stmt
+    | FOR '(' forinit_var expr ',' forinit_more comma_exp0 ';' comma_exp0 ')' stmt
                                      {
         /* Multi-scalar-declarator C99 for-init sharing one base type:
          *   for (size_t block = 0, len = 0, len_free = 0; !finish;)
-         * in py gc.c.  Allocate each declarator now (like every local);
-         * chain the initializers into one comma-expression that mkfor
+         * in py gc.c.  forinit_more allocates the declarators; chain the initializers into one comma-expression that mkfor
          * runs at loop entry.  Distinguished from the two-pointer form
          * by the token after the comma (IDENT here vs a star there). */
-        int s;
         Node *ini, *id, *n;
-        s = SIZE(forinit_basetyp);
         ini = mknode('=', $3, $4);
-        for (n = $6; n; n = n->r) {
-            varadd(n->u.v, 0, forinit_basetyp, 0);
-            fprintf(of, "\t%%%s =%c alloc%d %d\n", n->u.v, ALLOC_T(), iralign(forinit_basetyp), s);
+        for (n = $6; n; n = n->r)
             if (n->l) {
                 id = mknode('V', 0, 0);
                 strcpy(id->u.v, n->u.v);
                 ini = mknode(',', ini, mknode('=', id, n->l));
             }
-        }
-        $$ = mkfor(ini, $8, $10, $12);
+        $$ = mkfor(ini, $7, $9, $11);
+        scope_end_for($3->u.v);
     }
     | SWITCH '(' expr ')' stmt       { $$ = mkstmt(Switch, $3, $5, 0); }
     | CASE pref ':' stmt             { Stmt *s = mkstmt(Case, 0, $4, 0); s->val = const_eval($2); $$ = s; }
@@ -11387,11 +11524,31 @@ forinit_var: type IDENT '='
     if ($1 == NIL)
         die("invalid void declaration");
     forinit_basetyp = $1;
+    scope_for = 1;
     v = block_scope_decl($2, $1, 0);
+    scope_for = 0;
     s = SIZE($1);
     varadd(v, 0, $1, 0);
     emit_local_alloc(v, ALLOC_T(), iralign($1), s);
     $$ = $2;
+}
+    ;
+
+forinit_ptr: '*' IDENT '='
+{
+    /* The second declarator of the two-pointer form; its own reduction for
+     * the same reason as forinit_var. */
+    forinit_alloc($2);
+    $$ = $2;
+}
+    ;
+
+forinit_more: init_decllist ';'
+{
+    Node *n;
+    for (n = $1; n; n = n->r)
+        forinit_alloc(n);
+    $$ = $1;
 }
     ;
 
@@ -11930,6 +12087,34 @@ arg1: expr          { $$ = mknode(0, $1, 0); }
 
 %%
 
+/* The end of a for statement whose init declared `mangled`: its scope goes,
+ * with everything declared after it.  The parser may have read one token
+ * past the statement; if that is an identifier, resolve it again. */
+static void
+scope_end_for(char *mangled)
+{
+	char canon[NString], *m;
+	int i, top;
+
+	canon[0] = 0;
+	top = renamestksp;
+	if (prevtok == IDENT)
+		for (i = top - 1; i >= 0; i--)
+			if (strcmp(renamestk[i].mangled, yylval.n->u.v) == 0) {
+				strcpy(canon, renamestk[i].canon);
+				break;
+			}
+	for (i = top - 1; i >= 0; i--)
+		if (strcmp(renamestk[i].mangled, mangled) == 0) {
+			renamestksp = i;
+			break;
+		}
+	if (canon[0]) {
+		m = rename_lookup(canon);
+		strcpy(yylval.n->u.v, m ? m : canon);
+	}
+}
+
 /* Public lexer entry: tracks the previously returned token so the
  * identifier directly after struct/union/enum can be resolved in the
  * tag namespace (C keeps tags separate from typedef names). */
@@ -12399,6 +12584,18 @@ yylex_inner()
 		    strcmp(v, "__restrict__") == 0)
 			return yylex_inner();
 
+		/* `T __near name`: pin the object in DGROUP (near_pin) and
+		 * drop the keyword.  Before a `*` it would make a 2-byte
+		 * pointer, which only the near-data models have. */
+		if (strcmp(v, "__near") == 0) {
+			i = yylex_inner();
+			if (i == IDENT)
+				near_pin(yylval.n->u.v);
+			else if (i != '*' || !NEAR_DATA())
+				die("__near is only supported directly before the name of an object");
+			return i;
+		}
+
 		for (i=0; kwds[i].s; i++)
 			if (strcmp(v, kwds[i].s) == 0) {
 				/* A type keyword (int/char/struct/...) starts a
@@ -12645,6 +12842,8 @@ glo_goes_far(int i)
 		return 0;
 	if (gloname[i][0] == 0)   /* anonymous: move string literals only */
 		return strncmp(ini[i], "{ b \"", 5) == 0;
+	if (near_pinned(gloname[i]))
+		return 0;
 	h = varh_index(gloname[i]);
 	if (h >= 0 && varh[h].glo == i && !varh[h].isextern && !varh[h].isarray)
 		return SIZE(varh[h].ctyp) >= NEAR_GLOBAL_MAX;
