@@ -1,7 +1,8 @@
 # Next session — RECOMMENDED ORDER (set 2026-12-31 after §9h, updated 2027-01-01)
 
-Steps 1–5 are DONE (§9i, §9j, §9m).  No recommended step is left: **choose the
-next one with the user**.  Candidates are the list below, the gaps in §9l, and
+Steps 1–5 are DONE (§9i, §9j, §9m), and the minic gaps left by §9l and §9m
+(§9n).  No recommended step is left: **choose the
+next one with the user**.  Candidates are the list below, the gaps in §9n, and
 what is left of the C-Kermit campaign.  References to "the review" are to
 `COMPILER_REVIEW.md` (untracked, reviewed at `14bd5f3`).
 
@@ -17,7 +18,7 @@ A 64-bit `long long`, a real `double`, a unified `qcc` driver, splitting
 `emit.c`, and `const` diagnostics are all valid points in the review, but no
 current program needs them.  Take one up when a consumer does.
 
-**Figures:** test-dos 638, MicroPython compact body 422,960, grammar conflicts
+**Figures:** test-dos 648, MicroPython compact body 422,960, grammar conflicts
 115 s/r.
 
 ---
@@ -234,6 +235,48 @@ unlink/rename/stat, isatty, setjmp, _qbe_div32*, tolower/toupper.
 
 # Next session (the §9d handoff completed the file-scope function-pointer grammar family and left only consumer-driven options; the user (AskUserQuestion) chose **HUNT A COMPILER TRACK**.  §9e [2026-06-19, this session] **CLOSED the MULTI-DECLARATOR bitfield list — `unsigned a:3, b:5, c:4;` (the common hardware-register form) plus the mixed `unsigned a:3, b;` / `unsigned a, b:5;` and arbitrary interleavings — all of which were hard parse errors; AND fixed a latent pre-existing bug in the same `sm_more_names` code path that silently dropped middle members from any struct declaration with 4+ comma-separated members.  The fix is a frontend `minic.y` change → no emit audit; test-dos 417 → 422; conflicts UNCHANGED at the §9a/§9b/§9d baseline 117 s/r, 0 r/r; MP compact body 689,760 BYTE-IDENTICAL → no Victor run; `make check` green.**  EMPIRICAL SCOPING FIRST (house rule): batch-probed ~30 C11/GNU constructs through `minic -m small < x.c` to find a REAL gap rather than assume one.  Genuine gaps surfaced — multi-declarator bitfields; block-scope/static-local/`__far`/array function-pointer VARIABLES (`int (*p)(int)` block-scope works, but `static int (*p)(int);`, `int __far (*p)(int);`, `int (*tab[3])(int);` all parse-error); pointer-to-array (`int (*p)[3];`); array-of-fn-ptr file-scope + typedef; unnamed fn-ptr parameter (`int f(int (*)(int))`); compound-literal-array (`(int[]){1,2,3}`); nested designated initializer (`{[0].x=1}`).  Picked **multi-declarator bitfields**: bounded, codegen already works (a single bitfield packs correctly with `and`/`shl`/`or` mask-shift), directly relevant to Victor 9000 hardware-register structs, and no consumer needed.  **THE GAP:** `smembers` had only a single-bitfield production (`type IDENT ':' expr ';'`) and a plain multi-NAME production (`type IDENT ',' sm_more_names ';'`, for `struct L *prev, *next;`) — there was no C11 struct-declarator-list (6.7.2.1) in which each comma-separated item can independently carry a `: width`.  **THE FIX (frontend `minic.y`, additive):** (1) a `sm_more_names` list node now carries an optional bitfield width-expr in `n->l` (NIL = a plain member); added a start item `IDENT ':' expr` and a chain item `sm_more_names ',' IDENT ':' expr`.  (2) a NEW production `smembers type IDENT ':' expr ',' sm_more_names ';'` handles a list whose FIRST declarator is a bitfield.  (3) the existing plain multi-name action was generalized to emit a bitfield (`structaddbitfield`) when a node's `n->l` is set, else `structaddmember` — so the plain-only path is byte-identical (every node keeps `n->l == NIL`, exactly the prior behavior) and an all-bitfield list emits SSA byte-identical to the equivalent separate-declaration form (verified by `diff`).  Lookahead distinguishes the single-bitfield rule (`;` after `expr`) from the new multi (`,` after `expr`), so it is conflict-free.  **THE LATENT BUG (found + fixed in the SAME code):** `sm_more_names` chained new items with `$1->r = n` — writing the HEAD node's link, not the tail's — so a list of 3+ TRAILING declarators (4+ comma-separated members total in one declaration) silently DROPPED its middle members: `struct L { int a, b, c, d; }` registered only 3 members (`alloc 6`, should be 8).  Latent because real `T a, b;` / `struct L *prev, *next;` lists rarely exceed ONE trailing name (the overwrite only bites the 2nd-and-later append); the new multi-declarator bitfield probe's 3-item tail (`n, o:4, r`) was the first construct to hit it.  Fixed all three `sm_more_names ','` chain productions to APPEND at the tail (`Node *tl = $1; while (tl->r) tl = tl->r; tl->r = n;`).  The MP body byte-compare being IDENTICAL proves MP contains no 4+-comma struct member lists (so the correctness fix changes no existing gated output).  **GATED bug-loud** by `minic/dos/examples/bitfield_multidecl_probe.c` (small+medium+compact+large+huge): on the pre-fix compiler the first multi-declarator bitfield is `error:46: parse error` so the program does not build (confirmed by `git stash`-ing the §9e `minic.y` change and recompiling); the probe covers form A all-bitfield / B bitfield+plain / C plain+bitfield / D mixed (bitfield,plain,bitfield,plain), field-independence (assigning `a = 13` to a 3-bit field wraps to `5` AND leaves `b`/`c` untouched — proving the per-field read-modify-write masking), and the four struct `sizeof`s (A=2 B=4 C=4 D=8).  All values are field contents and sizes (not addresses), so the golden is model-independent and byte-identical across all five models (golden ends `bitfield_multidecl_probe done`, no §8y trailing-blank trap).  **VALIDATION:** `make check` green; full gate **422/422 ok** (417 → 422, the 5 new probe entries, no regressions); MP compact body **689,760 BYTE-IDENTICAL** (the chaining fix + bitfield productions never alter MP's codegen → no Victor run); frontend-only (`minic.y`) → no emit audit.  **git scope:** qbe master (`minic.y` = the `smembers` bitfield-list productions + the generalized actions + the `sm_more_names` tail-append chaining fix; new `minic/dos/examples/bitfield_multidecl_probe.c` + `minic/dos/tests/bitfield_multidecl_probe.golden.txt`; 5 `tools/test-dos.sh` entries — NO compiler-backend/qbe/emit/build-script change, NO newlibc-tree change).  **NOTE on conflict figures:** they come from the SYSTEM yacc (`/usr/bin/yacc` = bison): `yacc -v minic/minic.y`, then sum the per-state `N shift/reduce` lines in `y.output` → 117 s/r, 0 r/r.  The vendored `minic/yacc` can no longer parse the current `minic.y` (the §9c finding, [[minic miniyacc and lexer quirks]]).  Rebuild minic staleness-safe: `rm -f minic/minic && touch minic/minic.y && make minic/minic`.  **⇒ Next session — still consumer-driven (pick with the user):** (1) hunt another bounded no-consumer compiler track — the scoping sweep above is a ready menu (block-scope/static-local/`__far`/array fn-ptr VARIABLES; ptr-to-array; unnamed fn-ptr param; compound-literal-array; nested designated init); (2) merge newlibc **PR #24** is ALREADY DONE (`victor9K_newlibc` `46eb8a7`, confirmed §9c/§9e); (3) deepen the capstone (cooked `/dev/console`; a far-code `interrupts.c` model); (4) Victor-native INT 1Ah/16h-free timer/keyboard DOS probes if wanted (the §8l/§8n bare-metal pattern already covers that ground).  NO QBE/minic codegen bug open; NO carried compiler track remains.)
 
+## §9n session notes (2027-01-01) — near and far pointers; sizeof; static locals
+
+All in minic except one line of `asm_to_omf.py`.  Gates: `nearfar_probe` and
+`localdecl_probe`, five models each.
+
+**Near and far pointers, in the near-data models.**
+- A near pointer that becomes far gets its segment: DS, or CS for a near
+  function.  Null stays null.  `neartofar()` does it for casts, assignments,
+  arguments, returns, `?:`, comparisons, subtraction and initializers; test with
+  `NEARTOFAR(from, to)`.  DS is read by an inline `asm`, so qbe is unchanged.
+- `T __far **p` is a near pointer, 2 bytes.  In `T * __far *p`, p is a far
+  pointer to a near one (`starof()`); `T * __far p` is still `T __far *p`.
+- A near pointer stored in far memory (`s->q` with s far) was taken for a far
+  one: its store wrote 4 bytes, over the next member, and `s->q++` used DS.  A
+  pointer's FAR now says only what its value is; `lval_storage_far` says where
+  it is (`placed()`, `farplace()`).
+- `int __far *p = &g;` at file scope had segment 0 in the small model.  In tiny
+  it is an error, as a .COM file has no relocations.
+- `char *p = "x";` at file scope took 4 bytes in near data.
+
+**sizeof.**  Without parentheses it parses, and `sizeof (x)[i]` applies to the
+whole.  `T *p = malloc(sizeof *p)` did not compile, or took the size from an
+older `p`.  A sizeof keeps its operand: one that fails, or that names the
+variable being declared, is worked out when its value is needed (`szeval()`).
+
+**Declarations.**  In a function, `static struct S s = {...};` and
+`static int (*f)(int) = g, (*h)();`.  `row_t r = {1, 2, 3};`, with row_t an
+array typedef, set one element only at file scope, and in a function also wrote
+past r.  `float a[] = {1, 2};` in a function stored integers.
+
+**Gaps left**
+- A static or file-scope object cannot name itself in its own initializer
+  (`static struct list l = {&l};`, `{sizeof l}`): an error, not wrong code.
+- `(long)p` of a near pointer sign-extends the offset.
+- Under `-G` a static LOCAL array of 128 bytes or more stays in DGROUP.
+
+**Checks.**  test-dos 648; `make check`; conflicts 115; no `emit.c` change.
+gcc.dg small: 922 pass, 8 more than the baseline held, no regressions.
+MicroPython's assembly is the same (the SSA of `objexcept` lost a redundant
+compare that qbe removed anyway), and it runs on the Victor.  C-Kermit sends 16,384 bytes
+each way there, identical.
+
 ## §9m session notes (2027-01-01) — types of any depth; CI
 
 **The encoding.**  A type is still an `unsigned`, and still compared with `==`.
@@ -259,9 +302,6 @@ callback returning `unsigned char *` was passed as 4 bytes in the small model.
 and the second changed 12 results, each one of the collisions above.  test-dos
 638; conflicts 115; no `emit.c` change.  MicroPython (compact) and
 C-Kermit are byte-identical, so nothing was run on the Victor.
-
-Noticed, not fixed: in the near-data models `T __far **p` makes `p` itself a
-far pointer (`PTRTO`); in C only what it points to is.
 
 ## §9l session notes (2027-01-01) — C-Kermit runs; two silent minic bugs
 
@@ -297,13 +337,8 @@ the option errors are the same as Watcom's.  The shipping configuration has no
   `dup2` copies it.
 - `ck_malloc.c`: malloc from all memory beyond the image, far data only.
 
-**Gaps left in minic**
-- Casting a near pointer to `__far` in small or medium sign-extends the offset
-  and gives segment 0, not DS.  `ck_start_probe` is far-data only for this.
-- `sizeof` is folded while parsing, so in `struct b *p = malloc(sizeof *p)` it
-  sees an outer `p` of another type, if there is one.
+**Gap left in minic** (the others were closed in §9n)
 - Under `-G` a static LOCAL array of 128 bytes or more stays in DGROUP.
-- `(int)sizeof x` without parentheses does not parse.
 
 **Checks.**  test-dos 633; `make check`; conflicts 115; no `emit.c` change.
 MicroPython's body is the same size with 6 bytes changed (one frame slot in
