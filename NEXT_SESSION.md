@@ -1,8 +1,9 @@
 # Next session — RECOMMENDED ORDER (set 2026-12-31 after §9h, updated 2027-01-01)
 
 Steps 1–4 are DONE (§9i, §9j, below), and so are the wrong results the corpus
-found (§9k).  **Resume at item 5** of the C-Kermit
-section, the Victor- and Watcom-specific parts, then item 6 (link and run).
+found (§9k).  **Start here: item 5** of the C-Kermit
+section, the Victor- and Watcom-specific parts, in the order 5b, 5d, 5c, 5a,
+then item 6 (link and run).  Nothing of item 5 is written yet.
 Step 5 below waits for those, because a program that runs is a better check
 on a type-system rewrite than one that only compiles.  References to "the review" are to `COMPILER_REVIEW.md`
 (untracked, reviewed at `14bd5f3`).
@@ -36,7 +37,7 @@ only through the text rewrites in `build/ckermit-triage/fixups.pl`, against
 Open Watcom's headers, with no libc wired up.  The items below are the work
 between "compiles" and "runs", in order.  Take them one (or a few) per
 session; each compiler fix follows the house rules (bug-loud probe in
-test-dos, `make check`, MP compact byte-compare, conflicts stay 117, emit
+test-dos, `make check`, MP compact byte-compare, conflicts stay 115, emit
 audit only if `i8086/emit.c` changes).
 
 **Ground rules for this campaign**
@@ -225,30 +226,42 @@ unlink/rename/stat, isatty, setjmp, _qbe_div32*, tolower/toupper.
   __LpCmdLine _intdosx _v9k_isr_rxmask _v9k_ser_isr_asm`.
 
 ### Item 5 — the Victor-specific, Watcom-specific parts
+Suggested order: 5b, 5d, 5c, 5a.  All line numbers are in `ckvictor.c`.
+- **5b. Object-level `__near` in minic.**  `v9k_rxbuf[4096]`, `v9k_rxhead` and
+  `v9k_rxtail` (2697–2699) are `volatile ... __near`, and the ISR reaches them
+  through DS.  Under `-G` the array goes to `_FARDATA`; the other two are
+  small enough to stay in DGROUP anyway.  minic ignores `__near` on objects
+  (rewrite W6 strips it).  Add it: it forces DGROUP placement, and may allow
+  near access.  Gate with a probe whose array an asm file reads through DS;
+  then delete W6.
+- **5d. Watcom runtime calls.**  `_dos_getvect`/`_dos_setvect` (a `__MINIC__`
+  version is in newlibc's `v9k_hardware.h`, §8z), `_dos_gettime`,
+  `_dos_getfileattr`, `_disable`/`_enable`, `_intdosx`, and `_LpCmdLine`, a
+  far pointer to the DOS command tail.  Our `dos.h` declares them;
+  they belong in `minic/dos/ckermit/libc/`.
+- **5c. The XI startup records, all ten.**  Watcom runs them before `main()`;
+  rewrite W5 strips only the `__based(...)`, so here they are unused static
+  structs and NONE of the functions run.  Each is `{ 1, priority, far fn }`.
+  Priority 0 runs first: srvcaps, flow, nodisplay, nobulk, window; these
+  five parse `_LpCmdLine`.  Then 32: fmode, obufsize,
+  prefixing, collision, escape.  They change defaults that matter (collision
+  is called a defect fix in its comment; `fmode` also sets `TERM`).  Needs a
+  real init table or an equivalent: for example, have `fixups.pl` turn the
+  records into a list that is walked by priority before `main()`, after
+  `_LpCmdLine` is set.  Then `_fmode` itself:
+  dos_vfs is raw, so files are always binary.  The console is the open part:
+  Watcom's handles 0–2 are in text mode, and turn `\n` into CR LF even in a
+  plain `write()`.  Ours do not, so C-Kermit's output would step across the
+  screen.
 - **5a. `ckvisr.asm`** (the µPD7201 receive ISR, §16t in ckermit's
-  PORTING.md) is Watcom `wasm` syntax, declares
-  `DGROUP GROUP CONST,CONST2,_DATA,_BSS`, reaches C variables via DS.  Port to
-  nasm with our segment/group names (`_DATA`/`_BSS` only).  Alternatively
-  build with `XFLAGS=-dV9K_CISR` semantics (the C handler) first, using
-  minic's `__attribute__((interrupt))` ABI — simpler, slower (§16t measured
-  38400 baud needs the asm).
-- **5b. Object-level `__near` in minic.**  `ckvictor.c:2697`
-  `volatile unsigned char __near v9k_rxbuf[4096]` must stay in DGROUP for the
-  ISR, but under `-G` a 4096-byte array goes to `_FARDATA`.  minic ignores
-  `__near` on objects today.  Add it: forces DGROUP placement (and may allow
-  near access).  Gate with a probe that an asm TU reads through DS.
-- **5c. `_fmode` binary initializer.**  C-Kermit sets `_fmode = O_BINARY`
-  before main() via Watcom's XI init table (`__based(__segname("XI"))`,
-  rewrite W5 strips it).  Without it binary transfers corrupt (ckermit
-  PORTING.md §16h).  Needs a crt0 init hook or an explicit call, and our
-  runtime's equivalent of text/binary mode.  dos_vfs is raw, so files are
-  always binary.  The console is the open part: Watcom's handles 0–2 are in
-  text mode, and turn `\n` into CR LF even in a plain `write()`.  Ours do
-  not, so C-Kermit's output would step across the screen.
-- **5d. Watcom runtime APIs** used by ckvictor.c: `_dos_getvect`/
-  `_dos_setvect` (a `__MINIC__` fill exists from §8z in newlibc
-  `v9k_hardware.h`), `_dos_gettime`, `_dos_getfileattr`, `_LpCmdLine`,
-  `_fmode`, the `seg :> off` base operator (rewrite W4; `MK_FP`).
+  PORTING.md, 470 lines).  Port from `wasm` to nasm in THIS repo: our groups
+  are `_DATA`/`_BSS` only, and the entry is `_v9k_ser_isr_asm`, not Watcom's
+  `v9k_ser_isr_asm_`.  It uses about 35 C variables through DS, so every one
+  must be in DGROUP; check that in the link map.  It also
+  publishes `_v9k_isr_rxmask`, which the program compares with its ring size
+  and exits on a mismatch (4059).  Or build with `-DV9K_CISR` first: the C
+  handler (3281) with minic's `__attribute__((interrupt))`.  It is simpler
+  and slower; §16t measured that 38400 baud needs the asm.
 
 ### Item 6 — link and run
 - `tools/build-ckermit.sh` has to compile ckcmai with
@@ -275,7 +288,7 @@ unlink/rename/stat, isatty, setjmp, _qbe_div32*, tolower/toupper.
 - `tools/build-ckermit.sh` = the 24/24 compile (large, -G, our headers) into
   `build/ckermit/large/`; `tools/ckermit/undefined-ours.txt` (97 symbols) and
   `minic/dos/ckermit/include/README.md` (ABI table) were the inputs to item 4.
-- **Next: item 5.**  Build new TUs against
+- **Next: item 5, starting with 5b.**  Build new TUs against
   `minic/dos/ckermit/include`, not shiminc; re-run `hdrcheck.sh` whenever a
   header there changes.
 
@@ -300,7 +313,9 @@ All in minic, all silent before.  Gate: `assign_value_probe`, five models.
 
 Left alone: `static struct S s = {...};` inside a function does not parse.
 
-`tools/gccdg/sweep.sh` and `run.sh` work in parallel (`JOBS`, `LANES`).
+`tools/gccdg/sweep.sh` (51 s, was 4:29) and `run.sh` (about 6 min) work in
+parallel (`JOBS`, `LANES`).  A `HANG` found with several DOSBoxes is run again
+alone.  gcc.dg small: 913 pass, 7 more than before, no regressions.
 
 **Checks.**  test-dos 612; `make check`; conflicts 115; C-Kermit 24/24;
 MicroPython body 423,440 → 422,960, and on the Victor its output is the same as
@@ -347,7 +362,7 @@ becomes an auto variable; `static int (*p)() = 0;` in a function and
 **gcc.dg corpus** (small): no regressions.  `tools/gccdg/run.sh` used to blame a
 hang on the program after the one that hung; now it does not, and four
 `NOVERDICT` lines in the baseline are `HANG`.  Two of them (`pr89679`, `sms_1`)
-need a 32-bit `int`; the other two are the bugs at the top of this file.
+need a 32-bit `int`; the other two were fixed in §9k.
 
 **Checks.**  test-dos 607; `make check`; grammar conflicts 115; Victor gate 7/7;
 MicroPython body 422,544 → 423,440 and its smoke test on the Victor is the same
@@ -377,7 +392,7 @@ sign-extended, so `c < 0` was always false.
   `~(BYTES_PER_BLOCK - 1)` clears a far pointer's segment.  Both are given as
   signed by `build-micropython.sh` (and `recompile-mp-tu.sh`).  A new
   MicroPython source that negates a `sizeof` will hit the same thing.
-- Not fixed: a `signed int x:3` bitfield reads back zero-extended.
+- A `signed int x:3` bitfield read back zero-extended (fixed in §9k).
 
 **Pointer-sized types** (`ptrint_probe`, five models).  The define lives in
 `tools/model-defs.sh`; a new build script that can build a far-data model must
