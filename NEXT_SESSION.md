@@ -1,21 +1,11 @@
-# Next session — RECOMMENDED ORDER (set 2026-12-31 after §9h)
+# Next session — RECOMMENDED ORDER (set 2026-12-31 after §9h, updated 2027-01-01)
 
-Steps 1–4 are DONE (§9i, §9j, below).  **Resume at item 5** of the C-Kermit
+Steps 1–4 are DONE (§9i, §9j, below), and so are the wrong results the corpus
+found (§9k).  **Resume at item 5** of the C-Kermit
 section, the Victor- and Watcom-specific parts, then item 6 (link and run).
 Step 5 below waits for those, because a program that runs is a better check
 on a type-system rewrite than one that only compiles.  References to "the review" are to `COMPILER_REVIEW.md`
 (untracked, reviewed at `14bd5f3`).
-
-### First — two wrong results in minic (found by the corpus, not yet fixed)
-Both are silent, and older than §9j.  Fix them before C-Kermit runs: its code
-tests the value of `CHAR` assignments.
-- **The value of an assignment is not converted to the left side's type**
-  (C11 6.5.16).  With `unsigned char c`, `++c`, `c = 300` and `c += 200` store
-  the right byte but yield the unconverted number, so `while (++c)` never
-  ends (gcc.dg `pr98117`).  The same goes for assigning to a bit-field.  This will
-  move MicroPython's bytes.
-- **A plain `int` bit-field reads as unsigned.**  C leaves that to the
-  compiler; GCC reads it as signed (`pr88621`).  Check `signed int b:4` too.
 
 ### Step 5 — replace the packed type encoding
 - Types are packed into one integer.  The comments at `minic.y:75` list the
@@ -32,7 +22,7 @@ A 64-bit `long long`, a real `double`, a unified `qcc` driver, splitting
 `emit.c`, and `const` diagnostics are all valid points in the review, but no
 current program needs them.  Take one up when a consumer does.
 
-**Figures:** test-dos 607, MicroPython compact body 423,440, grammar conflicts
+**Figures:** test-dos 612, MicroPython compact body 422,960, grammar conflicts
 115 s/r.  Those in the C-Kermit section below are from September.
 
 ---
@@ -292,6 +282,29 @@ unlink/rename/stat, isatty, setjmp, _qbe_div32*, tolower/toupper.
 ---
 
 # Next session (the §9d handoff completed the file-scope function-pointer grammar family and left only consumer-driven options; the user (AskUserQuestion) chose **HUNT A COMPILER TRACK**.  §9e [2026-06-19, this session] **CLOSED the MULTI-DECLARATOR bitfield list — `unsigned a:3, b:5, c:4;` (the common hardware-register form) plus the mixed `unsigned a:3, b;` / `unsigned a, b:5;` and arbitrary interleavings — all of which were hard parse errors; AND fixed a latent pre-existing bug in the same `sm_more_names` code path that silently dropped middle members from any struct declaration with 4+ comma-separated members.  The fix is a frontend `minic.y` change → no emit audit; test-dos 417 → 422; conflicts UNCHANGED at the §9a/§9b/§9d baseline 117 s/r, 0 r/r; MP compact body 689,760 BYTE-IDENTICAL → no Victor run; `make check` green.**  EMPIRICAL SCOPING FIRST (house rule): batch-probed ~30 C11/GNU constructs through `minic -m small < x.c` to find a REAL gap rather than assume one.  Genuine gaps surfaced — multi-declarator bitfields; block-scope/static-local/`__far`/array function-pointer VARIABLES (`int (*p)(int)` block-scope works, but `static int (*p)(int);`, `int __far (*p)(int);`, `int (*tab[3])(int);` all parse-error); pointer-to-array (`int (*p)[3];`); array-of-fn-ptr file-scope + typedef; unnamed fn-ptr parameter (`int f(int (*)(int))`); compound-literal-array (`(int[]){1,2,3}`); nested designated initializer (`{[0].x=1}`).  Picked **multi-declarator bitfields**: bounded, codegen already works (a single bitfield packs correctly with `and`/`shl`/`or` mask-shift), directly relevant to Victor 9000 hardware-register structs, and no consumer needed.  **THE GAP:** `smembers` had only a single-bitfield production (`type IDENT ':' expr ';'`) and a plain multi-NAME production (`type IDENT ',' sm_more_names ';'`, for `struct L *prev, *next;`) — there was no C11 struct-declarator-list (6.7.2.1) in which each comma-separated item can independently carry a `: width`.  **THE FIX (frontend `minic.y`, additive):** (1) a `sm_more_names` list node now carries an optional bitfield width-expr in `n->l` (NIL = a plain member); added a start item `IDENT ':' expr` and a chain item `sm_more_names ',' IDENT ':' expr`.  (2) a NEW production `smembers type IDENT ':' expr ',' sm_more_names ';'` handles a list whose FIRST declarator is a bitfield.  (3) the existing plain multi-name action was generalized to emit a bitfield (`structaddbitfield`) when a node's `n->l` is set, else `structaddmember` — so the plain-only path is byte-identical (every node keeps `n->l == NIL`, exactly the prior behavior) and an all-bitfield list emits SSA byte-identical to the equivalent separate-declaration form (verified by `diff`).  Lookahead distinguishes the single-bitfield rule (`;` after `expr`) from the new multi (`,` after `expr`), so it is conflict-free.  **THE LATENT BUG (found + fixed in the SAME code):** `sm_more_names` chained new items with `$1->r = n` — writing the HEAD node's link, not the tail's — so a list of 3+ TRAILING declarators (4+ comma-separated members total in one declaration) silently DROPPED its middle members: `struct L { int a, b, c, d; }` registered only 3 members (`alloc 6`, should be 8).  Latent because real `T a, b;` / `struct L *prev, *next;` lists rarely exceed ONE trailing name (the overwrite only bites the 2nd-and-later append); the new multi-declarator bitfield probe's 3-item tail (`n, o:4, r`) was the first construct to hit it.  Fixed all three `sm_more_names ','` chain productions to APPEND at the tail (`Node *tl = $1; while (tl->r) tl = tl->r; tl->r = n;`).  The MP body byte-compare being IDENTICAL proves MP contains no 4+-comma struct member lists (so the correctness fix changes no existing gated output).  **GATED bug-loud** by `minic/dos/examples/bitfield_multidecl_probe.c` (small+medium+compact+large+huge): on the pre-fix compiler the first multi-declarator bitfield is `error:46: parse error` so the program does not build (confirmed by `git stash`-ing the §9e `minic.y` change and recompiling); the probe covers form A all-bitfield / B bitfield+plain / C plain+bitfield / D mixed (bitfield,plain,bitfield,plain), field-independence (assigning `a = 13` to a 3-bit field wraps to `5` AND leaves `b`/`c` untouched — proving the per-field read-modify-write masking), and the four struct `sizeof`s (A=2 B=4 C=4 D=8).  All values are field contents and sizes (not addresses), so the golden is model-independent and byte-identical across all five models (golden ends `bitfield_multidecl_probe done`, no §8y trailing-blank trap).  **VALIDATION:** `make check` green; full gate **422/422 ok** (417 → 422, the 5 new probe entries, no regressions); MP compact body **689,760 BYTE-IDENTICAL** (the chaining fix + bitfield productions never alter MP's codegen → no Victor run); frontend-only (`minic.y`) → no emit audit.  **git scope:** qbe master (`minic.y` = the `smembers` bitfield-list productions + the generalized actions + the `sm_more_names` tail-append chaining fix; new `minic/dos/examples/bitfield_multidecl_probe.c` + `minic/dos/tests/bitfield_multidecl_probe.golden.txt`; 5 `tools/test-dos.sh` entries — NO compiler-backend/qbe/emit/build-script change, NO newlibc-tree change).  **NOTE on conflict figures:** they come from the SYSTEM yacc (`/usr/bin/yacc` = bison): `yacc -v minic/minic.y`, then sum the per-state `N shift/reduce` lines in `y.output` → 117 s/r, 0 r/r.  The vendored `minic/yacc` can no longer parse the current `minic.y` (the §9c finding, [[minic miniyacc and lexer quirks]]).  Rebuild minic staleness-safe: `rm -f minic/minic && touch minic/minic.y && make minic/minic`.  **⇒ Next session — still consumer-driven (pick with the user):** (1) hunt another bounded no-consumer compiler track — the scoping sweep above is a ready menu (block-scope/static-local/`__far`/array fn-ptr VARIABLES; ptr-to-array; unnamed fn-ptr param; compound-literal-array; nested designated init); (2) merge newlibc **PR #24** is ALREADY DONE (`victor9K_newlibc` `46eb8a7`, confirmed §9c/§9e); (3) deepen the capstone (cooked `/dev/console`; a far-code `interrupts.c` model); (4) Victor-native INT 1Ah/16h-free timer/keyboard DOS probes if wanted (the §8l/§8n bare-metal pattern already covers that ground).  NO QBE/minic codegen bug open; NO carried compiler track remains.)
+
+## §9k session notes (2027-01-01) — the value of an assignment, and bit-fields
+
+All in minic, all silent before.  Gate: `assign_value_probe`, five models.
+- The value of `=`, `op=`, `++` and `--` is that of the left side after it,
+  converted to its type (`asgvalue()`).
+- The left side of `op=` is evaluated once.  `a[i++] += x` and `*p++ |= x` ran
+  the side effect twice; so did `(p++)->x = y`, and a struct copied or passed
+  as `*p++`.  `bindlval()` evaluates an address and returns a node that stands
+  for it: use it wherever an lvalue is both read and written.
+- `++` and `--` on a bit-field added to the whole storage unit.
+- A plain or `signed` `int` bit-field is signed.  One of an enum type is
+  unsigned, unless the enum has a negative value, as in GCC.
+- Braces around a local struct's bit-fields overwrote one with the next, and
+  did not convert a value to a member's type.
+
+Left alone: `static struct S s = {...};` inside a function does not parse.
+
+`tools/gccdg/sweep.sh` and `run.sh` work in parallel (`JOBS`, `LANES`).
+
+**Checks.**  test-dos 612; `make check`; conflicts 115; C-Kermit 24/24;
+MicroPython body 423,440 → 422,960, and on the Victor its output is the same as
+the old build's, and as host python3's for what this build supports.
 
 ## §9j session notes (2026-12-31) — C-Kermit's libc fill, and four bugs it found
 

@@ -230,6 +230,9 @@ struct Node {
 };
 
 enum { NLONG = 1, NUNS = 2 };
+/* A node whose expression was already evaluated: u.s is its value (or, under
+ * an lval(), its address, with nlong = lval_storage_far).  See bindlval. */
+enum { BOUND = 1 };
 #define NTYPE(n) (((n)->nlong & NLONG ? LNG : INT) | \
 	((n)->nlong & NUNS ? UNSIGNED : 0))
 
@@ -326,6 +329,7 @@ struct {
 int renamestksp = 0;
 int rename_serial = 0;   /* monotonic counter for unique mangled names */
 Symb expr(Node *), lval(Node *);
+static Node *bindlval(Node *);
 void branch(Node *, int, int);
 int stmt(Stmt *, int, int);
 void emit_struct_copy(Symb, Symb);
@@ -336,6 +340,9 @@ FILE *of;
 int line;
 int lbl, tmp, nglo;
 int enumval; /* Current enum value */
+int enumneg; /* ... and whether the enum has a negative one */
+char enumtag[NString]; /* ... and its tag */
+Node *negenums; /* the tags of enums with negative values */
 int cur_fn_interrupt; /* 1 if current function has __attribute__((interrupt)) */
 int cur_fn_weak;      /* 1 if current function has __attribute__((weak)) */
 /* §8r: an __attribute__((...)) on a function-POINTER parameter's pointee
@@ -511,6 +518,7 @@ struct {
 	                      * by typhget() into g_td_fpid so a variable/member
 	                      * declared with the typedef name inherits the proto
 	                      * and its indirect-call args are coerced (§2q gap). */
+	int isenum;          /* an enum without negative values */
 } typh[NTyp];
 
 /* Set by typhget() (i.e. whenever the lexer resolves a TNAME) to the
@@ -526,6 +534,10 @@ int parsed_arraydim;   /* g_td_arraydim of the file-scope declaration being
                         * clears g_td_arraydim on any type keyword, e.g. a
                         * `(void *)` cast inside the initializer). */
 unsigned g_td_arrayelem = 0;
+/* Whether the last type name or keyword was that of an enum without negative
+ * values, and the same when the last `:` was read.  A bit-field of such a
+ * type is unsigned, as in GCC: `enum {A,B,C,D} e:2` holds D. */
+int g_td_enum, bf_enum;
 int g_td_fpid = -1;  /* fn-ptr proto index of the typedef the lexer last
                       * resolved to a TNAME (§2s), or -1.  Consumed by the
                       * var/member declaration rules to inherit the proto;
@@ -1201,6 +1213,8 @@ structaddbitfield(int sidx, char *name, unsigned ctyp, int width)
 		return;
 	}
 
+	if (bf_enum && KIND(ctyp) == INT)
+		ctyp |= UNSIGNED;
 	m = &structh[sidx].members[structh[sidx].nmembers];
 	strcpy(m->name, name);
 	m->ctyp = ctyp;
@@ -1336,6 +1350,7 @@ typhadd(char *v, unsigned ctyp)
 			typh[h].arraydim = 0;
 			typh[h].arrayelem = 0;
 			typh[h].fpid = -1;
+			typh[h].isenum = 0;
 			return;
 		}
 		if (strcmp(typh[h].v, v) == 0)
@@ -1363,6 +1378,7 @@ typhadd_array(char *v, unsigned elemctyp, int dim)
 			typh[h].arraydim = dim;
 			typh[h].arrayelem = elemctyp;
 			typh[h].fpid = -1;
+			typh[h].isenum = 0;
 			return;
 		}
 		if (strcmp(typh[h].v, v) == 0)
@@ -1370,6 +1386,41 @@ typhadd_array(char *v, unsigned elemctyp, int dim)
 		h = (h+1) % NTyp;
 	} while(h != h0);
 	die("too many typedefs");
+}
+
+/* At the end of an enum's list: remember its tag if it has negative values. */
+static void
+enumend(void)
+{
+	Node *n;
+
+	if (!enumneg || !enumtag[0])
+		return;
+	n = mknode('V', negenums, 0);
+	strcpy(n->u.v, enumtag);
+	negenums = n;
+}
+
+/* The type `enum tag`, for g_td_enum. */
+static void
+enumuse(char *tag)
+{
+	Node *n;
+
+	for (n = negenums; n; n = n->l)
+		if (strcmp(n->u.v, tag) == 0)
+			g_td_enum = 0;
+}
+
+/* Say that the typedef v, just added, is an enum (see g_td_enum). */
+static void
+typhset_enum(char *v)
+{
+	unsigned h;
+
+	for (h = hash(v) % NTyp; strcmp(typh[h].v, v) != 0; h = (h+1) % NTyp)
+		;
+	typh[h].isenum = 1;
 }
 
 int
@@ -1385,6 +1436,7 @@ typhget(char *v, unsigned *ctyp)
 			g_td_arraydim = typh[h].arraydim;
 			g_td_arrayelem = typh[h].arrayelem;
 			g_td_fpid = typh[h].fpid;
+			g_td_enum = typh[h].isenum;
 			return 1;
 		}
 		if (typh[h].v[0] == 0)
@@ -1964,8 +2016,8 @@ agg_arm(Node *n)
 	return KIND(t) == STRUCT_T || KIND(t) == UNION_T;
 }
 
-unsigned
-typeof_expr(Node *n)
+static unsigned
+dryrun(Symb (*f)(Node *), Node *n)
 {
 	FILE *save_of = of, *nullf;
 	int save_tmp = tmp, save_lbl = lbl, save_clit = clit;
@@ -1974,7 +2026,7 @@ typeof_expr(Node *n)
 	nullf = fopen("/dev/null", "w");
 	if (nullf)
 		of = nullf;
-	s = expr(n);
+	s = f(n);
 	of = save_of;
 	if (nullf)
 		fclose(nullf);
@@ -1982,6 +2034,19 @@ typeof_expr(Node *n)
 	lbl = save_lbl;
 	clit = save_clit;
 	return s.ctyp;
+}
+
+unsigned
+typeof_expr(Node *n)
+{
+	return dryrun(expr, n);
+}
+
+/* ... and of an lvalue, which may be an aggregate. */
+static unsigned
+typeof_lval(Node *n)
+{
+	return dryrun(lval, n);
 }
 
 int
@@ -3291,15 +3356,16 @@ coerce_arg(Symb s, unsigned ptyp)
 static Symb
 eval_arg(Node *a)
 {
-	Symb s = expr(a->l);
+	Node *e = a->l->op == '@' || a->l->op == '.' ? bindlval(a->l) : a->l;
+	Symb s = expr(e);
 	if (is_aggr(s.ctyp)) {
-		int op = a->l->op;
+		int op = e->op;
 		/* expr() already yields the result-slot address for a call /
 		 * indirect call / compound literal; for an lvalue (V/@/.) it
 		 * loaded a scalar word, so re-derive the address (that dead load
 		 * is DCE'd).  Re-running lval on C/I/L would emit it twice. */
-		if (op != 'C' && op != 'I' && op != 'L')
-			s = lval(a->l);
+		if (op != 'C' && op != 'I' && op != 'L' && op != '=' && op != '?')
+			s = lval(e);
 	}
 	return s;
 }
@@ -3673,6 +3739,8 @@ far_ptr_offset_binop(int op, Symb dst, Symb lhs, Symb rhs)
 static void clit_store(const char *, int, unsigned, Symb, int, char);
 static int strlit_decode(int, unsigned char *, int);
 static void emit_clit_array(const char *, int, unsigned, int, Node *, int, char);
+static Symb asgconv(Node *, Symb, unsigned);
+static void bfstore(struct Member *, Symb, Symb);
 static void
 emit_clit_aggr(const char *dst, int base_off, int sidx, Node *init)
 {
@@ -3729,7 +3797,17 @@ emit_clit_aggr(const char *dst, int base_off, int sidx, Node *init)
 			emit_clit_aggr(dst, off, DREF(m->ctyp), item->l);
 		} else {
 			val = expr(item);
-			clit_store(dst, off, m->ctyp, val, far, klass);
+			if (m->bitwidth) {
+				Symb a;
+
+				a.t = Tmp;
+				a.u.n = tmp++;
+				a.ctyp = m->ctyp | (far ? FAR : 0);
+				fprintf(of, "\t%%t%d =%c add %s, %d\n",
+					a.u.n, klass, dst, off);
+				bfstore(m, asgconv(item, val, m->ctyp), a);
+			} else
+				clit_store(dst, off, m->ctyp, val, far, klass);
 		}
 
 		i = midx + 1;
@@ -3745,8 +3823,8 @@ clit_store(const char *dst, int off, unsigned ctyp, Symb val, int far, char klas
 {
 	char tc = irtyp(ctyp);
 
-	if (ISBOOL(ctyp))
-		val = tobool(0, val);
+	if (KIND(ctyp) == CHR || KIND(ctyp) == INT || KIND(ctyp) == LNG)
+		val = asgconv(0, val, ctyp);
 	/* storef has no float/double form; far float members
 	 * (no in-tree consumer) keep the plain store, as before. */
 	const char *spfx = (far && tc != 's' && tc != 'd') ? "storef" : "store";
@@ -3795,6 +3873,248 @@ emit_clit_array(const char *dst, int base_off, unsigned elem, int count,
 	}
 }
 
+/* Convert the value s0 of the expression n (0 if there is none) to the
+ * arithmetic type `to`, for a store.  A char is left to the store to
+ * truncate; pointers are not touched. */
+static Symb
+asgconv(Node *n, Symb s0, unsigned to)
+{
+	if (ISBOOL(to)) {
+		s0 = tobool(n, s0);
+	} else
+	/* Float/int conversions */
+	if (ISFLOAT(to) && !ISFLOAT(s0.ctyp)) {
+		/* Convert int to float/double */
+		fprintf(of, "\t%%t%d =%c ", tmp, irtyp(to));
+		fprintf(of, "%s ", itofop(s0));
+		psymb(s0);
+		fprintf(of, "\n");
+		s0.t = Tmp;
+		s0.ctyp = to;
+		s0.u.n = tmp++;
+	} else if (!ISFLOAT(to) && ISFLOAT(s0.ctyp)) {
+		/* Convert float/double to int (opkls: a char/short target
+		 * converts at word width, `=h stosi` is not a QBE class) */
+		fprintf(of, "\t%%t%d =%c ", tmp, opkls(to));
+		fprintf(of, "%s ", ftoiop(to));
+		psymb(s0);
+		fprintf(of, "\n");
+		s0.t = Tmp;
+		s0.ctyp = to;
+		s0.u.n = tmp++;
+	} else if (ISFLOAT(to) && ISFLOAT(s0.ctyp)
+	           && (KIND(to) == LNG) != (KIND(s0.ctyp) == LNG)) {
+		/* Convert between float and double.  Compare only the
+		 * floating PRECISION (double = KIND LNG, float = KIND INT),
+		 * not the full ctyp — under a far-data model the RHS value
+		 * carries an extra FAR bit, so `float = float` must NOT be
+		 * mistaken for a precision change and emit a bogus truncd. */
+		fprintf(of, "\t%%t%d =%c ", tmp, irtyp(to));
+		if (KIND(to) == LNG)
+			fprintf(of, "exts ");  /* float to double */
+		else
+			fprintf(of, "truncd ");  /* double to float */
+		psymb(s0);
+		fprintf(of, "\n");
+		s0.t = Tmp;
+		s0.ctyp = to;
+		s0.u.n = tmp++;
+	} else if (KIND(to) == LNG &&
+	           (KIND(s0.ctyp) == INT || KIND(s0.ctyp) == CHR) &&
+	           !ISFLOAT(to)) {
+		/* Widen int/short/char RHS to long, by its own
+		 * signedness.  The narrow value sits in a `w` temp
+		 * (loaded zero/sign-extended to 16 bits). */
+		widen_int_to_long(&s0);
+	} else if (KIND(to) != LNG && KIND(s0.ctyp) == LNG && !ISFLOAT(s0.ctyp)) {
+		/* Implicit narrowing from long to int/short/char.
+		 * QBE requires the value width to match the store, so emit a
+		 * truncating copy.  Result type matches the LHS. */
+		fprintf(of, "\t%%t%d =w copy ", tmp);
+		psymb(s0);
+		fprintf(of, "\n");
+		s0.t = Tmp;
+		s0.ctyp = (KIND(to) == CHR) ? CHR : INT;
+		s0.u.n = tmp++;
+	} else if (KIND(to) == CHR && KIND(s0.ctyp) == INT) {
+		/* Truncate int to char - no explicit conversion needed */
+		/* QBE will handle truncation in storeb */
+	} else if (KIND(to) == INT && KIND(s0.ctyp) == CHR) {
+		/* Extend char to int.  An UNSIGNED char (uint8_t) must
+		 * zero-extend (extub) — the byte already sits zero-extended
+		 * in a `w` temp (loadub/loadfb both clear the high byte), so
+		 * sign-extending its low byte would corrupt any value with
+		 * bit 7 set (e.g. a 0x8D table index → 0xFF8D).  Signed char
+		 * keeps extsb. */
+		fprintf(of, "\t%%t%d =w %s ", tmp, ISUNSIGNED(s0.ctyp) ? "extub" : "extsb");
+		psymb(s0);
+		fprintf(of, "\n");
+		s0.t = Tmp;
+		s0.ctyp = INT;
+		s0.u.n = tmp++;
+	}
+	return s0;
+}
+
+/* The value of an assignment that stored s in an lvalue of type `to`: that
+ * of the lvalue after it (C11 6.5.16p3).  `from` is the type the right side
+ * had. */
+static Symb
+asgvalue(Symb s, unsigned to, unsigned from)
+{
+	unsigned t, ct;
+
+	t = to & ~QVOLATILE;
+	/* On a pointer lvalue FAR may speak of the place, not the value. */
+	if (KIND(t) != PTR)
+		t &= ~FAR;
+	else if (KIND(from) == PTR)
+		t = (t & ~FAR) | ISFAR(from);
+	else if (!NEAR_DATA())
+		t = (t & ~FAR) | ISFAR(IDIR(DREF(t)));
+	if (s.t == Con && !ISFLOAT(t) && KIND(t) != PTR && KIND(t) != FUN)
+		s.u.n = constcast(s.u.n, t, &ct);
+	s.ctyp = t;
+	if (s.t != Con)
+		cleanchar(&s);
+	return s;
+}
+
+/* A copy of the lvalue n with its address already evaluated, so that reading
+ * it and then writing it runs its side effects once. */
+static Node *
+bindlval(Node *n)
+{
+	Node *b, *v;
+
+	for (v = n; v->op == '.'; v = v->l)
+		;
+	if (v->op == 'V' || (n->op != '@' && n->op != '.'))
+		return n;
+	b = mknode(BOUND, 0, 0);
+	if (n->op == '@')
+		b->u.s = expr(n->l);
+	else {
+		b->u.s = lval(n->l);
+		b->nlong = lval_storage_far;
+	}
+	return mknode(n->op, b, n->r);
+}
+
+/* `n + 1` or `n - 1` stored in n */
+static Node *
+mkincdec(Node *n, int op)
+{
+	Node *one;
+
+	one = mknode('N', 0, 0);
+	one->u.n = 1;
+	return mknode('=', n, mknode(op, n, one));
+}
+
+/* The bit-field that the lvalue n names, or 0. */
+static struct Member *
+bfmember(Node *n)
+{
+	unsigned t;
+	int i;
+
+	if (n->op != '.')
+		return 0;
+	t = typeof_lval(n->l);
+	if (KIND(t) != STRUCT_T && KIND(t) != UNION_T)
+		return 0;
+	i = structfindmember(DREF(t), n->r->u.v);
+	if (i < 0 || !structh[DREF(t)].members[i].bitwidth)
+		return 0;
+	return &structh[DREF(t)].members[i];
+}
+
+static Symb
+bfop(struct Member *m, char *op, Symb s, unsigned long arg)
+{
+	Symb d;
+
+	d.t = Tmp;
+	d.u.n = tmp++;
+	d.ctyp = m->ctyp;
+	fprintf(of, "\t");
+	psymb(d);
+	fprintf(of, " =%c %s ", opkls(m->ctyp), op);
+	psymb(s);
+	fprintf(of, ", %lu\n", arg);
+	return d;
+}
+
+/* The value of the bit-field m, whose bits start at bit `off` of s. */
+static Symb
+bfextract(struct Member *m, Symb s, int off)
+{
+	int w;
+
+	w = opkls(m->ctyp) == 'l' ? 32 : 16;
+	if (ISUNSIGNED(m->ctyp)) {
+		if (off > 0)
+			s = bfop(m, "shr", s, off);
+		s = bfop(m, "and", s, (1UL << m->bitwidth) - 1);
+	} else {
+		if (off + m->bitwidth < w)
+			s = bfop(m, "shl", s, w - off - m->bitwidth);
+		s = bfop(m, "sar", s, w - m->bitwidth);
+	}
+	s.ctyp = m->ctyp & ~QVOLATILE;
+	/* The signed type holds every value of a field narrower than it
+	 * (C11 6.3.1.1). */
+	if (KIND(m->ctyp) != CHR && m->bitwidth < w)
+		s.ctyp &= ~UNSIGNED;
+	return s;
+}
+
+/* Store v in the bit-field m, whose storage unit is at the address `a` (an
+ * lval() of the member). */
+static void
+bfstore(struct Member *m, Symb v, Symb a)
+{
+	Symb old;
+	unsigned long mask, unit;
+	int far;
+
+	/* In a far-data model even a local's address is far, unless it is a
+	 * near global's (-G). */
+	far = ISFAR(a.ctyp) || FARSTORAGE(a) || (!NEAR_DATA() && !neargloaddr(a));
+	mask = (1UL << m->bitwidth) - 1;
+	unit = (1UL << (8 * SIZE(m->ctyp))) - 1;
+	old.t = Tmp;
+	old.u.n = tmp++;
+	old.ctyp = m->ctyp | ISVOLATILE(a.ctyp);
+	a.ctyp = far ? IDIR_FAR(m->ctyp) : IDIR(m->ctyp) & ~FAR;
+	if (far)
+		loadfar(old, a);
+	else
+		load(old, a);
+	v = bfop(m, "and", v, mask);
+	if (m->bitoffset > 0)
+		v = bfop(m, "shl", v, m->bitoffset);
+	old = bfop(m, "and", old, unit & ~(mask << m->bitoffset));
+	fprintf(of, "\t%%t%d =%c or ", tmp, opkls(m->ctyp));
+	psymb(old);
+	fprintf(of, ", ");
+	psymb(v);
+	fprintf(of, "\n");
+	v.t = Tmp;
+	v.u.n = tmp++;
+	v.ctyp = m->ctyp;
+	if (far)
+		storefar(v, a);
+	else {
+		fprintf(of, "\tstore%c ", irtyp(m->ctyp));
+		psymb(v);
+		fprintf(of, ", ");
+		psymb(a);
+		fprintf(of, "\n");
+	}
+}
+
 Symb
 expr(Node *n)
 {
@@ -3815,6 +4135,8 @@ expr(Node *n)
 		['n'] = "cne",
 	};
 	Symb sr, s0, s1, sl;
+	struct Member *bf;
+	unsigned rtyp;
 	int o, l;
 	int s1_far_storage = 0, uns;
 	char ty[2];
@@ -3826,6 +4148,9 @@ expr(Node *n)
 
 	case 0:
 		abort();
+
+	case BOUND:
+		return n->u.s;
 
 	case ',':
 		/* Comma operator: evaluate left, discard, return right */
@@ -4436,40 +4761,8 @@ expr(Node *n)
 				load(sr, addr);
 
 			/* Handle bitfield extraction */
-			if (m->bitwidth > 0) {
-				Symb shifted, masked;
-				unsigned long bitmask;
-
-				/* Shift right to bring bits to position 0 */
-				if (m->bitoffset > 0) {
-					shifted.t = Tmp;
-					shifted.u.n = tmp++;
-					shifted.ctyp = m->ctyp;
-					fprintf(of, "\t");
-					psymb(shifted);
-					fprintf(of, " =%c shr ", opkls(m->ctyp));
-					psymb(sr);
-					fprintf(of, ", %d\n", m->bitoffset);
-					sr = shifted;
-				}
-
-				/* Mask to extract only the bitfield bits */
-				bitmask = (1UL << m->bitwidth) - 1;
-				masked.t = Tmp;
-				masked.u.n = tmp++;
-				masked.ctyp = m->ctyp;
-				fprintf(of, "\t");
-				psymb(masked);
-				fprintf(of, " =%c and ", opkls(m->ctyp));
-				psymb(sr);
-				fprintf(of, ", %lu\n", bitmask);
-				sr = masked;
-				/* The signed type holds every value of a field
-				 * narrower than it (C11 6.3.1.1). */
-				if (KIND(m->ctyp) != CHR
-				 && m->bitwidth < (KIND(m->ctyp) == LNG ? 32 : 16))
-					sr.ctyp &= ~UNSIGNED;
-			}
+			if (m->bitwidth > 0)
+				sr = bfextract(m, sr, m->bitoffset);
 			/* The result of reading a volatile lvalue is an ordinary
 			 * unqualified rvalue (C11 6.3.2.1): strip QVOLATILE (from a
 			 * volatile member m->ctyp or a volatile aggregate s0) so it
@@ -4600,159 +4893,29 @@ expr(Node *n)
 			break;
 		}
 
-		/* Check for bitfield assignment */
-		if (n->l->op == '.') {
-			/* Get the struct and member info */
-			Symb s_struct = lval(n->l->l);
-			if (KIND(s_struct.ctyp) == STRUCT_T || KIND(s_struct.ctyp) == UNION_T) {
-				int sidx = DREF(s_struct.ctyp);
-				char *mname = n->l->r->u.v;
-				int i;
-				struct Member *m = NULL;
-
-				/* Find member */
-				for (i = 0; i < structh[sidx].nmembers; i++) {
-					if (strcmp(structh[sidx].members[i].name, mname) == 0) {
-						m = &structh[sidx].members[i];
-						break;
-					}
-				}
-
-				if (m && m->bitwidth > 0) {
-					/* Bitfield assignment - read-modify-write */
-					Symb addr, oldval, newval, clearmask, shifted, merged;
-					unsigned long mask, invmask;
-					/* !NEAR_DATA(): local aggregate addresses are far Kl too. */
-					int base_far = ISFAR(s_struct.ctyp) || FARSTORAGE(s_struct) || (!NEAR_DATA() && !neargloaddr(s_struct));
-					char klass = base_far ? 'l' : 'w';
-					unsigned ptyp = base_far
-					    ? IDIR_FAR(m->ctyp)
-					    : (IDIR(m->ctyp) & ~FAR);
-
-					/* Get the storage unit address.  Mirror s_struct's
-					 * FAR-ness onto addr so the add width matches and
-					 * downstream load/store picks the right op. */
-					if (m->offset > 0) {
-						addr.t = Tmp;
-						addr.u.n = tmp++;
-						addr.ctyp = ptyp;
-						fprintf(of, "\t");
-						psymb(addr);
-						fprintf(of, " =%c add ", klass);
-						psymb(s_struct);
-						fprintf(of, ", %d\n", m->offset);
-					} else {
-						addr = s_struct;
-						addr.ctyp = ptyp;
-					}
-
-					/* Evaluate RHS; a float RHS converts to the field's
-					 * integer type first (`bf = 0.2`, gcc.dg c99-bool-3)
-					 * -- the mask `and` below is an integer op. */
-					s0 = expr(n->r);
-					if (ISBOOL(m->ctyp))
-						s0 = tobool(n->r, s0);
-					if (ISFLOAT(s0.ctyp)) {
-						fprintf(of, "\t%%t%d =%c %s ", tmp, opkls(m->ctyp), ftoiop(m->ctyp));
-						psymb(s0);
-						fprintf(of, "\n");
-						s0.t = Tmp;
-						s0.ctyp = m->ctyp;
-						s0.u.n = tmp++;
-					}
-
-					/* Load current storage unit value.  addr is far
-					 * (ptyp = IDIR_FAR) under any far-data model, so the
-					 * RMW must go through loadfar/storefar — a near
-					 * load/store would hit only the offset against DS and
-					 * silently read/write the wrong segment.  Mirror the
-					 * bitfield READ path above. */
-					oldval.t = Tmp;
-					oldval.u.n = tmp++;
-					oldval.ctyp = m->ctyp;
-					if (base_far)
-						loadfar(oldval, addr);
-					else
-						load(oldval, addr);
-
-					/* Create masks */
-					mask = (1UL << m->bitwidth) - 1;
-					invmask = ~(mask << m->bitoffset);
-					/* Truncate invmask to type size */
-					if (SIZE(m->ctyp) == 1)
-						invmask &= 0xFF;
-					else if (SIZE(m->ctyp) == 2)
-						invmask &= 0xFFFF;
-					else if (SIZE(m->ctyp) == 4)
-						invmask &= 0xFFFFFFFF;
-
-					/* Clear old bitfield bits: oldval & ~(mask << offset) */
-					clearmask.t = Tmp;
-					clearmask.u.n = tmp++;
-					clearmask.ctyp = m->ctyp;
-					fprintf(of, "\t");
-					psymb(clearmask);
-					fprintf(of, " =%c and ", opkls(m->ctyp));
-					psymb(oldval);
-					fprintf(of, ", %lu\n", invmask);
-
-					/* Mask the new value: newval & mask */
-					newval.t = Tmp;
-					newval.u.n = tmp++;
-					newval.ctyp = m->ctyp;
-					fprintf(of, "\t");
-					psymb(newval);
-					fprintf(of, " =%c and ", opkls(m->ctyp));
-					psymb(s0);
-					fprintf(of, ", %lu\n", mask);
-
-					/* Shift new value to position: newval << offset */
-					if (m->bitoffset > 0) {
-						shifted.t = Tmp;
-						shifted.u.n = tmp++;
-						shifted.ctyp = m->ctyp;
-						fprintf(of, "\t");
-						psymb(shifted);
-						fprintf(of, " =%c shl ", opkls(m->ctyp));
-						psymb(newval);
-						fprintf(of, ", %d\n", m->bitoffset);
-					} else {
-						shifted = newval;
-					}
-
-					/* Merge: cleared | shifted */
-					merged.t = Tmp;
-					merged.u.n = tmp++;
-					merged.ctyp = m->ctyp;
-					fprintf(of, "\t");
-					psymb(merged);
-					fprintf(of, " =%c or ", opkls(m->ctyp));
-					psymb(clearmask);
-					fprintf(of, ", ");
-					psymb(shifted);
-					fprintf(of, "\n");
-
-					/* Store back (far when the base address is far). */
-					if (base_far) {
-						storefar(merged, addr);
-					} else {
-						fprintf(of, "\tstore%c ", irtyp(m->ctyp));
-						psymb(merged);
-						fprintf(of, ", ");
-						psymb(addr);
-						fprintf(of, "\n");
-					}
-
-					sr = s0;  /* Assignment returns the assigned value */
-					break;
-				}
-			}
+		/* `l op= r` is parsed as `l = l op r` with one node for both l:
+		 * evaluate its address once (C11 6.5.16.2p3). */
+		if (n->r->l == n->l && strchr("+-*/%&|^LR", n->r->op)) {
+			Node *l1 = bindlval(n->l);
+			n = mknode('=', l1, mknode(n->r->op, l1, n->r->r));
 		}
+
+		bf = bfmember(n->l);
+		if (bf) {
+			s1 = lval(n->l);
+			s0 = asgconv(n->r, expr(n->r), bf->ctyp);
+			bfstore(bf, s0, s1);
+			sr = bfextract(bf, s0, 0);
+			break;
+		}
+
+		/* A struct copy takes the address of its source as well. */
+		if (n->r->op == '@' || n->r->op == '.')
+			n = mknode('=', n->l, bindlval(n->r));
 
 		s0 = expr(n->r);
 		s1 = lval(n->l);
 		s1_far_storage = lval_storage_far;  /* capture before any further expr/lval */
-		sr = s0;
 
 		/* Struct/union assignment: emit a multi-step copy.  The
 		 * normal single-store path uses irtyp(STRUCT_T) which gives
@@ -4764,16 +4927,15 @@ expr(Node *n)
 			Symb src_addr;
 
 			/* Get RHS address.  For most cases the RHS is `*ptr` or
-			 * an identifier — lval is idempotent there.  For chained
-			 * assignment `a = b = c`, the inner `b = c` already
-			 * ran during expr(n->r); use b's address as source.  For
+			 * an identifier — lval is idempotent there (bindlval).
+			 * For chained assignment `a = b = c`, the inner `b = c`
+			 * already ran and yielded b's address.  For
 			 * a struct-returning call (`x = f();`), expr(n->r) above
 			 * already allocated the result slot and left its address
 			 * in s0 — re-running lval would emit the call a second
 			 * time, so reuse s0 directly. */
-			if (n->r->op == '=')
-				src_addr = lval(n->r->l);
-			else if (n->r->op == 'C' || n->r->op == 'I' || n->r->op == '?')
+			if (n->r->op == '=' || n->r->op == 'C' || n->r->op == 'I'
+			|| n->r->op == '?')
 				src_addr = s0;
 			else
 				src_addr = lval(n->r);
@@ -4784,80 +4946,8 @@ expr(Node *n)
 		}
 		/* Type conversions for assignment */
 
-		if (ISBOOL(s1.ctyp)) {
-			sr = s0 = tobool(n->r, s0);
-		} else
-		/* Float/int conversions */
-		if (ISFLOAT(s1.ctyp) && !ISFLOAT(s0.ctyp)) {
-			/* Convert int to float/double */
-			fprintf(of, "\t%%t%d =%c ", tmp, irtyp(s1.ctyp));
-			fprintf(of, "%s ", itofop(s0));
-			psymb(s0);
-			fprintf(of, "\n");
-			s0.t = Tmp;
-			s0.ctyp = s1.ctyp;
-			s0.u.n = tmp++;
-		} else if (!ISFLOAT(s1.ctyp) && ISFLOAT(s0.ctyp)) {
-			/* Convert float/double to int (opkls: a char/short target
-			 * converts at word width, `=h stosi` is not a QBE class) */
-			fprintf(of, "\t%%t%d =%c ", tmp, opkls(s1.ctyp));
-			fprintf(of, "%s ", ftoiop(s1.ctyp));
-			psymb(s0);
-			fprintf(of, "\n");
-			s0.t = Tmp;
-			s0.ctyp = s1.ctyp;
-			s0.u.n = tmp++;
-		} else if (ISFLOAT(s1.ctyp) && ISFLOAT(s0.ctyp)
-		           && (KIND(s1.ctyp) == LNG) != (KIND(s0.ctyp) == LNG)) {
-			/* Convert between float and double.  Compare only the
-			 * floating PRECISION (double = KIND LNG, float = KIND INT),
-			 * not the full ctyp — under a far-data model the RHS value
-			 * carries an extra FAR bit, so `float = float` must NOT be
-			 * mistaken for a precision change and emit a bogus truncd. */
-			fprintf(of, "\t%%t%d =%c ", tmp, irtyp(s1.ctyp));
-			if (KIND(s1.ctyp) == LNG)
-				fprintf(of, "exts ");  /* float to double */
-			else
-				fprintf(of, "truncd ");  /* double to float */
-			psymb(s0);
-			fprintf(of, "\n");
-			s0.t = Tmp;
-			s0.ctyp = s1.ctyp;
-			s0.u.n = tmp++;
-		} else if (KIND(s1.ctyp) == LNG &&
-		           (KIND(s0.ctyp) == INT || KIND(s0.ctyp) == CHR) &&
-		           !ISFLOAT(s1.ctyp)) {
-			/* Widen int/short/char RHS to long, by its own
-			 * signedness.  The narrow value sits in a `w` temp
-			 * (loaded zero/sign-extended to 16 bits). */
-			widen_int_to_long(&s0);
-		} else if (KIND(s1.ctyp) != LNG && KIND(s0.ctyp) == LNG && !ISFLOAT(s0.ctyp)) {
-			/* Implicit narrowing from long to int/short/char.
-			 * QBE requires the value width to match the store, so emit a
-			 * truncating copy.  Result type matches the LHS. */
-			fprintf(of, "\t%%t%d =w copy ", tmp);
-			psymb(s0);
-			fprintf(of, "\n");
-			s0.t = Tmp;
-			s0.ctyp = (KIND(s1.ctyp) == CHR) ? CHR : INT;
-			s0.u.n = tmp++;
-		} else if (KIND(s1.ctyp) == CHR && KIND(s0.ctyp) == INT) {
-			/* Truncate int to char - no explicit conversion needed */
-			/* QBE will handle truncation in storeb */
-		} else if (KIND(s1.ctyp) == INT && KIND(s0.ctyp) == CHR) {
-			/* Extend char to int.  An UNSIGNED char (uint8_t) must
-			 * zero-extend (extub) — the byte already sits zero-extended
-			 * in a `w` temp (loadub/loadfb both clear the high byte), so
-			 * sign-extending its low byte would corrupt any value with
-			 * bit 7 set (e.g. a 0x8D table index → 0xFF8D).  Signed char
-			 * keeps extsb. */
-			fprintf(of, "\t%%t%d =w %s ", tmp, ISUNSIGNED(s0.ctyp) ? "extub" : "extsb");
-			psymb(s0);
-			fprintf(of, "\n");
-			s0.t = Tmp;
-			s0.ctyp = INT;
-			s0.u.n = tmp++;
-		}
+		rtyp = s0.ctyp;
+		s0 = asgconv(n->r, s0, s1.ctyp);
 		if (s0.ctyp != IDIR(NIL) || KIND(s1.ctyp) != PTR)
 		if (s1.ctyp != IDIR(NIL) || KIND(s0.ctyp) != PTR)
 		/* Null pointer constant: integer constant 0 may be assigned to any pointer
@@ -4901,12 +4991,19 @@ expr(Node *n)
 		 * symbol, or a volatile-qualified deref (`*p` with p a
 		 * `volatile T *`, whose pointee QVOLATILE rides on s1.ctyp). */
 		fprintf(of, "%s", (symb_isvolatile(s1) || ISVOLATILE(s1.ctyp)) ? "volatile " : "");
-		goto Args;
+		psymb(s0);
+		fprintf(of, ", ");
+		psymb(s1);
+		fprintf(of, "\n");
+		sr = asgvalue(s0, s1.ctyp, rtyp);
+		break;
 
 	case 'p':
 	case 'm':
 		/* Prefix increment/decrement: ++i, --i */
 		o = n->op == 'p' ? '+' : '-';
+		if (bfmember(n->l))
+			return expr(mkincdec(bindlval(n->l), o));
 		sl = lval(n->l);
 		s0.t = Tmp;
 		s0.u.n = tmp++;
@@ -4973,13 +5070,19 @@ expr(Node *n)
 		fprintf(of, ", ");
 		psymb(sl);
 		fprintf(of, "\n");
-		/* Return new value (sr is already the result) */
+		sr = asgvalue(sr, sl.ctyp, sr.ctyp);
 		break;
 
 	case 'P':
 	case 'M':
 		/* Postfix increment/decrement: i++, i-- */
 		o = n->op == 'P' ? '+' : '-';
+		if (bfmember(n->l)) {
+			Node *l1 = bindlval(n->l);
+			sr = expr(l1);
+			expr(mkincdec(l1, o));
+			return sr;
+		}
 		sl = lval(n->l);
 		s0.t = Tmp;
 		s0.u.n = tmp++;
@@ -5200,7 +5303,6 @@ expr(Node *n)
 			/* Signed integer comparison or other operations */
 			fprintf(of, " %s%s ", otoa[o], ty);
 		}
-	Args:
 		psymb(s0);
 		fprintf(of, ", ");
 		psymb(s1);
@@ -5257,6 +5359,9 @@ lval(Node *n)
 	switch (n->op) {
 	default:
 		die("invalid lvalue");
+	case BOUND:
+		lval_storage_far = n->nlong;
+		return n->u.s;
 	case 'C':
 	case 'I':
 		/* A call is an lvalue only when it returns a struct/union by
@@ -5684,7 +5789,8 @@ stmt(Stmt *s, int b, int c)
 			Node *rv = (Node *)s->p1;
 			if (!rv)
 				die("return; in struct-returning function");
-			if (rv->op == 'C' || rv->op == 'I' || rv->op == '?')
+			if (rv->op == 'C' || rv->op == 'I' || rv->op == '?'
+			|| rv->op == '=')
 				src = expr(rv);
 			else
 				src = lval(rv);
@@ -8639,11 +8745,11 @@ type_and_ident_noattr: type IDENT
 	parsed_arrayelem = g_td_arrayelem;
 };
 
-edcl: enumstart enums '}' ';'
+edcl: enumstart enums '}' ';'  { enumend(); }
     ;
 
-enumstart: ENUM IDENT '{'  { enumval = 0; }
-         | ENUM '{'         { enumval = 0; }
+enumstart: ENUM IDENT '{'  { enumval = enumneg = 0; strcpy(enumtag, $2->u.v); }
+         | ENUM '{'         { enumval = enumneg = enumtag[0] = 0; }
          ;
 
 enums: enum
@@ -8674,6 +8780,8 @@ enum: IDENT
 	 * stays a left-to-right list with each name registered as it
 	 * reduces. */
 	enumval = const_eval($3);
+	if (enumval < 0)
+		enumneg = 1;
 	varadd($1->u.v, enumval, INT, 0);
 	{
 		unsigned eh0 = hash($1->u.v), eh = eh0;
@@ -8891,6 +8999,8 @@ ext_decl: IDENT                 { $$ = kr_name_node($1->u.v, 0); }
 tdcl: TYPEDEF type IDENT ';'
 {
 	typhadd($3->u.v, $2);
+	if (g_td_enum && $2 == INT)
+		typhset_enum($3->u.v);
 }
     | TYPEDEF type IDENT '[' expr ']' ';'
 {
@@ -8901,7 +9011,7 @@ tdcl: TYPEDEF type IDENT ';'
 		die("invalid void array typedef");
 	typhadd_array($3->u.v, $2, const_eval($5));
 }
-    | TYPEDEF ENUM IDENT IDENT ';' { typhadd($4->u.v, INT); }
+    | TYPEDEF ENUM IDENT IDENT ';' { enumuse($3->u.v); typhadd($4->u.v, INT); if (g_td_enum) typhset_enum($4->u.v); }
     | TYPEDEF STRUCT IDENT IDENT ';' { typedef_struct_tag($3->u.v, $4->u.v); }
     | TYPEDEF typedefenum    {}
     | TYPEDEF type IDENT '(' fptpar0 ')' ';'
@@ -8925,17 +9035,21 @@ typedefenum: typedefenumstart enums '}' IDENT ';'
 {
 	/* Enum constants already added by enums rule */
 	/* Typedef the enum type name to int (enums are ints in C) */
+	enumend();
 	typhadd($4->u.v, INT);
+	if (!enumneg)
+		typhset_enum($4->u.v);
 }
            ;
 
 typedefenumstart: ENUM '{'
 {
-	enumval = 0;
+	enumval = enumneg = enumtag[0] = 0;
 }
                 | ENUM IDENT '{'
 {
-	enumval = 0;
+	enumval = enumneg = 0;
+	strcpy(enumtag, $2->u.v);
 }
                 ;
 
@@ -10785,9 +10899,9 @@ type: type TFAR '*'                  { $$ = IDIR_FAR($1); starchain_note($1, $$)
         curstruct = structstk[--structstksp];
         $$ = (idx << 3) + UNION_T;
     }
-    | ENUM IDENT           { $$ = INT; /* enum Tag: an enumeration value is an int */ }
-    | CONST ENUM IDENT     { $$ = INT; }
-    | VOLATILE ENUM IDENT  { $$ = INT; g_decl_volatile = 1; }
+    | ENUM IDENT           { $$ = INT; enumuse($2->u.v); /* enum Tag: an enumeration value is an int */ }
+    | CONST ENUM IDENT     { $$ = INT; enumuse($3->u.v); }
+    | VOLATILE ENUM IDENT  { $$ = INT; enumuse($3->u.v); g_decl_volatile = 1; }
     | TNAME    { $$ = $1; starchain_push($$, $$, 0); }
     ;
 
@@ -12293,6 +12407,8 @@ yylex_inner()
 				 * this declaration. */
 				g_td_arraydim = 0;
 				g_td_fpid = -1;
+				if (kwds[i].t != CONST && kwds[i].t != VOLATILE)
+					g_td_enum = kwds[i].t == ENUM;
 				return kwds[i].t;
 			}
 		yylval.n = mknode('V', 0, 0);
@@ -12313,6 +12429,7 @@ yylex_inner()
 		    && !var_islocal(v)) {
 			unsigned tnctyp;
 			Node *vn = yylval.n;
+			int isenum = g_td_enum;
 			if (typhget(v, &tnctyp)) {
 				/* If a complete type-specifier was just parsed, the
 				 * next identifier begins a declarator (a parameter /
@@ -12333,6 +12450,7 @@ yylex_inner()
 					g_td_arraydim = 0;
 					g_td_arrayelem = 0;
 					g_td_fpid = -1;
+					g_td_enum = isenum;
 					yylval.n = vn;
 					return IDENT;
 				}
@@ -12450,6 +12568,8 @@ yylex_inner()
 
 	ungetc(c1, stdin);
 
+	if (c == ':')
+		bf_enum = g_td_enum;
 	return c;
 }
 
