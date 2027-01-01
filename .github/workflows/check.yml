@@ -1,0 +1,19 @@
+# The checks that need neither DOSBox nor MAME, nor another source tree.
+name: check
+on:
+  push:
+    branches: [master]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y bison clang
+      - name: qbe's own tests
+        run: make check
+      - name: minic's grammar, and every probe to i8086 assembly
+        run: tools/check-frontend.sh

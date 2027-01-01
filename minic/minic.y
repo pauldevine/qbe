@@ -64,74 +64,45 @@ int memmodel = MSmall;
  * when Oaddr Kl is lowered. */
 #define ALLOC_T() DATAPTR_T()
 
-#define SHORT     (1 << 16)  /* Short flag for types */
-#define UNSIGNED  (1 << 17)  /* Unsigned flag for types */
-#define FLOAT     (1 << 18)  /* Float flag for types (float=INT|FLOAT, double=LNG|FLOAT) */
-/* FAR sits at bit 26 (§5c; was 24).  Position 24 is where the FLOAT flag
- * (bit 18) lands after TWO encoding shifts (IDIR(IDIR(float)) = `float **`,
- * IDIR(FUNC(float)) = float-returning fn ptr) — with FAR at 24 the collision
- * made DREF strip the shifted FLOAT bit, silently decoding the inner type
- * as int (the §5b miscompile class; §5b side-tabled only the fn-ptr RETURN
- * case).  At 26 the residual collisions move one level deeper and were
- * surveyed UNCONSUMED 2026-06-11 across MP + stevie + probes:
- *   - UNSIGNED (17) + 9 = 26: `unsigned T ***` / unsigned-returning fn ptr
- *     behind one more level decodes a phantom FAR;
- *   - FLOAT (18) + 9 = 27: `float ***` pollutes QVOLATILE;
- *   - the innermost FAR of a far-data T*** overflows bit 32 — nested far
- *     pointers keep exactly ONE level (`T **` round-trips: inner FAR
- *     26 -> 29 -> 26; a third level 26 -> 29 -> 32 is lost).  The old
- *     layout had two levels (24 -> 27 -> 30) but traded them for the
- *     REAL float ** miscompile above. */
-#define FAR       (1 << 26)  /* Far pointer flag (32-bit segment:offset) */
+/* A type is an unsigned int: its kind in bits 0 to 2, an index in bits 3 to
+ * 25, and flags above.  For a pointer or a function the index is that in
+ * typedesc[] of the type it points to or returns; for a struct or union, that
+ * in structh[].  Derived types are entered once, so types are the same if
+ * and only if they are equal, and nothing is lost at any depth.  The flags
+ * are those of the outermost type. */
+#define TIDXBITS  23
+#define SHORT     (1 << 26)  /* Short flag for types */
+#define UNSIGNED  (1 << 27)  /* Unsigned flag for types */
+#define FLOAT     (1 << 28)  /* Float flag for types (float=INT|FLOAT, double=LNG|FLOAT) */
+#define FAR       (1 << 29)  /* Far pointer flag (32-bit segment:offset) */
 /* QVOLATILE: a `volatile`-qualified type.  (Named QVOLATILE, not VOLATILE,
  * because VOLATILE is already a grammar TOKEN — yacc emits its own
  * `#define VOLATILE <tok>` that would shadow a same-named macro in the
  * actions, silently OR-ing the token number into the type.)  Unlike the
  * named-object volatile (varh[].isvolatile + the QBE `volatile` keyword via
- * symb_isvolatile), this rides INSIDE the type encoding so it survives the
- * IDIR->DREF round-trip: `volatile T *p` builds IDIR(T|QVOLATILE), where the
- * pointee's QVOLATILE bit is shifted up by IDIR and recovered by DREF when
+ * symb_isvolatile), this is part of the type: `volatile T *p` is
+ * IDIR(T|QVOLATILE), and DREF gives the pointee back with its QVOLATILE when
  * `*p` is dereferenced — so the DEREF's load/store gets the keyword while p
  * itself stays non-volatile.  This is the pointer-to-volatile / MMIO case
  * (`volatile uint8_t *reg; *reg = x;`).  Set on a scalar type directly
  * (`volatile int v` -> INT|QVOLATILE) it is the OUTER qualifier, which varadd
  * strips into varh[].isvolatile.  See [[minic-volatile]]. */
-#define QVOLATILE (1 << 27)  /* volatile-qualified type (§5c; was 25 — moved
-                              * with FAR so SHORT (16) + 9 = 25 no longer
-                              * pollutes it on `short ***`; the pointee's own
-                              * volatile now rides one level up at bit 30) */
-/* IDIR builds a pointer-to-x type.  In far-data memory models
- * (compact/large/huge), default data pointers are 32-bit segment:offset
- * (FAR), so dereferences route through loadfX/storefX.  Code pointers,
- * IDIR(FUN-kind), stay near in compact (encoded via CODEPTR_T(); FAR is
- * left off so storage/loads stay 16-bit).  In large/huge, code is also
- * far but CODEPTR_T() returns 'l', so FAR is not required there either. */
-#define IDIR(x) ((((x) << 3) + PTR) | \
-	((NEAR_DATA() || KIND(x) == FUN || \
-	  (KIND(x) == PTR && KIND(DREF(x)) == FUN)) ? 0 : FAR))
-#define IDIR_FAR(x) ((((x) << 3) + PTR) | FAR)  /* Far pointer to type */
-#define FUNC(x) (((x) << 3) + FUN)
-/* DREF strips the OUTER FAR flag before shifting so it doesn't pollute
- * downstream type unpacking.  Example: under compact, `struct line *l`
- * has ctyp = (struct_type << 3) | PTR | FAR.  After `*l`, downstream
- * sites compute sidx = DREF(struct_type | FAR_metadata).  Without the
- * mask, the FAR bit at position 26 shifts to bit 23, and the next DREF
- * call (e.g. in `case '.'` looking up structh[sidx]) explodes into a
- * wild array index → SIGSEGV.  Inner FAR bits encoded inside a nested
- * pointer type sit at position 29 (one IDIR up) and shift correctly to
- * position 26 after DREF, so ONE level of nested far ptr (e.g. `int **`
- * in compact) round-trips; a second nested level would need bit 32 and
- * is lost (see the FAR definition comment).  Reported via stevie
- * alloc.c crashing minic under --model=compact. */
-/* DREF also strips the OUTER QVOLATILE qualifier (bit 27) before the shift,
- * mirroring the FAR mask: when unpacking a pointer type, any volatile on the
- * pointer OBJECT itself (normally absent — varadd consumes it) must not
- * pollute the recovered pointee, while the pointee's OWN volatile (encoded
- * one level up at bit 30) survives the shift down to bit 27.  It also makes
- * DREF-as-struct-index-extraction (structh[DREF(structtype)]) strip a
- * volatile-qualified struct type's bit so the index stays clean. */
-#define DREF(x) (((x) & ~FAR & ~QVOLATILE) >> 3)
+#define QVOLATILE (1 << 30)  /* volatile-qualified type */
 #define KIND(x) ((x) & 7)
+/* Types are made and taken apart only by these.  DREF is what a pointer
+ * points to or a function returns, without the flags of the pointer itself;
+ * SIDX is the index in structh[] of a struct or union. */
+static unsigned tderive(int kind, unsigned base);
+static unsigned tbase(unsigned t);
+static unsigned tsidx(unsigned t);
+static unsigned tptr(unsigned t);
+#define IDIR(x) tptr(x)                        /* pointer, by the memory model */
+#define IDIR_FAR(x) (tderive(PTR, x) | FAR)    /* far pointer */
+#define PTRTO(x) (ISFAR(x) ? IDIR_FAR(x) : IDIR(x))    /* the declarator `x *` */
+#define FUNC(x) tderive(FUN, x)
+#define AGGR(kind, idx) ((unsigned)(idx) << 3 | (kind))
+#define DREF(x) tbase(x)
+#define SIDX(x) tsidx(x)
 #define ISUNSIGNED(x) ((x) & UNSIGNED)
 #define ISFLOAT(x) ((x) & FLOAT)
 #define ISFAR(x) ((x) & FAR)
@@ -184,7 +155,7 @@ int near_globals;
 	 ((x) & SHORT) ? 2 :  \
 	 KIND(x) == INT ? 2 : \
 	 KIND(x) == LNG ? 4 : \
-	 (KIND(x) == STRUCT_T || KIND(x) == UNION_T) ? structh[DREF(x)].size : \
+	 (KIND(x) == STRUCT_T || KIND(x) == UNION_T) ? structh[SIDX(x)].size : \
 	 (KIND(x) == PTR && KIND(DREF(x)) == FUN) ? CODEPTR_SZ() : \
 	 (KIND(x) == PTR && ISFAR(x)) ? 4 : DATAPTR_SZ())
 
@@ -465,15 +436,6 @@ struct {
 	char v[NString];
 	unsigned ptyp[NFnParam];
 	int nparam;  /* fixed params recorded (>=0); entry absent => -1 at lookup */
-	unsigned rett;     /* declared RETURN type, carried UNSHIFTED (§5c).
-	                    * The direct-call decode DREF(FUNC(ret)) strips
-	                    * any ret bit sitting on the FAR/QVOLATILE
-	                    * positions — e.g. a `float **` return's FLOAT
-	                    * flag (18 + 9 = 27 = QVOLATILE) — silently
-	                    * mistyping the result.  The fnproto mirror of
-	                    * fpproto.rett (§5b) keeps the decode exact and
-	                    * layout-independent. */
-	int has_rett;      /* rett recorded (NIL is a valid void rett) */
 } fnproto[NVar];
 
 /* Function-POINTER prototypes (§2q).  An indirect call through a function
@@ -491,16 +453,6 @@ enum { NFp = 512, NFpParam = 16 };
 struct {
 	int nparam;
 	unsigned ptyp[NFpParam];
-	unsigned rett;     /* declared RETURN type (§5b).  The type integer
-	                    * IDIR(FUNC(ret)) shifts `ret' up 6 bits, which
-	                    * (pre-§5c, FAR at bit 24) landed a float return's
-	                    * FLOAT flag (bit 18) on FAR — and DREF strips
-	                    * FAR, so a float-returning fn ptr decoded as
-	                    * int-returning (the call result class came out
-	                    * w, not s).  §5c moved FAR to 26, but the side
-	                    * table stays: it also covers `float *` returns
-	                    * (FLOAT three shifts up = 27 = QVOLATILE now)
-	                    * and keeps the decode layout-independent. */
 } fpproto[NFp];
 int nfpproto = 0;
 int g_callee_fpid = -1;  /* set by expr() case '.' to a fn-ptr member's fpid
@@ -676,6 +628,74 @@ alloc(size_t s)
 	if (!p)
 		die("out of memory");
 	return p;
+}
+
+static struct {
+	unsigned t;     /* the type itself */
+	unsigned base;
+	int next;       /* in the same hash chain, or 0 */
+} *typedesc;            /* entry 0 is not used */
+static int ntypedesc = 1;
+
+/* The pointer to, or function returning, `base`. */
+static unsigned
+tderive(int kind, unsigned base)
+{
+	static int cap, tab[1024];
+	int *h, i;
+
+	h = &tab[((base ^ base >> 20) * 8 + kind) % 1024];
+	for (i = *h; i; i = typedesc[i].next)
+		if (typedesc[i].base == base && (int)KIND(typedesc[i].t) == kind)
+			return typedesc[i].t;
+	if (ntypedesc >= cap) {
+		cap = cap ? 2 * cap : 1024;
+		typedesc = realloc(typedesc, cap * sizeof typedesc[0]);
+		if (!typedesc)
+			die("out of memory");
+	}
+	if (ntypedesc >> TIDXBITS)
+		die("too many types");
+	i = ntypedesc++;
+	typedesc[i].t = (unsigned)i << 3 | kind;
+	typedesc[i].base = base;
+	typedesc[i].next = *h;
+	*h = i;
+	return typedesc[i].t;
+}
+
+static unsigned
+tindex(unsigned t)
+{
+	return t >> 3 & ((1u << TIDXBITS) - 1);
+}
+
+static unsigned
+tbase(unsigned t)
+{
+	if (KIND(t) != PTR && KIND(t) != FUN)
+		die("internal error: this type has no base type");
+	return typedesc[tindex(t)].base;
+}
+
+static unsigned
+tsidx(unsigned t)
+{
+	if (KIND(t) != STRUCT_T && KIND(t) != UNION_T)
+		die("internal error: not a struct or union type");
+	return tindex(t);
+}
+
+/* A pointer to t is far if data is far in this memory model.  A pointer to a
+ * function is not marked FAR: CODEPTR_T() and CODEPTR_SZ() say how wide it
+ * is.  Nor is a pointer to such a pointer. */
+static unsigned
+tptr(unsigned t)
+{
+	if (NEAR_DATA() || KIND(t) == FUN
+	|| (KIND(t) == PTR && KIND(DREF(t)) == FUN))
+		return tderive(PTR, t);
+	return tderive(PTR, t) | FAR;
 }
 
 unsigned
@@ -1112,7 +1132,7 @@ alignof_ctyp(unsigned ctyp)
 	if (NEAR_DATA())
 		return 1;
 	if (KIND(ctyp) == STRUCT_T || KIND(ctyp) == UNION_T)
-		return structh[DREF(ctyp)].align;
+		return structh[SIDX(ctyp)].align;
 	if (SIZE(ctyp) >= 4)
 		return 4;
 	return 1;
@@ -2172,7 +2192,7 @@ sizeof_member_array_expr(Node *n)
 	if (KIND(s.ctyp) != STRUCT_T && KIND(s.ctyp) != UNION_T)
 		return 0;
 
-	sidx = DREF(s.ctyp);
+	sidx = SIDX(s.ctyp);
 	for (i = 0; i < structh[sidx].nmembers; i++) {
 		if (strcmp(structh[sidx].members[i].name, n->r->u.v) == 0) {
 			m = &structh[sidx].members[i];
@@ -2932,7 +2952,7 @@ void
 emit_struct_copy(Symb dst, Symb src)
 {
 	Symb off_addr, val;
-	int sidx = DREF(dst.ctyp);
+	int sidx = SIDX(dst.ctyp);
 	int sz = structh[sidx].size;
 	int off;
 	/* FARSTORAGE: a global/extern aggregate lives in a far segment, so a
@@ -3153,7 +3173,7 @@ struct_has_bitfield(int sidx)
 		if (m->bitwidth > 0)
 			return 1;
 		if ((KIND(m->ctyp) == STRUCT_T || KIND(m->ctyp) == UNION_T)
-		    && struct_has_bitfield(DREF(m->ctyp)))
+		    && struct_has_bitfield(SIDX(m->ctyp)))
 			return 1;
 	}
 	return 0;
@@ -3246,7 +3266,7 @@ is_aggr(unsigned ctyp)
  * to (true varargs keep their own promoted type).  Overwrites any prior entry
  * (a definition supersedes an earlier prototype). */
 static void
-fnproto_record(char *name, Node *params, unsigned rett)
+fnproto_record(char *name, Node *params)
 {
 	unsigned h0, h;
 	Node *n;
@@ -3264,8 +3284,6 @@ fnproto_record(char *name, Node *params, unsigned rett)
 				fnproto[h].ptyp[i++] = s ? s->ctyp : INT;
 			}
 			fnproto[h].nparam = i;
-			fnproto[h].rett = rett;
-			fnproto[h].has_rett = 1;
 			return;
 		}
 		h = (h + 1) % NVar;
@@ -3284,26 +3302,19 @@ mkptype(unsigned ty, Node *rest)
 	return n;
 }
 
-/* Record a function-pointer declarator's RETURN type and fixed parameter
- * types (the `chain' of mkptype nodes from fptpar0) into fpproto[] and return
- * its index, or -1 if the table is full or there is nothing worth recording.
- * A `...' contributes no node (the chain ends), so nparam counts only the
- * fixed parameters.  A float return is recorded even with an empty parameter
- * list: the IDIR(FUNC(ret)) encoding destroys its FLOAT flag (see the fpproto
- * struct comment), so the side table is the only place the call site can
- * recover the result class from. */
+/* Record a function-pointer declarator's fixed parameter types (the `chain'
+ * of mkptype nodes from fptpar0) into fpproto[] and return its index, or -1 if
+ * there are none or the table is full.  A `...' contributes no node (the chain
+ * ends), so nparam counts only the fixed parameters. */
 static int
-fpproto_alloc(unsigned rett, Node *chain)
+fpproto_alloc(Node *chain)
 {
 	Node *n;
 	int i = 0, id;
 
-	if ((chain == 0 && !(rett & (FLOAT | (FLOAT << 3)))) || nfpproto >= NFp)
-		return -1;     /* FLOAT<<3 also catches a float* return: its
-		                * FLOAT bit sits one IDIR up and still lands on
-		                * FAR after FUNC's shift */
+	if (chain == 0 || nfpproto >= NFp)
+		return -1;
 	id = nfpproto++;
-	fpproto[id].rett = rett;
 	for (n = chain; n && i < NFpParam; n = n->r)
 		fpproto[id].ptyp[i++] = (unsigned)n->u.n;
 	fpproto[id].nparam = i;
@@ -3553,14 +3564,6 @@ call(Node *n, Symb *sr)
 			int sret_slot = 0;
 			int fpid = varfpid(f);
 			sr->ctyp = DREF(fptr_type);     /* return_type */
-			/* The double-DREF decode can LOSE a float return:
-			 * pre-§5c the FLOAT flag shifted onto FAR (now a
-			 * `float *` return shifts onto QVOLATILE instead),
-			 * and DREF strips both.  Recover the declared type
-			 * from the side table when the declarator recorded
-			 * one (§5b). */
-			if (fpid >= 0)
-				sr->ctyp = fpproto[fpid].rett;
 			sret = (KIND(sr->ctyp) == STRUCT_T || KIND(sr->ctyp) == UNION_T);
 			aggr = sr->ctyp;
 
@@ -3637,13 +3640,6 @@ call(Node *n, Symb *sr)
 	int sret_slot = 0;
 	int proto = fnproto_find(f);
 	int argi = 0;
-	/* §5c: the DREF(FUNC(ret)) decode strips any ret bit that lands on
-	 * the FAR/QVOLATILE flag positions — e.g. a `float **` return's
-	 * FLOAT flag, three encoding shifts up.  Prefer the recorded
-	 * declared return type (carried unshifted), the direct-call mirror
-	 * of the §5b fpproto.rett fix. */
-	if (proto >= 0 && fnproto[proto].has_rett)
-		sr->ctyp = fnproto[proto].rett;
 	sret = (KIND(sr->ctyp) == STRUCT_T || KIND(sr->ctyp) == UNION_T);
 	aggr = sr->ctyp;
 	if (sret)
@@ -3906,7 +3902,7 @@ emit_clit_aggr(const char *dst, int base_off, int sidx, Node *init)
 			/* Nested aggregate initializer fills a sub-struct/union. */
 			if (KIND(m->ctyp) != STRUCT_T && KIND(m->ctyp) != UNION_T)
 				die("braced initializer for non-aggregate member");
-			emit_clit_aggr(dst, off, DREF(m->ctyp), item->l);
+			emit_clit_aggr(dst, off, SIDX(m->ctyp), item->l);
 		} else {
 			val = expr(item);
 			if (m->bitwidth) {
@@ -3977,7 +3973,7 @@ emit_clit_array(const char *dst, int base_off, unsigned elem, int count,
 		if (item->op == '{') {
 			if (KIND(elem) != STRUCT_T && KIND(elem) != UNION_T)
 				die("braced initializer for non-aggregate array member element");
-			emit_clit_aggr(dst, base_off + idx * es, DREF(elem), item->l);
+			emit_clit_aggr(dst, base_off + idx * es, SIDX(elem), item->l);
 		} else
 			clit_store(dst, base_off + idx * es, elem, expr(item), far, klass);
 		k = idx + 1;
@@ -4136,10 +4132,10 @@ bfmember(Node *n)
 	t = typeof_lval(n->l);
 	if (KIND(t) != STRUCT_T && KIND(t) != UNION_T)
 		return 0;
-	i = structfindmember(DREF(t), n->r->u.v);
-	if (i < 0 || !structh[DREF(t)].members[i].bitwidth)
+	i = structfindmember(SIDX(t), n->r->u.v);
+	if (i < 0 || !structh[SIDX(t)].members[i].bitwidth)
 		return 0;
-	return &structh[DREF(t)].members[i];
+	return &structh[SIDX(t)].members[i];
 }
 
 static Symb
@@ -4510,7 +4506,7 @@ expr(Node *n)
 
 			if (KIND(ctyp) == STRUCT_T || KIND(ctyp) == UNION_T) {
 				/* Struct/union initialization */
-				int sidx = DREF(ctyp);
+				int sidx = SIDX(ctyp);
 				init = n->l;
 				i = 0;
 
@@ -4638,11 +4634,6 @@ expr(Node *n)
 			/* Get return type */
 			fptr_type = DREF(fptr.ctyp);  /* FUN(return_type) */
 			sr.ctyp = DREF(fptr_type);     /* return_type */
-			/* A float return does not survive the double-DREF decode
-			 * (FLOAT flag shifted onto FAR, which DREF strips) —
-			 * recover it from the recorded prototype (§5b). */
-			if (fpid >= 0)
-				sr.ctyp = fpproto[fpid].rett;
 			sret = (KIND(sr.ctyp) == STRUCT_T || KIND(sr.ctyp) == UNION_T);
 			aggr = sr.ctyp;
 
@@ -4794,7 +4785,7 @@ expr(Node *n)
 		if (KIND(s0.ctyp) != STRUCT_T && KIND(s0.ctyp) != UNION_T)
 			die("member access on non-struct/union");
 		{
-			int sidx = DREF(s0.ctyp);
+			int sidx = SIDX(s0.ctyp);
 			char *mname = n->r->u.v;
 			int i, found = 0;
 			struct Member *m;
@@ -5000,7 +4991,7 @@ expr(Node *n)
 			s1 = lval(n->l);
 			symb_operand(s1, daddr, sizeof daddr);
 			emit_zero_aggr(daddr, SIZE(ltyp));
-			emit_clit_aggr(daddr, 0, DREF(ltyp), n->r->l);
+			emit_clit_aggr(daddr, 0, SIDX(ltyp), n->r->l);
 			sr = s1;
 			break;
 		}
@@ -5523,7 +5514,7 @@ lval(Node *n)
 
 			if (KIND(ctyp) == STRUCT_T || KIND(ctyp) == UNION_T) {
 				/* Struct/union initialization */
-				int sidx = DREF(ctyp);
+				int sidx = SIDX(ctyp);
 				init = n->l;
 				i = 0;
 
@@ -5589,7 +5580,7 @@ lval(Node *n)
 			if (KIND(s0.ctyp) != STRUCT_T && KIND(s0.ctyp) != UNION_T)
 				die("member access on non-struct/union");
 
-			int sidx = DREF(s0.ctyp);
+			int sidx = SIDX(s0.ctyp);
 			char *mname = n->r->u.v;
 			int i, found = 0;
 			struct Member *m;
@@ -6626,7 +6617,7 @@ typedef_struct_tag(char *tag, char *alias)
 	int idx = structfind(tag);
 	if (idx < 0)
 		idx = structadd_forward(tag, 0);  /* forward typedef: body comes later */
-	typhadd(alias, (idx << 3) + STRUCT_T);
+	typhadd(alias, AGGR(STRUCT_T, idx));
 }
 
 /* Emit a file-scope integer initializer using parsed_type and
@@ -6660,7 +6651,7 @@ emit_struct_global_array(char *name, int count)
 	if (idx < 0)
 		die("missing struct context");
 	structfinish(idx);    /* §4g: tail-pad before the array stride is read */
-	styp = (idx << 3) + STRUCT_T;
+	styp = AGGR(STRUCT_T, idx);
 	curstruct = -1;
 	total = SIZE(styp) * count;
 	if (nglo == NGlo)
@@ -6746,7 +6737,7 @@ emit_global_fnptr(char *name, unsigned base, Node *fptpar, Node *init, int is_st
 	strcpy(ini[nglo], buf);
 	strcpy(gloname[nglo], name);
 	varadd(name, nglo++, fptr_type, 0);
-	varsetfpid(name, fpproto_alloc(base, fptpar));
+	varsetfpid(name, fpproto_alloc(fptpar));
 	if (is_static)
 		glo_mark_static_range(start);
 }
@@ -6782,7 +6773,7 @@ emit_global_fnptr_list(unsigned base, Node *list, int is_static)
 			unsigned rt = IDIR(FUNC(base));
 			varadd(it->u.v, 1, FUNC(rt), 0);
 			if (it->l->r) {
-				fnproto_record(it->u.v, it->l->r, rt);
+				fnproto_record(it->u.v, it->l->r);
 				protos = 1;
 			}
 			continue;
@@ -7005,7 +6996,7 @@ emit_static_pointer_array(unsigned ptr_type, char *name)
 	if (KIND(ptr_type) == PTR)
 		emit_pointer_array_data(ptr_type, name);
 	else if (KIND(ptr_type) == STRUCT_T)
-		emit_struct_array_data(DREF(ptr_type), name);
+		emit_struct_array_data(SIDX(ptr_type), name);
 	else
 		emit_scalar_array_data(ptr_type, name);
 }
@@ -7060,7 +7051,7 @@ emit_struct_array_data(int sidx, char *name)
 	strcpy(ini[nglo], buf);
 	strcpy(gloname[nglo], name);
 	{
-		unsigned styp = (sidx << 3) + STRUCT_T;
+		unsigned styp = AGGR(STRUCT_T, sidx);
 		varadd(name, nglo++, IDIR(styp), 1);
 		/* Element count is nsai items / members-per-struct; record
 		 * the whole-array byte size for sizeof(table). */
@@ -7122,7 +7113,7 @@ cival_lval(Node *n, struct CIVal *o)
 		int sidx, mi;
 		if (KIND(bt) != STRUCT_T && KIND(bt) != UNION_T)
 			die("member access on non-struct in initializer");
-		sidx = DREF(bt);
+		sidx = SIDX(bt);
 		mi = structfindmember(sidx, n->r->u.v);
 		if (mi < 0)
 			die("unknown member in static address-of");
@@ -7656,7 +7647,7 @@ agg_emit_value(unsigned ctyp, int cnt, Node *init, char *buf, int *bl, int *firs
 	if (cnt > 0)
 		agg_emit_array(ctyp, cnt, init, buf, bl, first);
 	else if (KIND(ctyp) == STRUCT_T || KIND(ctyp) == UNION_T)
-		agg_emit_struct(DREF(ctyp), KIND(ctyp) == UNION_T,
+		agg_emit_struct(SIDX(ctyp), KIND(ctyp) == UNION_T,
 		                init, buf, bl, first);
 	else
 		agg_emit_scalar(ctyp, init, buf, bl, first);
@@ -7673,7 +7664,7 @@ emit_global_aggregate(unsigned ctyp, char *name, Node *agg)
 		die("invalid void declaration");
 	bl = sprintf(buf, "align %d {", iralign(ctyp));
 	if (KIND(ctyp) == STRUCT_T || KIND(ctyp) == UNION_T)
-		agg_emit_struct(DREF(ctyp), KIND(ctyp) == UNION_T,
+		agg_emit_struct(SIDX(ctyp), KIND(ctyp) == UNION_T,
 		                agg, buf, &bl, &first);
 	else
 		agg_emit_scalar(ctyp, agg, buf, &bl, &first);
@@ -8143,7 +8134,7 @@ emit_local_decl_item(unsigned start, Node *n, Node *chain)
 		/* block-scope K&R / ANSI prototype: no storage */
 		varadd(v, 1, FUNC(e), 0);
 		if (n->op == 'H')
-			fnproto_record(v, n->l, e);
+			fnproto_record(v, n->l);
 		return chain;
 	}
 	if (e == NIL)
@@ -8178,7 +8169,7 @@ emit_local_decl_item(unsigned start, Node *n, Node *chain)
 	scope_fix(n);
 	varadd(v, 0, t, n->op == 'A' ? 1 : 0);
 	fprintf(of, "\t%%%s =%c alloc%d %d\n", v, ALLOC_T(), iralign(t), SIZE(t));
-	if ((KIND(t) == STRUCT_T || KIND(t) == UNION_T) && struct_has_bitfield(DREF(t)))
+	if ((KIND(t) == STRUCT_T || KIND(t) == UNION_T) && struct_has_bitfield(SIDX(t)))
 		emit_zero_local(v, SIZE(t));
 	if ((n->op == 0 || n->op == 'P') && n->l)
 		chain = multi_decl_chain_init(chain, v, n->l);
@@ -8281,7 +8272,7 @@ emit_local_multi_decl(unsigned base, Node *firstnode, Node *rest)
 	scope_fix(rest);
 	varadd(v, 0, base, 0);
 	fprintf(of, "\t%%%s =%c alloc%d %d\n", v, ALLOC_T(), iralign(base), s);
-	if ((KIND(base) == STRUCT_T || KIND(base) == UNION_T) && struct_has_bitfield(DREF(base)))
+	if ((KIND(base) == STRUCT_T || KIND(base) == UNION_T) && struct_has_bitfield(SIDX(base)))
 		emit_zero_local(v, s);
 rest_items:
 	/* Later declarators start from the declaration's specifier: the
@@ -8367,7 +8358,7 @@ extern_decl_list(unsigned base, Node *list)
 		if (n->op == 'F' || n->op == 'G' || n->op == 'H') {
 			varaddextern(n->u.v, FUNC(e), 0);
 			if (n->op == 'H')
-				fnproto_record(n->u.v, n->l, e);
+				fnproto_record(n->u.v, n->l);
 			continue;
 		}
 		if (e == NIL)
@@ -8400,7 +8391,7 @@ emit_global_rest_item(unsigned base0, Node *n, int aoa, unsigned aelem)
 	if (n->op == 'F' || n->op == 'G' || n->op == 'H') {
 		varadd(n->u.v, 1, FUNC(e), 0);
 		if (n->op == 'H') {
-			fnproto_record(n->u.v, n->l, e);
+			fnproto_record(n->u.v, n->l);
 			return 1;
 		}
 		return 0;
@@ -8672,7 +8663,7 @@ emit_knr_func(char *fname, Node *params)
 	strncpy(cur_fn_name, fname, NString - 1);
 	cur_fn_name[NString - 1] = 0;
 	varadd(fname, 1, FUNC(INT), 0);
-	fnproto_record(fname, params, INT);
+	fnproto_record(fname, params);
 	fprintf(of, "%s w $%s(", fn_export_kw(), fname);
 	n = params;
 	if (n)
@@ -8712,7 +8703,7 @@ emit_knr_func_typed(char *fname, Node *params)
 	strncpy(cur_fn_name, fname, NString - 1);
 	cur_fn_name[NString - 1] = 0;
 	varadd(fname, 1, FUNC(curfntyp), 0);
-	fnproto_record(fname, params, curfntyp);
+	fnproto_record(fname, params);
 
 	/* Struct/union return-by-value: hidden first pointer parameter +
 	 * pointer return (see cur_fn_sret notes near the top of the file). */
@@ -8984,7 +8975,7 @@ externdcl: EXTERN type IDENT ';'
 		varadd($3->u.v, 1, FUNC(NIL), 0);
 	else
 		varadd($3->u.v, 1, FUNC($2), 0);
-	fnproto_record($3->u.v, $5, $2);
+	fnproto_record($3->u.v, $5);
 	varclr();
 }
          | EXTERN type ext_decllist ';'
@@ -9153,14 +9144,14 @@ tdcl: TYPEDEF type IDENT ';'
 	 * useful through a pointer (`sigfpe_fn *h`), which IDIR makes a
 	 * fn-ptr; the fpid rides along like the pointer-typedef form. */
 	typhadd($3->u.v, FUNC($2));
-	typhset_fpid($3->u.v, fpproto_alloc($2, $5));
+	typhset_fpid($3->u.v, fpproto_alloc($5));
 }
     | TYPEDEF type '(' '*' IDENT ')' '(' fptpar0 ')' ';'
 {
 	/* Function pointer typedef: typedef int (*callback_t)(int, int); */
 	unsigned fptr_type = IDIR(FUNC($2));  /* Pointer to function returning type */
 	typhadd($5->u.v, fptr_type);
-	typhset_fpid($5->u.v, fpproto_alloc($2, $8));  /* args + float ret (§2s/§5b) */
+	typhset_fpid($5->u.v, fpproto_alloc($8));
 }
     ;
 
@@ -9323,7 +9314,7 @@ smembers:
 	structaddmember(curstruct, $5->u.v, IDIR(FUNC($2)));
 	/* Record the member's parameter types so an indirect call through it
 	 * (`obj->fn(...)') coerces arguments to the declared widths (§2q). */
-	structset_last_fpid(curstruct, fpproto_alloc($2, $8));
+	structset_last_fpid(curstruct, fpproto_alloc($8));
 }
         | smembers type '(' TFAR '*' IDENT ')' '(' fptpar0 ')' ';'
 {
@@ -9331,7 +9322,7 @@ smembers:
 	 * __far is dropped: code pointers are already far in the models
 	 * C-Kermit builds with (a small-model struct would be 2 bytes short). */
 	structaddmember(curstruct, $6->u.v, IDIR(FUNC($2)));
-	structset_last_fpid(curstruct, fpproto_alloc($2, $9));
+	structset_last_fpid(curstruct, fpproto_alloc($9));
 }
         | smembers attrspec
         | smembers nestedagg
@@ -9815,7 +9806,7 @@ ansi_proto_register: '(' init_ansi par0 ')'
 	/* Prototype-only registration: register function type, no IR emission. */
 	curfntyp = parsed_type;
 	varadd(parsed_ident, 1, FUNC(curfntyp), 0);
-	fnproto_record(parsed_ident, $3, curfntyp);
+	fnproto_record(parsed_ident, $3);
 	varclr();
 };
 
@@ -9838,7 +9829,7 @@ ansi_func_proto: '(' init_ansi par0 ')'
 	strncpy(cur_fn_name, parsed_ident, NString - 1);
 	cur_fn_name[NString - 1] = 0;
 	varadd(parsed_ident, 1, FUNC(curfntyp), 0);
-	fnproto_record(parsed_ident, $3, curfntyp);
+	fnproto_record(parsed_ident, $3);
 
 	/* Struct/union return-by-value: lower to a hidden first pointer
 	 * parameter (caller-allocated result storage) plus a pointer
@@ -10068,21 +10059,21 @@ par1: type IDENT ',' par1 { $$ = param($2->u.v, $1, $4); }
     | type IDENT '[' ']' ',' par1
 {
 	/* Array parameter decays to pointer: int f(char buf[], ...) */
-	$$ = param($2->u.v, ($1 & FAR) ? IDIR_FAR($1) : IDIR($1), $6);
+	$$ = param($2->u.v, PTRTO($1), $6);
 }
     | type IDENT '[' ']'
 {
-	$$ = param($2->u.v, ($1 & FAR) ? IDIR_FAR($1) : IDIR($1), 0);
+	$$ = param($2->u.v, PTRTO($1), 0);
 }
     | type IDENT '[' expr ']' ',' par1
 {
 	/* Sized array parameter: the dimension is documentation only
 	 * (uint8_t out[11] is uint8_t *out), folded and discarded. */
-	$$ = param($2->u.v, ($1 & FAR) ? IDIR_FAR($1) : IDIR($1), $7);
+	$$ = param($2->u.v, PTRTO($1), $7);
 }
     | type IDENT '[' expr ']'
 {
-	$$ = param($2->u.v, ($1 & FAR) ? IDIR_FAR($1) : IDIR($1), 0);
+	$$ = param($2->u.v, PTRTO($1), 0);
 }
     | type ',' par1       { $$ = abstract_param($1, $3); }
     | type                { $$ = abstract_param($1, 0); }
@@ -10090,11 +10081,11 @@ par1: type IDENT ',' par1 { $$ = param($2->u.v, $1, $4); }
 {
 	/* Abstract array parameter (G6): `char *[]`, `struct keytab []`,
 	 * `int []` in a prototype.  Decays to a pointer like the named form. */
-	$$ = abstract_param(($1 & FAR) ? IDIR_FAR($1) : IDIR($1), $5);
+	$$ = abstract_param(PTRTO($1), $5);
 }
-    | type '[' ']'        { $$ = abstract_param(($1 & FAR) ? IDIR_FAR($1) : IDIR($1), 0); }
-    | type '[' expr ']' ',' par1 { $$ = abstract_param(($1 & FAR) ? IDIR_FAR($1) : IDIR($1), $6); }
-    | type '[' expr ']'   { $$ = abstract_param(($1 & FAR) ? IDIR_FAR($1) : IDIR($1), 0); }
+    | type '[' ']'        { $$ = abstract_param(PTRTO($1), 0); }
+    | type '[' expr ']' ',' par1 { $$ = abstract_param(PTRTO($1), $6); }
+    | type '[' expr ']'   { $$ = abstract_param(PTRTO($1), 0); }
     | type '(' '*' ')' '(' fptpar0 ')' ',' par1
 {
 	/* Abstract function-pointer parameter (G5): `int (*)(char)`. */
@@ -10113,28 +10104,27 @@ par1: type IDENT ',' par1 { $$ = param($2->u.v, $1, $4); }
 	 * pointer is a memory-model property here (code pointers are far in
 	 * the medium/large/huge models C-Kermit builds with); dropped. */
 	$$ = param($5->u.v, IDIR(FUNC($1)), $11);
-	varsetfpid($5->u.v, fpproto_alloc($1, $8));
+	varsetfpid($5->u.v, fpproto_alloc($8));
 }
     | type '(' TFAR '*' IDENT ')' '(' fptpar0 ')'
 {
 	$$ = param($5->u.v, IDIR(FUNC($1)), 0);
-	varsetfpid($5->u.v, fpproto_alloc($1, $8));
+	varsetfpid($5->u.v, fpproto_alloc($8));
 }
     | ELLIPSIS            { $$ = 0; /* variadic marker: ... proto only, no IR */ }
     | type '(' '*' IDENT ')' '(' fptpar0 ')' ',' par1 {
         /* Function pointer parameter: int (*callback)(int, int), ...
          * Record the fpid (§5b) so a call through the PARAMETER coerces
-         * args and recovers a float return class (modmath.c's
-         * math_generic_1(x, mp_float_t (*f)(mp_float_t)) shape). */
+         * args. */
         unsigned fptr_type = IDIR(FUNC($1));
         $$ = param($4->u.v, fptr_type, $10);
-        varsetfpid($4->u.v, fpproto_alloc($1, $7));
+        varsetfpid($4->u.v, fpproto_alloc($7));
     }
     | type '(' '*' IDENT ')' '(' fptpar0 ')' {
         /* Function pointer parameter: int (*callback)(int, int) */
         unsigned fptr_type = IDIR(FUNC($1));
         $$ = param($4->u.v, fptr_type, 0);
-        varsetfpid($4->u.v, fpproto_alloc($1, $7));
+        varsetfpid($4->u.v, fpproto_alloc($7));
     }
     | type fpquals '(' '*' IDENT ')' '(' fptpar0 ')' ',' par1 {
         /* §8r: function pointer parameter whose pointee carries far/attribute
@@ -10149,12 +10139,12 @@ par1: type IDENT ',' par1 { $$ = param($2->u.v, $1, $4); }
          * unqualified fn-ptr param above. */
         unsigned fptr_type = IDIR(FUNC($1));
         $$ = param($5->u.v, fptr_type, $11);
-        varsetfpid($5->u.v, fpproto_alloc($1, $8));
+        varsetfpid($5->u.v, fpproto_alloc($8));
     }
     | type fpquals '(' '*' IDENT ')' '(' fptpar0 ')' {
         unsigned fptr_type = IDIR(FUNC($1));
         $$ = param($5->u.v, fptr_type, 0);
-        varsetfpid($5->u.v, fpproto_alloc($1, $8));
+        varsetfpid($5->u.v, fpproto_alloc($8));
     }
     ;
 
@@ -10224,7 +10214,7 @@ dcls:
 
 	/* Implicit zero-init only when the struct has a bitfield (see
 	 * struct_has_bitfield); an explicit `= {0}` zeroes via the rule above. */
-	if ((KIND($2) == STRUCT_T || KIND($2) == UNION_T) && struct_has_bitfield(DREF($2)))
+	if ((KIND($2) == STRUCT_T || KIND($2) == UNION_T) && struct_has_bitfield(SIDX($2)))
 		emit_zero_local(v, s);
 	(void)i;
 	}
@@ -10336,7 +10326,7 @@ dcls:
 {
 	/* Local ANSI prototype with typed args. */
 	varadd($3->u.v, 1, FUNC($2), 0);
-	fnproto_record($3->u.v, $5, $2);
+	fnproto_record($3->u.v, $5);
 	scope_drop_params($5);
 }
     | dcls ALIGNAS '(' NUM ')' type IDENT ';'
@@ -10503,7 +10493,7 @@ dcls:
 {
 	/* Local extern ANSI prototype:  extern int g(int); */
 	varadd($4->u.v, 1, FUNC($3), 0);
-	fnproto_record($4->u.v, $6, $3);
+	fnproto_record($4->u.v, $6);
 	scope_drop_params($6);
 }
     | dcls EXTERN type ext_decllist ';'
@@ -10778,7 +10768,7 @@ dcls:
 	fptr_type = IDIR(FUNC($2));  /* Pointer to function returning type */
 	v = block_scope_decl($5, fptr_type, 0);
 	varadd(v, 0, fptr_type, 0);  /* Not an array */
-	varsetfpid(v, fpproto_alloc($2, $8));  /* args + float ret (§2q/§5b) */
+	varsetfpid(v, fpproto_alloc($8));
 	fprintf(of, "\t%%%s =%c alloc4 %d\n", v, CODEPTR_T(), CODEPTR_SZ());
 }
     | dcls type '(' '*' IDENT ')' '(' fptpar0 ')' '=' expr ';'
@@ -10793,7 +10783,7 @@ dcls:
 	fptr_type = IDIR(FUNC($2));
 	v = block_scope_decl($5, fptr_type, 0);
 	varadd(v, 0, fptr_type, 0);
-	varsetfpid(v, fpproto_alloc($2, $8));  /* args + float ret (§2q/§5b) */
+	varsetfpid(v, fpproto_alloc($8));
 	fprintf(of, "\t%%%s =%c alloc4 %d\n", v, CODEPTR_T(), CODEPTR_SZ());
 	scope_fix($11);
 	init_node = mknode('=', $5, $11);
@@ -10834,7 +10824,7 @@ dcls:
 	 * table, which is fine as long as the name does not clash.  Mirrors
 	 * the file-scope fnptr-typedef rule.  Needed by py stream.c. */
 	typhadd($6->u.v, IDIR(FUNC($3)));
-	typhset_fpid($6->u.v, fpproto_alloc($3, $9));  /* args + float ret (§2s/§5b) */
+	typhset_fpid($6->u.v, fpproto_alloc($9));
 }
     ;
 
@@ -10881,9 +10871,9 @@ vol_qual: VOLATILE
 
 type: type TFAR '*'                  { $$ = IDIR_FAR($1); starchain_note($1, $$); g_td_arraydim = 0; g_td_fpid = -1; g_decl_volatile = 0; /* forming a pointer consumes any pending pointee-volatile (now in the type bit via IDIR) so the pointer OBJECT stays non-volatile; the trailing-VOLATILE rule re-sets it for the volatile-pointer case. */ }
         | type '*' TFAR              { $$ = IDIR_FAR($1); starchain_note($1, $$); g_td_arraydim = 0; g_td_fpid = -1; g_decl_volatile = 0; }
-        | type '*'                   { $$ = ($1 & FAR) ? IDIR_FAR($1) : IDIR($1); starchain_note($1, $$); g_td_arraydim = 0; g_td_fpid = -1; g_decl_volatile = 0; }
-        | type '*' CONST             { $$ = ($1 & FAR) ? IDIR_FAR($1) : IDIR($1); starchain_note($1, $$); g_td_arraydim = 0; g_td_fpid = -1; g_decl_volatile = 0; }
-        | type '*' VOLATILE          { $$ = ($1 & FAR) ? IDIR_FAR($1) : IDIR($1); starchain_note($1, $$); g_td_arraydim = 0; g_td_fpid = -1; g_decl_volatile = 1; }
+        | type '*'                   { $$ = PTRTO($1); starchain_note($1, $$); g_td_arraydim = 0; g_td_fpid = -1; g_decl_volatile = 0; }
+        | type '*' CONST             { $$ = PTRTO($1); starchain_note($1, $$); g_td_arraydim = 0; g_td_fpid = -1; g_decl_volatile = 0; }
+        | type '*' VOLATILE          { $$ = PTRTO($1); starchain_note($1, $$); g_td_arraydim = 0; g_td_fpid = -1; g_decl_volatile = 1; }
         | TFAR type                  { $$ = $2 | FAR; }
         | TCHAR                      { $$ = CHR; }
     | TSHORT                     { $$ = INT | SHORT; }
@@ -10961,19 +10951,19 @@ type: type TFAR '*'                  { $$ = IDIR_FAR($1); starchain_note($1, $$)
         int idx = structfind($2->u.v);
         if (idx < 0)
             idx = structadd_forward($2->u.v, 0);
-        $$ = (idx << 3) + STRUCT_T;
+        $$ = AGGR(STRUCT_T, idx);
     }
     | UNION IDENT {
         int idx = structfind($2->u.v);
         if (idx < 0)
             idx = structadd_forward($2->u.v, 1);
-        $$ = (idx << 3) + UNION_T;
+        $$ = AGGR(UNION_T, idx);
     }
     | CONST STRUCT IDENT {
         int idx = structfind($3->u.v);
         if (idx < 0)
             idx = structadd_forward($3->u.v, 0);
-        $$ = (idx << 3) + STRUCT_T;
+        $$ = AGGR(STRUCT_T, idx);
     }
     | vol_qual STRUCT IDENT {
         /* `volatile struct S` — the WHOLE aggregate is volatile, so every
@@ -10988,21 +10978,21 @@ type: type TFAR '*'                  { $$ = IDIR_FAR($1); starchain_note($1, $$)
         int idx = structfind($3->u.v);
         if (idx < 0)
             idx = structadd_forward($3->u.v, 0);
-        $$ = ((idx << 3) + STRUCT_T) | QVOLATILE;
+        $$ = AGGR(STRUCT_T, idx) | QVOLATILE;
         g_decl_volatile = 1;
     }
     | CONST UNION IDENT {
         int idx = structfind($3->u.v);
         if (idx < 0)
             idx = structadd_forward($3->u.v, 1);
-        $$ = (idx << 3) + UNION_T;
+        $$ = AGGR(UNION_T, idx);
     }
     | vol_qual UNION IDENT {
         /* `volatile union U` — see VOLATILE STRUCT above. */
         int idx = structfind($3->u.v);
         if (idx < 0)
             idx = structadd_forward($3->u.v, 1);
-        $$ = ((idx << 3) + UNION_T) | QVOLATILE;
+        $$ = AGGR(UNION_T, idx) | QVOLATILE;
         g_decl_volatile = 1;
     }
     | nested_s_begin smembers '}' {
@@ -11015,7 +11005,7 @@ type: type TFAR '*'                  { $$ = IDIR_FAR($1); starchain_note($1, $$)
         int idx = curstruct;
         structfinish(idx);
         curstruct = structstk[--structstksp];
-        $$ = (idx << 3) + STRUCT_T;
+        $$ = AGGR(STRUCT_T, idx);
     }
     | tagged_s_begin smembers '}' {
         /* Tagged struct definition used as a type: `struct S {...} s;`,
@@ -11023,20 +11013,20 @@ type: type TFAR '*'                  { $$ = IDIR_FAR($1); starchain_note($1, $$)
         int idx = curstruct;
         structfinish(idx);
         curstruct = structstk[--structstksp];
-        $$ = (idx << 3) + STRUCT_T;
+        $$ = AGGR(STRUCT_T, idx);
     }
     | tagged_u_begin smembers '}' {
         int idx = curstruct;
         structfinish(idx);
         curstruct = structstk[--structstksp];
-        $$ = (idx << 3) + UNION_T;
+        $$ = AGGR(UNION_T, idx);
     }
     | nested_u_begin smembers '}' {
         /* Anonymous union used directly as a type. */
         int idx = curstruct;
         structfinish(idx);
         curstruct = structstk[--structstksp];
-        $$ = (idx << 3) + UNION_T;
+        $$ = AGGR(UNION_T, idx);
     }
     | ENUM IDENT           { $$ = INT; enumuse($2->u.v); /* enum Tag: an enumeration value is an int */ }
     | CONST ENUM IDENT     { $$ = INT; enumuse($3->u.v); }
@@ -11417,7 +11407,7 @@ stmt: ';'                            { $$ = 0; }
     | EXTERN type IDENT '(' par1 ')' ';' {
         /* statement-scope extern ANSI prototype:  extern int g(int); */
         varadd($3->u.v, 1, FUNC($2), 0);
-        fnproto_record($3->u.v, $5, $2);
+        fnproto_record($3->u.v, $5);
         $$ = 0;
     }
     | type IDENT '(' ')' ';'         {
@@ -11431,7 +11421,7 @@ stmt: ';'                            { $$ = 0; }
     | type IDENT '(' par1 ')' ';'    {
         /* statement-scope ANSI prototype:  char *homedir(void); */
         varadd($2->u.v, 1, FUNC($1), 0);
-        fnproto_record($2->u.v, $4, $1);
+        fnproto_record($2->u.v, $4);
         scope_drop_params($4);
         $$ = 0;
     }
