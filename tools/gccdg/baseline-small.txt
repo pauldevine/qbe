@@ -422,7 +422,7 @@ pr88676	PASS
 pr89354	PASS
 pr89434	BUILDFAIL
 pr89435	BUILDFAIL
-pr89679	NOVERDICT
+pr89679	HANG
 pr89795	BUILDFAIL
 pr89984	BUILDFAIL
 pr90095_1	BUILDFAIL
@@ -458,7 +458,7 @@ sibcall_6	BUILDFAIL
 sibcall_8	PASS
 sibcall_9	ABORT
 smod_1	ABORT
-sms_1	NOVERDICT
+sms_1	HANG
 spec_options	ABORT
 special__alias_2	BUILDFAIL
 store_merging_11	PASS
@@ -910,7 +910,7 @@ torture__pr87147	PASS
 torture__pr87176	PASS
 torture__pr87177	PASS
 torture__pr87665	PASS
-torture__pr88621	NOVERDICT
+torture__pr88621	HANG
 torture__pr88792	PASS
 torture__pr88936_1	PASS
 torture__pr88936_2	PASS
@@ -933,7 +933,7 @@ torture__pr95172	PASS
 torture__pr96522	PASS
 torture__pr96760	PASS
 torture__pr97135	PASS
-torture__pr98117	NOVERDICT
+torture__pr98117	HANG
 torture__pr98640	ABORT
 torture__pr98773	PASS
 torture__pta_escape_1	PASS
