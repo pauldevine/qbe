@@ -2294,7 +2294,9 @@ psymb(Symb s)
 {
 	switch (s.t) {
 	case Tmp:
-		fprintf(of, "%%t%d", s.u.n);
+		/* The dot keeps our temporaries apart from the program's own
+		 * names: a C variable may be called t0, but not t.0. */
+		fprintf(of, "%%t.%d", s.u.n);
 		break;
 	case Var:
 		fprintf(of, "%%%s", s.u.v);
@@ -2326,7 +2328,7 @@ symb_operand(Symb s, char *buf, size_t n)
 {
 	switch (s.t) {
 	case Tmp:
-		snprintf(buf, n, "%%t%d", s.u.n);
+		snprintf(buf, n, "%%t.%d", s.u.n);
 		break;
 	case Var:
 		snprintf(buf, n, "%%%s", s.u.v);
@@ -2394,7 +2396,7 @@ sext(Symb *s)
 		s->ctyp = LNG;
 		return;
 	}
-	fprintf(of, "\t%%t%d =l extsw ", tmp);
+	fprintf(of, "\t%%t.%d =l extsw ", tmp);
 	psymb(*s);
 	fprintf(of, "\n");
 	s->t = Tmp;
@@ -2409,7 +2411,7 @@ widen_int_to_long(Symb *s)
 		s->ctyp = LNG;
 		return;
 	}
-	fprintf(of, "\t%%t%d =l %s ", tmp, ISUNSIGNED(s->ctyp) ? "extuw" : "extsw");
+	fprintf(of, "\t%%t.%d =l %s ", tmp, ISUNSIGNED(s->ctyp) ? "extuw" : "extsw");
 	psymb(*s);
 	fprintf(of, "\n");
 	s->t = Tmp;
@@ -2424,7 +2426,7 @@ cleanchar(Symb *s)
 {
 	if (KIND(s->ctyp) != CHR || ISBOOL(s->ctyp))
 		return;
-	fprintf(of, "\t%%t%d =w %s ", tmp, ISUNSIGNED(s->ctyp) ? "extub" : "extsb");
+	fprintf(of, "\t%%t.%d =w %s ", tmp, ISUNSIGNED(s->ctyp) ? "extub" : "extsb");
 	psymb(*s);
 	fprintf(of, "\n");
 	s->t = Tmp;
@@ -2448,7 +2450,7 @@ tobool(Node *n, Symb s)
 			die("struct converted to _Bool");
 		if (KIND(s.ctyp) == CHR) {
 			/* an argument's high byte is not clean */
-			fprintf(of, "\t%%t%d =w extub ", tmp);
+			fprintf(of, "\t%%t.%d =w extub ", tmp);
 			psymb(s);
 			fprintf(of, "\n");
 			s.t = Tmp;
@@ -2456,7 +2458,7 @@ tobool(Node *n, Symb s)
 			s.ctyp = INT;
 		}
 		c = irtyp_ret(s.ctyp);
-		fprintf(of, "\t%%t%d =w cne%c ", tmp, c);
+		fprintf(of, "\t%%t.%d =w cne%c ", tmp, c);
 		psymb(s);
 		fprintf(of, ", %s\n", c == 's' ? "s_0" : "0");
 		s.t = Tmp;
@@ -2488,7 +2490,7 @@ prom(int op, Symb *l, Symb *r)
 
 		/* Convert integer to floating-point if needed */
 		if (!ISFLOAT(l->ctyp)) {
-			fprintf(of, "\t%%t%d =%c ", tmp, irtyp(target_type));
+			fprintf(of, "\t%%t.%d =%c ", tmp, irtyp(target_type));
 			fprintf(of, "%s ", itofop(*l));
 			psymb(*l);
 			fprintf(of, "\n");
@@ -2500,7 +2502,7 @@ prom(int op, Symb *l, Symb *r)
 			 * precision change (compare KIND, not the full ctyp, so the
 			 * far-data FAR bit on a float value doesn't force a bogus
 			 * float->float truncd). */
-			fprintf(of, "\t%%t%d =%c ", tmp, irtyp(target_type));
+			fprintf(of, "\t%%t.%d =%c ", tmp, irtyp(target_type));
 			if (KIND(target_type) == LNG)
 				fprintf(of, "exts ");  /* float to double */
 			else
@@ -2513,7 +2515,7 @@ prom(int op, Symb *l, Symb *r)
 		}
 
 		if (!ISFLOAT(r->ctyp)) {
-			fprintf(of, "\t%%t%d =%c ", tmp, irtyp(target_type));
+			fprintf(of, "\t%%t.%d =%c ", tmp, irtyp(target_type));
 			fprintf(of, "%s ", itofop(*r));
 			psymb(*r);
 			fprintf(of, "\n");
@@ -2524,7 +2526,7 @@ prom(int op, Symb *l, Symb *r)
 			/* Convert float to double or vice versa — only on a real
 			 * precision change (compare KIND, not the full ctyp; see the
 			 * matching note on the left operand above). */
-			fprintf(of, "\t%%t%d =%c ", tmp, irtyp(target_type));
+			fprintf(of, "\t%%t.%d =%c ", tmp, irtyp(target_type));
 			if (KIND(target_type) == LNG)
 				fprintf(of, "exts ");  /* float to double */
 			else
@@ -2543,13 +2545,13 @@ prom(int op, Symb *l, Symb *r)
 	 * Honor each operand's signedness: an unsigned char zero-extends (extub),
 	 * a signed char sign-extends (extsb) — see the int=char assignment note. */
 	if (strchr("ne<l", op) && KIND(l->ctyp) == CHR && KIND(r->ctyp) == CHR) {
-		fprintf(of, "\t%%t%d =w %s ", tmp, ISUNSIGNED(l->ctyp) ? "extub" : "extsb");
+		fprintf(of, "\t%%t.%d =w %s ", tmp, ISUNSIGNED(l->ctyp) ? "extub" : "extsb");
 		psymb(*l);
 		fprintf(of, "\n");
 		l->t = Tmp;
 		l->ctyp = INT;
 		l->u.n = tmp++;
-		fprintf(of, "\t%%t%d =w %s ", tmp, ISUNSIGNED(r->ctyp) ? "extub" : "extsb");
+		fprintf(of, "\t%%t.%d =w %s ", tmp, ISUNSIGNED(r->ctyp) ? "extub" : "extsb");
 		psymb(*r);
 		fprintf(of, "\n");
 		r->t = Tmp;
@@ -2566,13 +2568,13 @@ prom(int op, Symb *l, Symb *r)
 	 * as the comparison path above does, so a char temp whose high byte is
 	 * not normalised (a narrowing cast, a char-returning call) is safe. */
 	if (KIND(l->ctyp) == CHR && KIND(r->ctyp) == CHR) {
-		fprintf(of, "\t%%t%d =w %s ", tmp, ISUNSIGNED(l->ctyp) ? "extub" : "extsb");
+		fprintf(of, "\t%%t.%d =w %s ", tmp, ISUNSIGNED(l->ctyp) ? "extub" : "extsb");
 		psymb(*l);
 		fprintf(of, "\n");
 		l->t = Tmp;
 		l->ctyp = INT;
 		l->u.n = tmp++;
-		fprintf(of, "\t%%t%d =w %s ", tmp, ISUNSIGNED(r->ctyp) ? "extub" : "extsb");
+		fprintf(of, "\t%%t.%d =w %s ", tmp, ISUNSIGNED(r->ctyp) ? "extub" : "extsb");
 		psymb(*r);
 		fprintf(of, "\n");
 		r->t = Tmp;
@@ -2587,7 +2589,7 @@ prom(int op, Symb *l, Symb *r)
 	/* Promote char to int (zero-extend unsigned char, sign-extend signed) */
 	if (KIND(l->ctyp) == CHR && KIND(r->ctyp) != CHR) {
 		/* Extend char to int */
-		fprintf(of, "\t%%t%d =w %s ", tmp, ISUNSIGNED(l->ctyp) ? "extub" : "extsb");
+		fprintf(of, "\t%%t.%d =w %s ", tmp, ISUNSIGNED(l->ctyp) ? "extub" : "extsb");
 		psymb(*l);
 		fprintf(of, "\n");
 		l->t = Tmp;
@@ -2595,7 +2597,7 @@ prom(int op, Symb *l, Symb *r)
 		l->u.n = tmp++;
 	}
 	if (KIND(r->ctyp) == CHR && KIND(l->ctyp) != CHR) {
-		fprintf(of, "\t%%t%d =w %s ", tmp, ISUNSIGNED(r->ctyp) ? "extub" : "extsb");
+		fprintf(of, "\t%%t.%d =w %s ", tmp, ISUNSIGNED(r->ctyp) ? "extub" : "extsb");
 		psymb(*r);
 		fprintf(of, "\n");
 		r->t = Tmp;
@@ -2693,7 +2695,7 @@ Scale:
 			else
 				sext(r);
 		}
-		fprintf(of, "\t%%t%d =%c mul %d, ", tmp, pt, sz);
+		fprintf(of, "\t%%t.%d =%c mul %d, ", tmp, pt, sz);
 		psymb(*r);
 		fprintf(of, "\n");
 		r->u.n = tmp++;
@@ -3019,8 +3021,8 @@ emit_zero_aggr(const char *addr, int s)
 		if (off == 0)
 			fprintf(of, "\t%s 0, %s\n", sl, addr);
 		else {
-			fprintf(of, "\t%%t%d =%c add %s, %d\n", tmp, klass, addr, off);
-			fprintf(of, "\t%s 0, %%t%d\n", sl, tmp);
+			fprintf(of, "\t%%t.%d =%c add %s, %d\n", tmp, klass, addr, off);
+			fprintf(of, "\t%s 0, %%t.%d\n", sl, tmp);
 			tmp++;
 		}
 		off += 4;
@@ -3029,8 +3031,8 @@ emit_zero_aggr(const char *addr, int s)
 		if (off == 0)
 			fprintf(of, "\t%s 0, %s\n", sw, addr);
 		else {
-			fprintf(of, "\t%%t%d =%c add %s, %d\n", tmp, klass, addr, off);
-			fprintf(of, "\t%s 0, %%t%d\n", sw, tmp);
+			fprintf(of, "\t%%t.%d =%c add %s, %d\n", tmp, klass, addr, off);
+			fprintf(of, "\t%s 0, %%t.%d\n", sw, tmp);
 			tmp++;
 		}
 		off += 2;
@@ -3039,8 +3041,8 @@ emit_zero_aggr(const char *addr, int s)
 		if (off == 0)
 			fprintf(of, "\t%s 0, %s\n", sb, addr);
 		else {
-			fprintf(of, "\t%%t%d =%c add %s, %d\n", tmp, klass, addr, off);
-			fprintf(of, "\t%s 0, %%t%d\n", sb, tmp);
+			fprintf(of, "\t%%t.%d =%c add %s, %d\n", tmp, klass, addr, off);
+			fprintf(of, "\t%s 0, %%t.%d\n", sb, tmp);
 			tmp++;
 		}
 	}
@@ -3147,7 +3149,7 @@ static int
 alloc_sret_slot(unsigned aggr_ctyp)
 {
 	int slot = tmp++;
-	fprintf(of, "\t%%t%d =%c alloc%d %d\n", slot, ALLOC_T(),
+	fprintf(of, "\t%%t.%d =%c alloc%d %d\n", slot, ALLOC_T(),
 		iralign(aggr_ctyp), SIZE(aggr_ctyp));
 	return slot;
 }
@@ -3315,7 +3317,7 @@ coerce_arg(Symb s, unsigned ptyp)
 	 * decimal-exponent scaling of every MicroPython float literal was a
 	 * silent no-op (§4x). */
 	if (ISFLOAT(ptyp) && !ISFLOAT(s.ctyp)) {
-		fprintf(of, "\t%%t%d =%c %s ", tmp, irtyp_ret(ptyp),
+		fprintf(of, "\t%%t.%d =%c %s ", tmp, irtyp_ret(ptyp),
 		    itofop(s));
 		psymb(s);
 		fprintf(of, "\n");
@@ -3330,7 +3332,7 @@ coerce_arg(Symb s, unsigned ptyp)
 	 * (the §3z Ostosi-with-Kl-result path); dtosi would fail QBE's
 	 * typecheck (it wants a Kd operand, which never exists here). */
 	if (!ISFLOAT(ptyp) && ISFLOAT(s.ctyp)) {
-		fprintf(of, "\t%%t%d =%c %s ", tmp, irtyp_ret(ptyp),
+		fprintf(of, "\t%%t.%d =%c %s ", tmp, irtyp_ret(ptyp),
 		    ftoiop(ptyp));
 		psymb(s);
 		fprintf(of, "\n");
@@ -3353,7 +3355,7 @@ coerce_arg(Symb s, unsigned ptyp)
 			return s;
 		}
 		if (ISUNSIGNED(s.ctyp)) {
-			fprintf(of, "\t%%t%d =l extuw ", tmp);
+			fprintf(of, "\t%%t.%d =l extuw ", tmp);
 			psymb(s);
 			fprintf(of, "\n");
 			s.t = Tmp; s.ctyp = LNG | UNSIGNED; s.u.n = tmp++;
@@ -3369,7 +3371,7 @@ coerce_arg(Symb s, unsigned ptyp)
 			s.ctyp = rc;
 			return s;
 		}
-		fprintf(of, "\t%%t%d =w copy ", tmp);
+		fprintf(of, "\t%%t.%d =w copy ", tmp);
 		psymb(s);
 		fprintf(of, "\n");
 		s.t = Tmp; s.ctyp = rc; s.u.n = tmp++;
@@ -3429,7 +3431,7 @@ bind_param(char *name, Symb *s, int t)
 		src.t = Tmp; src.u.n = t; src.ctyp = s->ctyp | fbit;
 		emit_struct_copy(dst, src);
 	} else {
-		fprintf(of, "\tstore%c %%t%d, %%%s\n", irtyp(s->ctyp), t, name);
+		fprintf(of, "\tstore%c %%t.%d, %%%s\n", irtyp(s->ctyp), t, name);
 	}
 }
 
@@ -3514,7 +3516,7 @@ call(Node *n, Symb *sr)
 			if (sret) {
 				fprintf(of, "\tcall ");
 				psymb(fptr);
-				fprintf(of, "(%c %%t%d, ", DATAPTR_T(), sret_slot);
+				fprintf(of, "(%c %%t.%d, ", DATAPTR_T(), sret_slot);
 			} else if (sr->ctyp == NIL) {
 				/* Void function pointer - no return value */
 				fprintf(of, "\tcall ");
@@ -3581,7 +3583,7 @@ call(Node *n, Symb *sr)
 	if (sret) {
 		/* Hidden return pointer first; the returned pointer is
 		 * discarded since we already hold the slot address. */
-		fprintf(of, "\tcall $%s(%c %%t%d, ", cf, DATAPTR_T(), sret_slot);
+		fprintf(of, "\tcall $%s(%c %%t.%d, ", cf, DATAPTR_T(), sret_slot);
 	} else if (sr->ctyp == NIL) {
 		/* Void function - no return value */
 		fprintf(of, "\tcall $%s(", cf);
@@ -3662,7 +3664,7 @@ huge_ptr_binop(int op, Symb dst, Symb lhs, Symb rhs)
 	 * call signature (we emit `l <N>`), so they need no extension. */
 	if (soff.t == Tmp && irtyp(soff.ctyp) != 'l') {
 		const char *ext = ISUNSIGNED(soff.ctyp) ? "extuw" : "extsw";
-		fprintf(of, "\t%%t%d =l %s ", tmp, ext);
+		fprintf(of, "\t%%t.%d =l %s ", tmp, ext);
 		psymb(soff);
 		fprintf(of, "\n");
 		soff.t = Tmp;
@@ -3835,7 +3837,7 @@ emit_clit_aggr(const char *dst, int base_off, int sidx, Node *init)
 				a.t = Tmp;
 				a.u.n = tmp++;
 				a.ctyp = m->ctyp | (far ? FAR : 0);
-				fprintf(of, "\t%%t%d =%c add %s, %d\n",
+				fprintf(of, "\t%%t.%d =%c add %s, %d\n",
 					a.u.n, klass, dst, off);
 				bfstore(m, asgconv(item, val, m->ctyp), a);
 			} else
@@ -3861,10 +3863,10 @@ clit_store(const char *dst, int off, unsigned ctyp, Symb val, int far, char klas
 	 * (no in-tree consumer) keep the plain store, as before. */
 	const char *spfx = (far && tc != 's' && tc != 'd') ? "storef" : "store";
 	if (off > 0) {
-		fprintf(of, "\t%%t%d =%c add %s, %d\n", tmp, klass, dst, off);
+		fprintf(of, "\t%%t.%d =%c add %s, %d\n", tmp, klass, dst, off);
 		fprintf(of, "\t%s%c ", spfx, tc);
 		psymb(val);
-		fprintf(of, ", %%t%d\n", tmp);
+		fprintf(of, ", %%t.%d\n", tmp);
 		tmp++;
 	} else {
 		fprintf(of, "\t%s%c ", spfx, tc);
@@ -3917,7 +3919,7 @@ asgconv(Node *n, Symb s0, unsigned to)
 	/* Float/int conversions */
 	if (ISFLOAT(to) && !ISFLOAT(s0.ctyp)) {
 		/* Convert int to float/double */
-		fprintf(of, "\t%%t%d =%c ", tmp, irtyp(to));
+		fprintf(of, "\t%%t.%d =%c ", tmp, irtyp(to));
 		fprintf(of, "%s ", itofop(s0));
 		psymb(s0);
 		fprintf(of, "\n");
@@ -3927,7 +3929,7 @@ asgconv(Node *n, Symb s0, unsigned to)
 	} else if (!ISFLOAT(to) && ISFLOAT(s0.ctyp)) {
 		/* Convert float/double to int (opkls: a char/short target
 		 * converts at word width, `=h stosi` is not a QBE class) */
-		fprintf(of, "\t%%t%d =%c ", tmp, opkls(to));
+		fprintf(of, "\t%%t.%d =%c ", tmp, opkls(to));
 		fprintf(of, "%s ", ftoiop(to));
 		psymb(s0);
 		fprintf(of, "\n");
@@ -3941,7 +3943,7 @@ asgconv(Node *n, Symb s0, unsigned to)
 		 * not the full ctyp — under a far-data model the RHS value
 		 * carries an extra FAR bit, so `float = float` must NOT be
 		 * mistaken for a precision change and emit a bogus truncd. */
-		fprintf(of, "\t%%t%d =%c ", tmp, irtyp(to));
+		fprintf(of, "\t%%t.%d =%c ", tmp, irtyp(to));
 		if (KIND(to) == LNG)
 			fprintf(of, "exts ");  /* float to double */
 		else
@@ -3962,7 +3964,7 @@ asgconv(Node *n, Symb s0, unsigned to)
 		/* Implicit narrowing from long to int/short/char.
 		 * QBE requires the value width to match the store, so emit a
 		 * truncating copy.  Result type matches the LHS. */
-		fprintf(of, "\t%%t%d =w copy ", tmp);
+		fprintf(of, "\t%%t.%d =w copy ", tmp);
 		psymb(s0);
 		fprintf(of, "\n");
 		s0.t = Tmp;
@@ -3978,7 +3980,7 @@ asgconv(Node *n, Symb s0, unsigned to)
 		 * sign-extending its low byte would corrupt any value with
 		 * bit 7 set (e.g. a 0x8D table index → 0xFF8D).  Signed char
 		 * keeps extsb. */
-		fprintf(of, "\t%%t%d =w %s ", tmp, ISUNSIGNED(s0.ctyp) ? "extub" : "extsb");
+		fprintf(of, "\t%%t.%d =w %s ", tmp, ISUNSIGNED(s0.ctyp) ? "extub" : "extsb");
 		psymb(s0);
 		fprintf(of, "\n");
 		s0.t = Tmp;
@@ -4128,7 +4130,7 @@ bfstore(struct Member *m, Symb v, Symb a)
 	if (m->bitoffset > 0)
 		v = bfop(m, "shl", v, m->bitoffset);
 	old = bfop(m, "and", old, unit & ~(mask << m->bitoffset));
-	fprintf(of, "\t%%t%d =%c or ", tmp, opkls(m->ctyp));
+	fprintf(of, "\t%%t.%d =%c or ", tmp, opkls(m->ctyp));
 	psymb(old);
 	fprintf(of, ", ");
 	psymb(v);
@@ -4278,7 +4280,7 @@ expr(Node *n)
 			/* Trailer-true: predecessor of the merge for the true arm. */
 			fprintf(of, "@l%d\n", l+2);
 			if (prom0) {
-				fprintf(of, "\t%%t%d =w %s ", tmp,
+				fprintf(of, "\t%%t.%d =w %s ", tmp,
 					ISUNSIGNED(s0.ctyp) ? "extub" : "extsb");
 				psymb(s0);
 				fprintf(of, "\n");
@@ -4298,7 +4300,7 @@ expr(Node *n)
 			/* Trailer-false. */
 			fprintf(of, "@l%d\n", l+3);
 			if (prom1) {
-				fprintf(of, "\t%%t%d =w %s ", tmp,
+				fprintf(of, "\t%%t.%d =w %s ", tmp,
 					ISUNSIGNED(s1.ctyp) ? "extub" : "extsb");
 				psymb(s1);
 				fprintf(of, "\n");
@@ -4470,10 +4472,10 @@ expr(Node *n)
 						psymb(val);
 						fprintf(of, ", %%_clit%d\n", clitnum);
 					} else {
-						fprintf(of, "\t%%t%d =w add %%_clit%d, %d\n", tmp, clitnum, i * elems);
+						fprintf(of, "\t%%t.%d =w add %%_clit%d, %d\n", tmp, clitnum, i * elems);
 						fprintf(of, "\tstore%c ", irtyp(elemtyp));
 						psymb(val);
-						fprintf(of, ", %%t%d\n", tmp);
+						fprintf(of, ", %%t.%d\n", tmp);
 						tmp++;
 					}
 					init = init->r;
@@ -4588,7 +4590,7 @@ expr(Node *n)
 			if (sret) {
 				fprintf(of, "\tcall ");
 				psymb(fptr);
-				fprintf(of, "(%c %%t%d, ", DATAPTR_T(), sret_slot);
+				fprintf(of, "(%c %%t.%d, ", DATAPTR_T(), sret_slot);
 			} else if (sr.ctyp == NIL) {
 				/* Void-returning function pointer - no result. */
 				fprintf(of, "\tcall ");
@@ -4810,7 +4812,7 @@ expr(Node *n)
 		if (KIND(s0.ctyp) == CHR) {
 			/* Integer promotion: ~c is an INT (so ~(unsigned char)5 is
 			 * -6, not 250); extend per the operand's own signedness. */
-			fprintf(of, "\t%%t%d =w %s ", tmp, ISUNSIGNED(s0.ctyp) ? "extub" : "extsb");
+			fprintf(of, "\t%%t.%d =w %s ", tmp, ISUNSIGNED(s0.ctyp) ? "extub" : "extsb");
 			psymb(s0);
 			fprintf(of, "\n");
 			s0.t = Tmp;
@@ -5146,7 +5148,7 @@ expr(Node *n)
 		&& KIND(s0.ctyp) != LNG && KIND(s0.ctyp) != PTR) {
 			/* a shift's count does not widen what is shifted */
 			if (s1.t != Con) {
-				fprintf(of, "\t%%t%d =w copy ", tmp);
+				fprintf(of, "\t%%t.%d =w copy ", tmp);
 				psymb(s1);
 				fprintf(of, "\n");
 				s1.t = Tmp;
@@ -5212,7 +5214,7 @@ expr(Node *n)
 		&& KIND(s0.ctyp) == PTR && KIND(s1.ctyp) == PTR
 		&& KIND(DREF(s0.ctyp)) != FUN) {
 			int ct = tmp++;
-			fprintf(of, "\t%%t%d =l call $qbe_huge_cmp(l ", ct);
+			fprintf(of, "\t%%t.%d =l call $qbe_huge_cmp(l ", ct);
 			psymb(s0);
 			fprintf(of, ", l ");
 			psymb(s1);
@@ -5220,7 +5222,7 @@ expr(Node *n)
 			sr.ctyp = INT;
 			fprintf(of, "\t");
 			psymb(sr);
-			fprintf(of, " =%c %s %%t%d, 0\n", irtyp_ret(sr.ctyp),
+			fprintf(of, " =%c %s %%t.%d, 0\n", irtyp_ret(sr.ctyp),
 				o == '<' ? "csltl" : "cslel", ct);
 			break;
 		}
@@ -5245,7 +5247,7 @@ expr(Node *n)
 		&& KIND(s0.ctyp) == PTR && KIND(s1.ctyp) == PTR
 		&& KIND(DREF(s0.ctyp)) != FUN) {
 			int ct = tmp++;
-			fprintf(of, "\t%%t%d =l call $qbe_huge_cmp(l ", ct);
+			fprintf(of, "\t%%t.%d =l call $qbe_huge_cmp(l ", ct);
 			psymb(s0);
 			fprintf(of, ", l ");
 			psymb(s1);
@@ -5253,7 +5255,7 @@ expr(Node *n)
 			sr.ctyp = INT;
 			fprintf(of, "\t");
 			psymb(sr);
-			fprintf(of, " =%c %s %%t%d, 0\n", irtyp_ret(sr.ctyp),
+			fprintf(of, " =%c %s %%t.%d, 0\n", irtyp_ret(sr.ctyp),
 				o == 'e' ? "ceql" : "cnel", ct);
 			break;
 		}
@@ -5345,7 +5347,7 @@ expr(Node *n)
 	if (n->op == '-'
 	&&  KIND(s0.ctyp) == PTR
 	&&  KIND(s1.ctyp) == PTR) {
-		fprintf(of, "\t%%t%d =%c div ", tmp, irtyp(sr.ctyp));
+		fprintf(of, "\t%%t.%d =%c div ", tmp, irtyp(sr.ctyp));
 		psymb(sr);
 		fprintf(of, ", %d\n", SIZE(DREF(s0.ctyp)));
 		sr.u.n = tmp++;
@@ -5665,10 +5667,10 @@ genswitch(Symb val, Stmt *body, int brk, int cont)
 	/* Generate case comparisons */
 	for (i = 0; i < ncase; i++) {
 		if (cases[i]->t == Case) {
-			fprintf(of, "\t%%t%d =w ceqw ", tmp);
+			fprintf(of, "\t%%t.%d =w ceqw ", tmp);
 			psymb(val);
 			fprintf(of, ", %d\n", cases[i]->val);
-			fprintf(of, "\tjnz %%t%d, @l%d, @l%d\n", tmp++, caselbl[i], lbl);
+			fprintf(of, "\tjnz %%t.%d, @l%d, @l%d\n", tmp++, caselbl[i], lbl);
 			fprintf(of, "@l%d\n", lbl++);
 		}
 	}
@@ -5842,7 +5844,7 @@ stmt(Stmt *s, int b, int c)
 			if (!NEAR_DATA())
 				src.ctyp |= FAR;
 			emit_struct_copy(dst, src);
-			fprintf(of, "\tret %%t%d\n", dst.u.n);
+			fprintf(of, "\tret %%t.%d\n", dst.u.n);
 			return 1;
 		}
 		if (s->p1) {
@@ -5858,13 +5860,13 @@ stmt(Stmt *s, int b, int c)
 			if (ISBOOL(curfntyp)) {
 				x = tobool(s->p1, x);
 			} else if (ISFLOAT(curfntyp) && !ISFLOAT(x.ctyp)) {
-				fprintf(of, "\t%%t%d =%c ", tmp, irtyp(curfntyp));
+				fprintf(of, "\t%%t.%d =%c ", tmp, irtyp(curfntyp));
 				fprintf(of, "%s ", itofop(x));
 				psymb(x);
 				fprintf(of, "\n");
 				x.t = Tmp; x.ctyp = curfntyp; x.u.n = tmp++;
 			} else if (!ISFLOAT(curfntyp) && ISFLOAT(x.ctyp)) {
-				fprintf(of, "\t%%t%d =%c ", tmp, irtyp_ret(curfntyp));
+				fprintf(of, "\t%%t.%d =%c ", tmp, irtyp_ret(curfntyp));
 				fprintf(of, "%s ", ftoiop(curfntyp));
 				psymb(x);
 				fprintf(of, "\n");
@@ -5874,7 +5876,7 @@ stmt(Stmt *s, int b, int c)
 				/* Convert between float and double only on a real
 				 * precision change (compare KIND, not the full ctyp —
 				 * the far-data FAR bit must not force a bogus truncd). */
-				fprintf(of, "\t%%t%d =%c ", tmp, irtyp(curfntyp));
+				fprintf(of, "\t%%t.%d =%c ", tmp, irtyp(curfntyp));
 				fprintf(of, KIND(curfntyp) == LNG ? "exts " : "truncd ");
 				psymb(x);
 				fprintf(of, "\n");
@@ -5888,7 +5890,7 @@ stmt(Stmt *s, int b, int c)
 			           KIND(curfntyp) != FUN &&
 			           KIND(x.ctyp) == LNG && !ISFLOAT(x.ctyp)) {
 				/* Narrow a long value to an int/char return. */
-				fprintf(of, "\t%%t%d =w copy ", tmp);
+				fprintf(of, "\t%%t.%d =w copy ", tmp);
 				psymb(x);
 				fprintf(of, "\n");
 				x.t = Tmp;
@@ -8578,7 +8580,7 @@ emit_knr_func(char *fname, Node *params)
 		for (;;) {
 			s = varget(n->u.v);
 			fprintf(of, "%c ", is_aggr(s->ctyp) ? DATAPTR_T() : irtyp_ret(s->ctyp));
-			fprintf(of, "%%t%d", tmp++);
+			fprintf(of, "%%t.%d", tmp++);
 			n = n->r;
 			if (n)
 				fprintf(of, ", ");
@@ -8625,7 +8627,7 @@ emit_knr_func_typed(char *fname, Node *params)
 	else
 		fprintf(of, "%s %c $%s(", fn_export_kw(), irtyp_ret(curfntyp), fname);
 	if (cur_fn_sret) {
-		fprintf(of, "%c %%t%d", DATAPTR_T(), tmp++);
+		fprintf(of, "%c %%t.%d", DATAPTR_T(), tmp++);
 		if (params)
 			fprintf(of, ", ");
 	}
@@ -8634,7 +8636,7 @@ emit_knr_func_typed(char *fname, Node *params)
 		for (;;) {
 			s = varget(n->u.v);
 			fprintf(of, "%c ", is_aggr(s->ctyp) ? DATAPTR_T() : irtyp_ret(s->ctyp));
-			fprintf(of, "%%t%d", tmp++);
+			fprintf(of, "%%t.%d", tmp++);
 			n = n->r;
 			if (n)
 				fprintf(of, ", ");
@@ -8645,7 +8647,7 @@ emit_knr_func_typed(char *fname, Node *params)
 	fprintf(of, "@l%d\n", lbl++);
 	if (cur_fn_sret) {
 		fprintf(of, "\t%%__sret =%c alloc4 %d\n", ALLOC_T(), DATAPTR_SZ());
-		fprintf(of, "\tstore%c %%t0, %%__sret\n", DATAPTR_T());
+		fprintf(of, "\tstore%c %%t.0, %%__sret\n", DATAPTR_T());
 	}
 	for (t = (cur_fn_sret ? 1 : 0), n = params; n; t++, n = n->r) {
 		s = varget(n->u.v);
@@ -9753,7 +9755,7 @@ ansi_func_proto: '(' init_ansi par0 ')'
 		fprintf(of, "%s %c $%s(", fn_export_kw(), irtyp_ret(curfntyp), parsed_ident);
 	if (cur_fn_sret) {
 		/* Hidden return pointer occupies %t0; real params follow. */
-		fprintf(of, "%c %%t%d", DATAPTR_T(), tmp++);
+		fprintf(of, "%c %%t.%d", DATAPTR_T(), tmp++);
 		if ($3)
 			fprintf(of, ", ");
 	}
@@ -9762,7 +9764,7 @@ ansi_func_proto: '(' init_ansi par0 ')'
 		for (;;) {
 			s = varget(n->u.v);
 			fprintf(of, "%c ", is_aggr(s->ctyp) ? DATAPTR_T() : irtyp_ret(s->ctyp));
-			fprintf(of, "%%t%d", tmp++);
+			fprintf(of, "%%t.%d", tmp++);
 			n = n->r;
 			if (n)
 				fprintf(of, ", ");
@@ -9775,7 +9777,7 @@ ansi_func_proto: '(' init_ansi par0 ')'
 		/* Spill the hidden pointer to a fixed-name slot so `ret` can
 		 * reload it from whichever basic block it lands in. */
 		fprintf(of, "\t%%__sret =%c alloc4 %d\n", ALLOC_T(), DATAPTR_SZ());
-		fprintf(of, "\tstore%c %%t0, %%__sret\n", DATAPTR_T());
+		fprintf(of, "\tstore%c %%t.0, %%__sret\n", DATAPTR_T());
 	}
 	for (t = (cur_fn_sret ? 1 : 0), n=$3; n; t++, n=n->r) {
 		s = varget(n->u.v);
@@ -9900,7 +9902,7 @@ prot_knr: IDENT '(' par0 ')'
 		for (;;) {
 			s = varget(n->u.v);
 			fprintf(of, "%c ", irtyp_ret(s->ctyp));
-			fprintf(of, "%%t%d", tmp++);
+			fprintf(of, "%%t.%d", tmp++);
 			n = n->r;
 			if (n)
 				fprintf(of, ", ");
@@ -9913,7 +9915,7 @@ prot_knr: IDENT '(' par0 ')'
 		s = varget(n->u.v);
 		m = SIZE(s->ctyp);
 		emit_local_alloc(n->u.v, ALLOC_T(), iralign(s->ctyp), m);
-		fprintf(of, "\tstore%c %%t%d", irtyp(s->ctyp), t);
+		fprintf(of, "\tstore%c %%t.%d", irtyp(s->ctyp), t);
 		fprintf(of, ", %%%s\n", n->u.v);
 	}
 }
@@ -10480,9 +10482,9 @@ dcls:
 	} else {
 		int j;
 		for (j = 0; j < n; j++) {
-			fprintf(of, "\t%%t%d =w add ", tmp);
+			fprintf(of, "\t%%t.%d =w add ", tmp);
 			fprintf(of, "%%%s, %d\n", v, j * s);
-			fprintf(of, "\tstore%c 0, %%t%d\n", irtyp($2), tmp);
+			fprintf(of, "\tstore%c 0, %%t.%d\n", irtyp($2), tmp);
 			tmp++;
 		}
 	}
@@ -10520,11 +10522,11 @@ dcls:
 			}
 			val = expr(rhs);
 
-			fprintf(of, "\t%%t%d =w add ", tmp);
+			fprintf(of, "\t%%t.%d =w add ", tmp);
 			fprintf(of, "%%%s, %d\n", v, idx * s);
 			fprintf(of, "\tstore%c ", irtyp($2));
 			psymb(val);
-			fprintf(of, ", %%t%d\n", tmp);
+			fprintf(of, ", %%t.%d\n", tmp);
 			tmp++;
 			init = init->r;
 
@@ -10611,10 +10613,10 @@ dcls:
 				continue;
 			}
 			val = expr(rhs);
-			fprintf(of, "\t%%t%d =w add %%%s, %d\n", tmp, v, idx * s);
+			fprintf(of, "\t%%t.%d =w add %%%s, %d\n", tmp, v, idx * s);
 			fprintf(of, "\tstore%c ", irtyp($2));
 			psymb(val);
-			fprintf(of, ", %%t%d\n", tmp);
+			fprintf(of, ", %%t.%d\n", tmp);
 			tmp++;
 			init = init->r;
 		}
