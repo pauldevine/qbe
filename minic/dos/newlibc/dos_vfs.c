@@ -34,11 +34,62 @@
 #include <dos.h>
 #include "vfs.h"		/* vfs_* prototypes + vfs_dirent_t — keep signatures honest */
 
+/* End-of-file and error marks per handle.  Every read and write of the stdio
+ * layer comes through here, and a FILE is only a handle, so this is where
+ * feof() and ferror() (minic/dos/ckermit/libc) get their answer. */
+#define NFDS 20			/* handles DOS gives a process */
+#define FD_EOF 1
+#define FD_ERR 2
+unsigned char dos_fdflags[NFDS];
+
+static void fd_mark(int fd, int flag)
+{
+	if (fd >= 0 && fd < NFDS)
+		dos_fdflags[fd] |= flag;
+}
+
+static void fd_clear(int fd)
+{
+	if (fd >= 0 && fd < NFDS)
+		dos_fdflags[fd] = 0;
+}
+
 /* One INT 21h call; returns 0 on success, -1 if the carry flag is set. */
 static int dos_int21(union REGS *r)
 {
 	int86(0x21, r, r);
 	return r->x.cflag ? -1 : 0;
+}
+
+/* The same with DS:DX = p.  With far data p need not be in DGROUP: under
+ * minic -G a string literal is not. */
+static int dos_int21p(union REGS *r, const void *p)
+{
+#ifdef FAR_DATA
+	struct SREGS s;
+
+	segread(&s);
+	s.ds = FP_SEG(p);
+	r->x.dx = FP_OFF(p);
+	int86x(0x21, r, r, &s);
+	return r->x.cflag ? -1 : 0;
+#else
+	r->x.dx = (unsigned)p;
+	return dos_int21(r);
+#endif
+}
+
+/* -errno for the DOS error code a failed call left in AX. */
+static int dos_error(union REGS *r)
+{
+	switch (r->x.ax) {
+	case 2: case 3: return -ENOENT;
+	case 4: return -EMFILE;
+	case 5: return -EACCES;
+	case 6: return -EBADF;
+	case 17: return -EXDEV;
+	}
+	return -EIO;
 }
 
 void vfs_init(void)
@@ -48,41 +99,44 @@ void vfs_init(void)
 	 * the console device + mounts; here DOS owns all of that.) */
 }
 
+static int dos_create(const char *path)
+{
+	union REGS r;
+
+	r.h.ah = 0x3C;			/* create, or truncate; read/write */
+	r.x.cx = 0;			/* normal file attributes */
+	if (dos_int21p(&r, path) < 0)
+		return dos_error(&r);
+	fd_clear(r.x.ax);
+	return (int)r.x.ax;
+}
+
 int vfs_open(const char *path, int flags)
 {
 	union REGS r;
-	int acc = flags & O_ACCMODE;
 	int fd;
 
-	/* O_CREAT|O_TRUNC ("w"/"w+"): AH=3Ch creates new or truncates existing,
-	 * opened for read/write. */
-	if ((flags & O_CREAT) && (flags & O_TRUNC)) {
-		r.h.ah = 0x3C;
-		r.x.cx = 0;			/* normal file attributes */
-		r.x.dx = (unsigned)path;
-		if (dos_int21(&r) < 0)
-			return -EACCES;
-		return (int)r.x.ax;
-	}
+	if ((flags & (O_CREAT | O_TRUNC | O_EXCL)) == (O_CREAT | O_TRUNC))
+		return dos_create(path);
 
-	/* Otherwise open the existing file (AH=3Dh, AL = 0/1/2 access mode). */
-	r.h.ah = 0x3D;
-	r.h.al = (unsigned char)acc;
-	r.x.dx = (unsigned)path;
-	if (dos_int21(&r) < 0) {
-		/* Not there.  If O_CREAT was asked (without O_TRUNC), create it. */
-		if (flags & O_CREAT) {
-			r.h.ah = 0x3C;
-			r.x.cx = 0;
-			r.x.dx = (unsigned)path;
-			if (dos_int21(&r) < 0)
-				return -EACCES;
-			fd = (int)r.x.ax;
-		} else {
-			return -ENOENT;
-		}
-	} else {
-		fd = (int)r.x.ax;
+	r.h.ah = 0x3D;			/* open what is there */
+	r.h.al = (unsigned char)(flags & O_ACCMODE);
+	if (dos_int21p(&r, path) < 0) {
+		if ((flags & O_CREAT) && r.x.ax == 2)
+			return dos_create(path);
+		return dos_error(&r);
+	}
+	fd = (int)r.x.ax;
+	fd_clear(fd);
+	if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) {
+		vfs_close(fd);
+		return -EEXIST;
+	}
+	if (flags & O_TRUNC) {		/* writing nothing cuts the file here */
+		r.h.ah = 0x40;
+		r.x.bx = fd;
+		r.x.cx = 0;
+		dos_int21(&r);
 	}
 
 	/* O_APPEND ("a"): seek to end so writes append. */
@@ -117,12 +171,16 @@ ssize_t vfs_read(int fd, void *buf, size_t count)
 	r.h.ah = 0x3F;
 	r.x.bx = fd;
 	r.x.cx = (unsigned)count;
-	r.x.dx = (unsigned)buf;
-	if (dos_int21(&r) < 0)
-		return -EIO;
+	if (dos_int21p(&r, buf) < 0) {
+		fd_mark(fd, FD_ERR);
+		return dos_error(&r);
+	}
+	if (r.x.ax == 0)
+		fd_mark(fd, FD_EOF);
 	return (ssize_t)r.x.ax;		/* bytes read; 0 at EOF */
 }
 
+/* A full disk is not an error to DOS: it writes what fits. */
 ssize_t vfs_write(int fd, const void *buf, size_t count)
 {
 	union REGS r;
@@ -132,9 +190,12 @@ ssize_t vfs_write(int fd, const void *buf, size_t count)
 	r.h.ah = 0x40;
 	r.x.bx = fd;
 	r.x.cx = (unsigned)count;
-	r.x.dx = (unsigned)buf;
-	if (dos_int21(&r) < 0)
-		return -EIO;
+	if (dos_int21p(&r, buf) < 0) {
+		fd_mark(fd, FD_ERR);
+		return dos_error(&r);
+	}
+	if (r.x.ax != (unsigned)count)
+		fd_mark(fd, FD_ERR);
 	return (ssize_t)r.x.ax;		/* bytes actually written */
 }
 
@@ -203,14 +264,12 @@ int vfs_unlink(const char *path)
 	union REGS r;
 
 	r.h.ah = 0x41;			/* delete file */
-	r.x.dx = (unsigned)path;
-	if (dos_int21(&r) < 0)
-		return -ENOENT;
+	if (dos_int21p(&r, path) < 0)
+		return dos_error(&r);
 	return 0;
 }
 
-/* rename: INT 21h AH=56h wants DS:DX = old name, ES:DI = new name.  Both names
- * live in DGROUP (near data), so point ES at DS via segread + int86x.  (stevie
+/* rename: INT 21h AH=56h wants DS:DX = old name, ES:DI = new name.  (stevie
  * calls rename() to back up the original before a write and ignores the
  * result, so a failure just means no backup — non-fatal.) */
 int vfs_rename(const char *old_path, const char *new_path)
@@ -222,10 +281,15 @@ int vfs_rename(const char *old_path, const char *new_path)
 	r.h.ah = 0x56;
 	r.x.dx = (unsigned)old_path;
 	r.x.di = (unsigned)new_path;
+#ifdef FAR_DATA
+	s.ds = FP_SEG(old_path);
+	s.es = FP_SEG(new_path);
+#else
 	s.es = s.ds;
+#endif
 	int86x(0x21, &r, &r, &s);
 	if (r.x.cflag)
-		return -EACCES;
+		return dos_error(&r);
 	return 0;
 }
 

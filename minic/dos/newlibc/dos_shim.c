@@ -173,7 +173,10 @@ void display_set_cursor(uint8_t row, uint8_t col)
 {
 }
 
-/* ---- POSIX unprefixed aliases (newlib libc normally provides these) ---- */
+/* ---- POSIX unprefixed aliases (newlib libc normally provides these) ----
+ * CK_LIBC: the build for C-Kermit, whose off_t is a long and whose struct
+ * stat is another one; minic/dos/ckermit/libc has lseek and stat for it, and
+ * C-Kermit itself has gettimeofday, kill and link. */
 
 int open(const char *path, int flags, ...)
 {
@@ -196,6 +199,7 @@ int write(int fd, const void *buf, size_t n)
 	return (int)_write(fd, buf, n);
 }
 
+#ifndef CK_LIBC
 off_t lseek(int fd, off_t offset, int whence)
 {
 	return _lseek(fd, offset, whence);
@@ -211,6 +215,8 @@ int fstat(int fd, struct stat *st)
 	return _fstat(fd, st);
 }
 
+#endif
+
 int isatty(int fd)
 {
 	return _isatty(fd);
@@ -221,6 +227,7 @@ int unlink(const char *path)
 	return _unlink(path);
 }
 
+#ifndef CK_LIBC
 int gettimeofday(struct timeval *tv, void *tz)
 {
 	return _gettimeofday(tv, tz);
@@ -240,20 +247,41 @@ int link(const char *o, const char *n)
 {
 	return _link(o, n);
 }
+#endif
 
 /* ---- minimal FILE layer over VFS fds ----
  * Read-only (the FAT driver is read-only); FILE._file is the fd, the
  * same one-word shape as libstub's _stdin/_stdout/_stderr sentinels,
  * which stay linked in for the std streams. */
 
+#ifdef CK_LIBC
+#define SHIM_NFILES 20		/* as many as DOS gives a process */
+#else
 #define SHIM_NFILES 8
+#endif
 
 static FILE shim_files[SHIM_NFILES];
 static char shim_file_used[SHIM_NFILES];
 
-FILE *fopen(const char *path, const char *mode)
+/* A FILE for an open handle.  The handle already is what mode says. */
+FILE *fdopen(int fd, const char *mode)
 {
 	int i;
+
+	(void)mode;
+	for (i = 0; i < SHIM_NFILES; i++) {
+		if (!shim_file_used[i]) {
+			shim_file_used[i] = 1;
+			shim_files[i]._file = fd;
+			return &shim_files[i];
+		}
+	}
+	return 0;
+}
+
+FILE *fopen(const char *path, const char *mode)
+{
+	FILE *fp;
 	int fd;
 	int flags;
 
@@ -273,15 +301,10 @@ FILE *fopen(const char *path, const char *mode)
 	fd = _open(path, flags, 0644);
 	if (fd < 0)
 		return 0;
-	for (i = 0; i < SHIM_NFILES; i++) {
-		if (!shim_file_used[i]) {
-			shim_file_used[i] = 1;
-			shim_files[i]._file = fd;
-			return &shim_files[i];
-		}
-	}
-	_close(fd);
-	return 0;
+	fp = fdopen(fd, mode);
+	if (!fp)
+		_close(fd);
+	return fp;
 }
 
 int fclose(FILE *fp)
@@ -344,5 +367,9 @@ extern int newlibc_test_main();
 int main(int argc, char **argv)
 {
 	vfs_init();
+#ifdef NO_LIBSTUB
+	exit(newlibc_test_main(argc, argv));	/* runs the atexit functions */
+#else
 	return newlibc_test_main(argc, argv);
+#endif
 }

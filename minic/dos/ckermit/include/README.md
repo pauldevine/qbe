@@ -33,10 +33,12 @@ newlibc support code: `errno` values and `__errno()`, the `O_ACCMODE`,
 ## ABI notes for the libc fill
 
 Whatever provides a function declared here for C-Kermit has to agree with
-these declarations.  The existing libstub-free runtime is compiled against
-shiminc, and several declarations differ:
+these declarations.  The shared libstub-free runtime is compiled against
+shiminc, and several declarations differ.  `../libc` provides those, compiled
+against these headers, and the shared files leave them out under `CK_LIBC`
+(`tools/build-example.sh --ckermit`):
 
-| name | here | existing runtime |
+| name | here | shared runtime |
 |---|---|---|
 | `struct stat` | Watcom-shaped, `off_t st_size` (long) | `dos_vfs.c` `vfs_stat` writes nothing (the §7s cross-regime fix) |
 | `off_t`, `lseek` | `long` | shiminc `off_t` is `int`; `vfs_lseek` returns the low word |

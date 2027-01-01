@@ -1,11 +1,11 @@
 #!/bin/bash
 # run.sh [model] : build every sweep-PASS test with tools/build-example.sh and
-# run them all under DOSBox (tools/run-dos-batch.sh, in chunks; a hang is
-# attributed to the first program that produced no output and the rest of
-# its chunk is re-run).  Verdicts in $OUT/results.txt: <id> <TAB> <verdict>
+# run them all under DOSBox (tools/run-dos-batch.sh, in chunks; the rest
+# of a chunk is re-run after a hang).  Verdicts in $OUT/results.txt: <id> <TAB> <verdict>
 #   PASS ABORT FAIL EXIT-NONZERO   from the driver's GCCDG: line
 #   NOVERDICT   ran but printed no GCCDG: line (crashed to DOS mid-test)
-#   HANG        no output and the batch watchdog fired on it
+#   HANG        the batch watchdog fired on it.  Its output file is there, but
+#               empty; the program after it has none.
 #   BUILDFAIL   build-example.sh failed (link stage; the sweep passed)
 # Then compares against $TOOLS/baseline-<model>.txt if present: any test that
 # was PASS there and is not PASS now is a REGRESSION (exit 1).
@@ -48,16 +48,22 @@ while [ -n "$pending" ]; do
 	for id in $chunk; do printf '%s\t%s\n' "$Q/build/examples/$PFX$id/$PFX$id.exe" "$OUT/run/$id.txt" >> "$m"; done
 	"$Q/tools/run-dos-batch.sh" "$m" > "$OUT/batch.log" 2>&1; rc=$?
 	[ $rc -eq 77 ] && { echo "run: DOSBox not found"; exit 77; }
-	retry=""; hung=0
+	retry=""; hung=0; last=""
 	for id in $chunk; do
 		f="$OUT/run/$id.txt"
 		if [ $hung -eq 1 ]; then retry="$retry $id"; continue; fi
 		if [ -f "$f" ]; then
-			v=$(grep -o 'GCCDG:[A-Z-]*' "$f" | tail -1 | sed 's/GCCDG://'); verdict "$id" "${v:-NOVERDICT}"
+			[ -n "$last" ] && verdict "$last" NOVERDICT
+			v=$(grep -o 'GCCDG:[A-Z-]*' "$f" | tail -1 | sed 's/GCCDG://'); last=""
+			if [ -n "$v" ]; then verdict "$id" "$v"; else last="$id"; fi
 		else
-			verdict "$id" HANG; hung=1
+			hung=1
+			if [ -n "$last" ]; then verdict "$last" HANG; last=""; retry="$id"; else verdict "$id" HANG; fi
 		fi
 	done
+	if [ -n "$last" ]; then	# the last of the chunk
+		if [ $rc -eq 0 ]; then verdict "$last" NOVERDICT; else verdict "$last" HANG; fi
+	fi
 	pending="$retry $rest"; pending="${pending# }"
 done
 

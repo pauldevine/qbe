@@ -309,7 +309,7 @@ if [ "$NO_LIBSTUB" = 1 ]; then
 			> "$OUT_DIR/$unit_base.pp.c"
 		"$MINIC" -m "$MODEL" < "$OUT_DIR/$unit_base.pp.c" \
 			> "$OUT_DIR/$unit_base.ssa" 2>>"$OUT_DIR/nl.err"
-		"$QBE" -t i8086 -m "$MODEL" "$OUT_DIR/$unit_base.ssa" \
+		"$QBE" -t i8086 -m "$MODEL" $QBE_SPLIT_FLAG "$OUT_DIR/$unit_base.ssa" \
 			> "$OUT_DIR/$unit_base.nlasm" 2>>"$OUT_DIR/nl.err"
 		"$QBE_DIR/tools/asm_to_omf.py" "--model=$MODEL" "$unit_base" \
 			"$OUT_DIR/$unit_base.nlasm" "$OUT_DIR/$unit_base.nlomf.asm" 2>>"$OUT_DIR/nl.err"

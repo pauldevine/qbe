@@ -96,6 +96,16 @@ int memcmp(const void *a, const void *b, size_t n)
 	return 0;
 }
 
+void *memchr(const void *s, int c, size_t n)
+{
+	const unsigned char *p = (const unsigned char *)s;
+
+	for (; n; n--, p++)
+		if (*p == (unsigned char)c)
+			return (void *)p;
+	return NULL;
+}
+
 /* memmove: like memcpy but copies correctly when src/dest overlap.  §7w added
  * it for the libstub-free default (mp_str_int_probe; far-DATA models mangle
  * the call to _far_memmove, bridged in far_stdlib_bridge.asm to this plain
@@ -341,6 +351,11 @@ int isdigit(int c)
 	return (c >= '0' && c <= '9') ? 1 : 0;
 }
 
+int isalnum(int c)
+{
+	return isalpha(c) || isdigit(c);
+}
+
 int isspace(int c)
 {
 	/* libstub: space, or 9..13 (TAB, LF, VT, FF, CR). */
@@ -367,20 +382,44 @@ int tolower(int c)
 	return (c >= 'A' && c <= 'Z') ? c + 0x20 : c;
 }
 
-/* ---- termination (libstub.asm _exit: INT 21h AH=4Ch, AL=status) ----
- * Route through newlibc's _exit (libgloss/syscalls.c); the build's
- * NL_HALT2DOS rewrite turns its `hlt` into `INT 21h` AX=0x4C00, so the
- * process exits cleanly to DOS.  (newlibc _exit ignores the status, so the
- * DOS errorlevel is always 0 rather than libstub's `status`; invisible on
- * stdout, so the golden is unaffected, and stevie never inspects its own
- * errorlevel.) */
+/* ---- termination ----
+ * exit runs the atexit functions, last one first, and passes the status to
+ * DOS.  (newlibc's _exit ignores it.) */
 
-extern void _exit(int status);
+#include <dos.h>
+
+#define NATEXIT 32
+typedef void (*exit_func)(void);
+static exit_func exit_funcs[NATEXIT];
+static int nexit_funcs;
+
+int atexit(exit_func func)
+{
+	if (nexit_funcs == NATEXIT)
+		return -1;
+	exit_funcs[nexit_funcs++] = func;
+	return 0;
+}
+
+static void dos_exit(int status)
+{
+	union REGS r;
+
+	r.h.ah = 0x4C;
+	r.h.al = (unsigned char)status;
+	int86(0x21, &r, &r);
+}
 
 void exit(int status)
 {
-	_exit(status);
-	for (;;)		/* _exit does not return; satisfy the compiler */
+	exit_func f;
+
+	while (nexit_funcs > 0) {
+		f = exit_funcs[--nexit_funcs];
+		(*f)();
+	}
+	dos_exit(status);
+	for (;;)
 		;
 }
 
@@ -433,6 +472,7 @@ int fflush(FILE *fp)
 	return 0;
 }
 
+#ifndef CK_LIBC		/* minic/dos/ckermit/libc has ftell, chmod, sleep */
 /* ftell: returns 0L.  Matches libstub's _ftell stub (xor ax,ax / xor dx,dx /
  * ret) — the EXE anchor and ftell_null_probe both expect a full 32-bit zero
  * (both DX:AX halves cleared; the probe dirties DX via _qbe_huge_add first).
@@ -443,6 +483,7 @@ long ftell(FILE *fp)
 	(void)fp;
 	return 0;
 }
+#endif
 
 
 int system(const char *cmd)
@@ -468,12 +509,14 @@ size_t strcspn(const char *s, const char *reject)
 	return n;
 }
 
+#ifndef CK_LIBC
 int chmod(const char *path, int mode)
 {
 	(void)path;
 	(void)mode;
 	return 0;		/* libstub _chmod: mov ax,0 / ret */
 }
+#endif
 
 /* remove: the EXE libstub (libstub_to_exe.py) overrides libstub.asm's .COM
  * `mov ax,0` stub with a REAL unlink (returns -1 on a missing file), so match
@@ -501,11 +544,13 @@ void delay(int ms)
 	(void)ms;
 }
 
+#ifndef CK_LIBC
 int sleep(int secs)
 {
 	(void)secs;
 	return 0;
 }
+#endif
 
 /* bdos(func, dx, al) — Microsoft/Turbo C INT 21h helper: AH=func, AL=al,
  * DX=dx, INT 21h, return AX.  §7w added it for the libstub-free default
@@ -515,7 +560,6 @@ int sleep(int secs)
  * its &r far pointer is read ES:BX (dos_syscall_far_data.asm); bdos itself is
  * NOT in minic's far_stdlib[] so its name stays plain _bdos in all models.
  * Matches libstub's _bdos observably (AH/AL/DX set, BX = the al-arg word). */
-#include <dos.h>
 
 int bdos(int func, int dx, int al)
 {
@@ -537,6 +581,54 @@ int bdos(int func, int dx, int al)
 
 #include <signal.h>
 
+/* What putenv has set, newest first.  It hides DOS's environment, which has
+ * no room to grow.  An entry without '=' is a name that was removed. */
+struct envvar {
+	struct envvar *next;
+	char s[2];
+};
+static struct envvar *env_set;
+
+/* If string e, up to its '=' or end, is name (case ignored): what follows. */
+static char *env_match(char *e, const char *name)
+{
+	while (*name && *name != '=' && toupper(*name) == toupper(*e)) {
+		name++;
+		e++;
+	}
+	if ((*name == 0 || *name == '=') && (*e == 0 || *e == '='))
+		return e;
+	return NULL;
+}
+
+/* As in Watcom's library: "NAME=value" sets, "NAME=" and "NAME" remove, and
+ * the string is copied. */
+int putenv(const char *str)
+{
+	struct envvar *v, **pp;
+	const char *eq = strchr(str, '=');
+
+	if (*str == 0 || eq == str)
+		return -1;
+	v = (struct envvar *)malloc(sizeof(*v) + strlen(str));
+	if (!v)
+		return -1;
+	strcpy(v->s, str);
+	if (eq && eq[1] == 0)
+		v->s[eq - str] = 0;
+	for (pp = &env_set; *pp; pp = &(*pp)->next)
+		if (env_match((*pp)->s, str)) {
+			struct envvar *old = *pp;
+
+			*pp = old->next;
+			free(old);
+			break;
+		}
+	v->next = env_set;
+	env_set = v;
+	return 0;
+}
+
 /* The DOS environment is a run of NAME=value strings, ended by an empty one,
  * in the segment at PSP:2Ch.  As in Watcom's library, case is ignored in the
  * name.  With near data the value is copied, so the next call overwrites it. */
@@ -547,16 +639,25 @@ char *getenv(const char *name)
 	union REGS r;
 	char __far *e;
 	const char *n;
+	struct envvar *v;
+	char *set;
 	unsigned seg;
 #ifndef FAR_DATA
 	static char value[DOSENV_MAX];
 	int i;
 #endif
 
+	if (*name == 0)
+		return NULL;
+	for (v = env_set; v; v = v->next) {
+		set = env_match(v->s, name);
+		if (set)
+			return *set ? set + 1 : NULL;
+	}
 	r.h.ah = 0x62;			/* PSP segment in BX */
 	int86(0x21, &r, &r);
 	seg = *(unsigned __far *)MK_FP(r.x.bx, 0x2C);
-	if (seg == 0 || *name == 0)
+	if (seg == 0)
 		return NULL;
 	e = (char __far *)MK_FP(seg, 0);
 	while (*e) {
@@ -601,7 +702,7 @@ int raise(int sig)
 		return 0;
 	if (f == 0 || f == SIG_DFL) {
 		if (sig == SIGABRT)
-			_exit(3);
+			dos_exit(3);
 		return 0;
 	}
 	signal(sig, SIG_DFL);

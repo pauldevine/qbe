@@ -1,15 +1,21 @@
 # Next session — RECOMMENDED ORDER (set 2026-12-31 after §9h)
 
-Steps 1–3 are DONE (§9i, below).  Step 4 is under way:
-**resume at 4b** (item 4b in the C-Kermit section).  The C-Kermit campaign
-that follows this section is still valid: items 0–3 are done and item 4 (libc
-fill) is step 4 here.  References to "the review" are to `COMPILER_REVIEW.md`
+Steps 1–4 are DONE (§9i, §9j, below).  **Resume at item 5** of the C-Kermit
+section, the Victor- and Watcom-specific parts, then item 6 (link and run).
+Step 5 below waits for those, because a program that runs is a better check
+on a type-system rewrite than one that only compiles.  References to "the review" are to `COMPILER_REVIEW.md`
 (untracked, reviewed at `14bd5f3`).
 
-### Step 4 — C-Kermit item 4 (libc fill)
-See below.  It comes after step 3 because its new code depends on these
-types, and before step 5 because a program that runs is a better check on a
-type-system rewrite than one that only compiles.
+### First — two wrong results in minic (found by the corpus, not yet fixed)
+Both are silent, and older than §9j.  Fix them before C-Kermit runs: its code
+tests the value of `CHAR` assignments.
+- **The value of an assignment is not converted to the left side's type**
+  (C11 6.5.16).  With `unsigned char c`, `++c`, `c = 300` and `c += 200` store
+  the right byte but yield the unconverted number, so `while (++c)` never
+  ends (gcc.dg `pr98117`).  The same goes for assigning to a bit-field.  This will
+  move MicroPython's bytes.
+- **A plain `int` bit-field reads as unsigned.**  C leaves that to the
+  compiler; GCC reads it as signed (`pr88621`).  Check `signed int b:4` too.
 
 ### Step 5 — replace the packed type encoding
 - Types are packed into one integer.  The comments at `minic.y:75` list the
@@ -26,12 +32,12 @@ A 64-bit `long long`, a real `double`, a unified `qcc` driver, splitting
 `emit.c`, and `const` diagnostics are all valid points in the review, but no
 current program needs them.  Take one up when a consumer does.
 
-**Figures:** test-dos 597, MicroPython compact body 422,544, grammar conflicts
+**Figures:** test-dos 607, MicroPython compact body 423,440, grammar conflicts
 115 s/r.  Those in the C-Kermit section below are from September.
 
 ---
 
-# C-KERMIT LINK CAMPAIGN (set 2026-09-18 after §9f; paused after item 3, resumes at item 4)
+# C-KERMIT LINK CAMPAIGN (set 2026-09-18 after §9f; items 0–4 done, resumes at item 5)
 
 **Goal:** build C-Kermit (`~/projects/ckermit`, the Victor 9000 port, 24
 modules) with THIS toolchain, link it, and run it — DOSBox first, then MAME
@@ -210,7 +216,7 @@ make check / MP byte-compare / emit audit needed; test-dos untouched.
   0xFFFF — correct, 422 warnings in C-Kermit, same under Watcom headers).
   Cosmetic; a fix is an emit.c change (audit).
 
-### Item 4 — libc fill (84 undefined → 0)
+### Item 4 — libc fill — DONE (2026-12-31)
 From `build/ckermit-triage/undefined.txt` (84 symbols, Watcom headers).
 Already provided by the libstub-free runtime: printf family + far bridges,
 str/mem, malloc/free, fopen/fread/fputs/fseek/fgetc, open/read/write/close,
@@ -222,15 +228,11 @@ unlink/rename/stat, isatty, setjmp, _qbe_div32*, tolower/toupper.
   and a handler may `longjmp` out.  `minic/include/signal.h` now has Watcom's
   numbers, so one `signal` serves both header sets.  `getenv` ignores case; in
   near-data models the next call overwrites the value.  Setting a variable
-  (`putenv`) is part of 4b and needs a list that `getenv` looks at first.
-- **4b. Missing:** directory (`opendir`/`readdir`/`closedir` over INT 21h
-  4Eh/4Fh, `getcwd`, `chdir`, `mkdir`, `rmdir`); time (`time`, `localtime`,
-  `gmtime`, `ctime`, `asctime`, `tzset`, `utime` over INT 21h 2Ah/2Ch/57h);
-  misc (`umask`, `dup2`, `perror`, `putenv`, `setbuf`, `fdopen`, `memchr`,
-  `atexit`, `_exit`); `execl`/`execvp` may stub.
-- Each new function gets a probe (DOS-hosted, golden) before C-Kermit relies
-  on it.  Far-data: remember the far_stdlib bridge names (`_far_X`) for any
-  function minic mangles.
+  (`putenv`) came with 4b: a list that `getenv` looks at first.
+- **4b. Everything else — DONE (2026-12-31)**, see §9j.  A trial link of all 24
+  modules leaves 11 symbols, all of item 5: `__disable __enable
+  __dos_getfileattr __dos_gettime __dos_getvect __dos_setvect __fmode
+  __LpCmdLine _intdosx _v9k_isr_rxmask _v9k_ser_isr_asm`.
 
 ### Item 5 — the Victor-specific, Watcom-specific parts
 - **5a. `ckvisr.asm`** (the µPD7201 receive ISR, §16t in ckermit's
@@ -249,14 +251,22 @@ unlink/rename/stat, isatty, setjmp, _qbe_div32*, tolower/toupper.
   before main() via Watcom's XI init table (`__based(__segname("XI"))`,
   rewrite W5 strips it).  Without it binary transfers corrupt (ckermit
   PORTING.md §16h).  Needs a crt0 init hook or an explicit call, and our
-  runtime's equivalent of text/binary mode (dos_vfs is raw — check whether
-  `_fmode` even matters on our path).
+  runtime's equivalent of text/binary mode.  dos_vfs is raw, so files are
+  always binary.  The console is the open part: Watcom's handles 0–2 are in
+  text mode, and turn `\n` into CR LF even in a plain `write()`.  Ours do
+  not, so C-Kermit's output would step across the screen.
 - **5d. Watcom runtime APIs** used by ckvictor.c: `_dos_getvect`/
   `_dos_setvect` (a `__MINIC__` fill exists from §8z in newlibc
   `v9k_hardware.h`), `_dos_gettime`, `_dos_getfileattr`, `_LpCmdLine`,
   `_fmode`, the `seg :> off` base operator (rewrite W4; `MK_FP`).
 
 ### Item 6 — link and run
+- `tools/build-ckermit.sh` has to compile ckcmai with
+  `-Dmain=newlibc_test_main`, and link what `build-example.sh --ckermit
+  --near-globals` links.
+- The malloc heap is 8 KB inside DGROUP (`heap.asm`).  C-Kermit needs far
+  more: a far heap, or blocks from DOS.
+- Console output is one INT 21h per character.
 - Link with omf_link (large, `-G`, libstub-free runtime).  Budget: with -G,
   code ≈ 427 KB + far data ≈ 64 KB + DGROUP ≈ 14 KB + libc.  Victor MS-DOS
   3.1 gives 824,784 B at 896 KB — fits; DOSBox's ~600 KB free may be tight.
@@ -270,19 +280,65 @@ unlink/rename/stat, isatty, setjmp, _qbe_div32*, tolower/toupper.
   materialization before branches, linear `switch` chains — §9f measured
   2.7× Watcom `-os` with -G.
 
-### Current state (end of item 3)
-- Items 0–3 done; test-dos 462/462; MP compact body 689,760; grammar
-  conflicts 115 s/r, 0 r/r.
+### Current state
+- Items 0–4 done.
 - `tools/build-ckermit.sh` = the 24/24 compile (large, -G, our headers) into
   `build/ckermit/large/`; `tools/ckermit/undefined-ours.txt` (97 symbols) and
-  `minic/dos/ckermit/include/README.md` (ABI table) are the inputs to item 4.
-- **Next: item 4** (libc fill).  Build its TUs against
+  `minic/dos/ckermit/include/README.md` (ABI table) were the inputs to item 4.
+- **Next: item 5.**  Build new TUs against
   `minic/dos/ckermit/include`, not shiminc; re-run `hdrcheck.sh` whenever a
   header there changes.
 
 ---
 
 # Next session (the §9d handoff completed the file-scope function-pointer grammar family and left only consumer-driven options; the user (AskUserQuestion) chose **HUNT A COMPILER TRACK**.  §9e [2026-06-19, this session] **CLOSED the MULTI-DECLARATOR bitfield list — `unsigned a:3, b:5, c:4;` (the common hardware-register form) plus the mixed `unsigned a:3, b;` / `unsigned a, b:5;` and arbitrary interleavings — all of which were hard parse errors; AND fixed a latent pre-existing bug in the same `sm_more_names` code path that silently dropped middle members from any struct declaration with 4+ comma-separated members.  The fix is a frontend `minic.y` change → no emit audit; test-dos 417 → 422; conflicts UNCHANGED at the §9a/§9b/§9d baseline 117 s/r, 0 r/r; MP compact body 689,760 BYTE-IDENTICAL → no Victor run; `make check` green.**  EMPIRICAL SCOPING FIRST (house rule): batch-probed ~30 C11/GNU constructs through `minic -m small < x.c` to find a REAL gap rather than assume one.  Genuine gaps surfaced — multi-declarator bitfields; block-scope/static-local/`__far`/array function-pointer VARIABLES (`int (*p)(int)` block-scope works, but `static int (*p)(int);`, `int __far (*p)(int);`, `int (*tab[3])(int);` all parse-error); pointer-to-array (`int (*p)[3];`); array-of-fn-ptr file-scope + typedef; unnamed fn-ptr parameter (`int f(int (*)(int))`); compound-literal-array (`(int[]){1,2,3}`); nested designated initializer (`{[0].x=1}`).  Picked **multi-declarator bitfields**: bounded, codegen already works (a single bitfield packs correctly with `and`/`shl`/`or` mask-shift), directly relevant to Victor 9000 hardware-register structs, and no consumer needed.  **THE GAP:** `smembers` had only a single-bitfield production (`type IDENT ':' expr ';'`) and a plain multi-NAME production (`type IDENT ',' sm_more_names ';'`, for `struct L *prev, *next;`) — there was no C11 struct-declarator-list (6.7.2.1) in which each comma-separated item can independently carry a `: width`.  **THE FIX (frontend `minic.y`, additive):** (1) a `sm_more_names` list node now carries an optional bitfield width-expr in `n->l` (NIL = a plain member); added a start item `IDENT ':' expr` and a chain item `sm_more_names ',' IDENT ':' expr`.  (2) a NEW production `smembers type IDENT ':' expr ',' sm_more_names ';'` handles a list whose FIRST declarator is a bitfield.  (3) the existing plain multi-name action was generalized to emit a bitfield (`structaddbitfield`) when a node's `n->l` is set, else `structaddmember` — so the plain-only path is byte-identical (every node keeps `n->l == NIL`, exactly the prior behavior) and an all-bitfield list emits SSA byte-identical to the equivalent separate-declaration form (verified by `diff`).  Lookahead distinguishes the single-bitfield rule (`;` after `expr`) from the new multi (`,` after `expr`), so it is conflict-free.  **THE LATENT BUG (found + fixed in the SAME code):** `sm_more_names` chained new items with `$1->r = n` — writing the HEAD node's link, not the tail's — so a list of 3+ TRAILING declarators (4+ comma-separated members total in one declaration) silently DROPPED its middle members: `struct L { int a, b, c, d; }` registered only 3 members (`alloc 6`, should be 8).  Latent because real `T a, b;` / `struct L *prev, *next;` lists rarely exceed ONE trailing name (the overwrite only bites the 2nd-and-later append); the new multi-declarator bitfield probe's 3-item tail (`n, o:4, r`) was the first construct to hit it.  Fixed all three `sm_more_names ','` chain productions to APPEND at the tail (`Node *tl = $1; while (tl->r) tl = tl->r; tl->r = n;`).  The MP body byte-compare being IDENTICAL proves MP contains no 4+-comma struct member lists (so the correctness fix changes no existing gated output).  **GATED bug-loud** by `minic/dos/examples/bitfield_multidecl_probe.c` (small+medium+compact+large+huge): on the pre-fix compiler the first multi-declarator bitfield is `error:46: parse error` so the program does not build (confirmed by `git stash`-ing the §9e `minic.y` change and recompiling); the probe covers form A all-bitfield / B bitfield+plain / C plain+bitfield / D mixed (bitfield,plain,bitfield,plain), field-independence (assigning `a = 13` to a 3-bit field wraps to `5` AND leaves `b`/`c` untouched — proving the per-field read-modify-write masking), and the four struct `sizeof`s (A=2 B=4 C=4 D=8).  All values are field contents and sizes (not addresses), so the golden is model-independent and byte-identical across all five models (golden ends `bitfield_multidecl_probe done`, no §8y trailing-blank trap).  **VALIDATION:** `make check` green; full gate **422/422 ok** (417 → 422, the 5 new probe entries, no regressions); MP compact body **689,760 BYTE-IDENTICAL** (the chaining fix + bitfield productions never alter MP's codegen → no Victor run); frontend-only (`minic.y`) → no emit audit.  **git scope:** qbe master (`minic.y` = the `smembers` bitfield-list productions + the generalized actions + the `sm_more_names` tail-append chaining fix; new `minic/dos/examples/bitfield_multidecl_probe.c` + `minic/dos/tests/bitfield_multidecl_probe.golden.txt`; 5 `tools/test-dos.sh` entries — NO compiler-backend/qbe/emit/build-script change, NO newlibc-tree change).  **NOTE on conflict figures:** they come from the SYSTEM yacc (`/usr/bin/yacc` = bison): `yacc -v minic/minic.y`, then sum the per-state `N shift/reduce` lines in `y.output` → 117 s/r, 0 r/r.  The vendored `minic/yacc` can no longer parse the current `minic.y` (the §9c finding, [[minic miniyacc and lexer quirks]]).  Rebuild minic staleness-safe: `rm -f minic/minic && touch minic/minic.y && make minic/minic`.  **⇒ Next session — still consumer-driven (pick with the user):** (1) hunt another bounded no-consumer compiler track — the scoping sweep above is a ready menu (block-scope/static-local/`__far`/array fn-ptr VARIABLES; ptr-to-array; unnamed fn-ptr param; compound-literal-array; nested designated init); (2) merge newlibc **PR #24** is ALREADY DONE (`victor9K_newlibc` `46eb8a7`, confirmed §9c/§9e); (3) deepen the capstone (cooked `/dev/console`; a far-code `interrupts.c` model); (4) Victor-native INT 1Ah/16h-free timer/keyboard DOS probes if wanted (the §8l/§8n bare-metal pattern already covers that ground).  NO QBE/minic codegen bug open; NO carried compiler track remains.)
+
+## §9j session notes (2026-12-31) — C-Kermit's libc fill, and four bugs it found
+
+**The fill.**  `minic/dos/ckermit/libc/` (five files, compiled against
+C-Kermit's own headers) has the directory calls, time and time zones, `stat`,
+`chmod`, `utime`, `umask`, `dup2`, the stdio calls on files (`fseek`, `ftell`,
+`feof`, `ferror`, `setbuf`), `perror`, `sleep`, and stubs for `execl` and
+`execvp`.  The shared `dos_libc.c` gained `atexit`, `putenv`, `memchr` and
+`isalnum`; `dos_shim.c` gained `fdopen`.  `CK_LIBC` leaves out of the shared files
+what the fill, or C-Kermit itself, defines.
+- `exit` now runs the `atexit` functions and passes the program's status to
+  DOS.  `dos_vfs.c` gives real error numbers.
+- With `TZ` unset there is no offset.  C-Kermit's `zstrdt` never adds
+  `timezone`, so this is also what keeps the dates of received files right.
+- `tools/build-example.sh --ckermit` builds a program this way.  Gate:
+  `ck_libc_probe`, five models.  DOSBox accepts a file's attributes and date
+  and does not keep them, so the probe skips those there and
+  `tools/test-victor.sh` checks them.
+
+**Runtime bugs.**
+- `dos_vfs.c` passed DOS only the offset of a name or buffer.  Under `-G` a
+  string literal is outside DGROUP, so `fopen("X", "r")` opened something else.
+- `--split-stack` compiled the program with `qbe -s` but not the runtime
+  linked with it (`build-example.sh` and `build-micropython.sh`).
+
+**Compiler bugs (minic, all silent; gate `static_local_init_probe`, five
+models).**
+- A string literal was typed `int *`: `"abc"[i]` and `"abc" + i` stepped by
+  two, and `sizeof("abcd")` was 2.  MicroPython's `sys.version` had length 3.
+- A static local whose initializer was not a bare literal (`(char *)0`, `-1L`,
+  `arr + 1`) became an auto variable, set anew by every call.  Five in
+  C-Kermit.
+- `arr + 1` in any static initializer added one byte, not one element.
+- `&x` of another static local named a symbol that does not exist.
+
+Left alone: a static local struct initialized from a compound literal still
+becomes an auto variable; `static int (*p)() = 0;` in a function and
+`sizeof x` without parentheses do not parse.
+
+**gcc.dg corpus** (small): no regressions.  `tools/gccdg/run.sh` used to blame a
+hang on the program after the one that hung; now it does not, and four
+`NOVERDICT` lines in the baseline are `HANG`.  Two of them (`pr89679`, `sms_1`)
+need a 32-bit `int`; the other two are the bugs at the top of this file.
+
+**Checks.**  test-dos 607; `make check`; grammar conflicts 115; Victor gate 7/7;
+MicroPython body 422,544 → 423,440 and its smoke test on the Victor is the same
+as host python3 (big integers and `[::-1]` are not in this build).
 
 ## §9i session notes (2026-12-31) — harnesses, conversions, pointer-sized types
 
