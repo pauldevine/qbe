@@ -14,8 +14,9 @@ large)   CK_MODELDEFS=(-D__LARGE__ -DM_I86LM -D_M_I86LM) ;;
 huge)    CK_MODELDEFS=(-D__HUGE__ -DM_I86HM -D_M_I86HM) ;;
 *)       CK_MODELDEFS=() ;;
 esac
+. "$Q/tools/model-defs.sh"
 CPPFLAGS=(-E -undef -nostdinc -isysroot/var/empty -Wno-builtin-macro-redefined
 	-D__STDC__=1 -D__STDC_VERSION__=199409L
 	-DM_I86 -D_M_I86 -D_M_IX86=0 -D__I86__ -D__DOS__ -D_DOS -DMSDOS "${CK_MODELDEFS[@]}"
-	-D__MINIC__
+	-D__MINIC__ $MODEL_DEFS
 	"-I$CK/victorow" "-I$CK/victor" "-I$Q/minic/dos/ckermit/include" "-I$CK")

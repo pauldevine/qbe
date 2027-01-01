@@ -384,13 +384,32 @@ void exit(int status)
 		;
 }
 
-/* ---- stubs matching libstub EXACTLY (see strategy note above) ---- */
+/* ---- numbers.  libstub's atoi always returns 0; this one is real, as are
+ * getenv and signal below, so stdlib_probe gates them and not the libstub
+ * comparison in dos_libc_probe. ---- */
+
+long atol(const char *s)
+{
+	unsigned long n = 0;
+	int neg;
+
+	while (isspace(*s))
+		s++;
+	neg = *s == '-';
+	if (*s == '-' || *s == '+')
+		s++;
+	while (isdigit(*s))
+		n = n * 10 + (*s++ - '0');
+	return neg ? -n : n;
+}
 
 int atoi(const char *s)
 {
-	(void)s;
-	return 0;		/* libstub _atoi: mov ax,0 / ret */
+	return (int)atol(s);
 }
+
+/* ---- FILE functions and stubs that match libstub ---- */
+
 
 /* getc: the EXE libstub (libstub_to_exe.py) overrides libstub.asm's .COM-path
  * `mov ax,-1` stub with a REAL buffered read, so the .EXE anchor — and stevie's
@@ -425,11 +444,6 @@ long ftell(FILE *fp)
 	return 0;
 }
 
-char *getenv(const char *name)
-{
-	(void)name;
-	return NULL;		/* libstub _getenv: xor ax,ax / xor dx,dx */
-}
 
 int system(const char *cmd)
 {
@@ -437,14 +451,6 @@ int system(const char *cmd)
 	return 0;		/* libstub _system: mov ax,0 / ret */
 }
 
-/* signal(int signum, void (*handler)(int)) returns the previous handler;
- * libstub returns NULL.  The in-tree <signal.h> declares `int signal()`. */
-int signal(int signum, int handler)
-{
-	(void)signum;
-	(void)handler;
-	return 0;		/* libstub _signal: xor ax,ax / xor dx,dx */
-}
 
 /* ---- stevie-only surface (referenced by the editor, not the gate probe's
  * core, beyond strcspn).  Real strcspn; the rest match libstub's stubs. ---- */
@@ -525,4 +531,136 @@ int bdos(int func, int dx, int al)
 	r.x.dx = (unsigned short)dx;
 	int86(0x21, &r, &r);
 	return r.x.ax;
+}
+
+/* ---- environment and signals ---- */
+
+#include <signal.h>
+
+/* The DOS environment is a run of NAME=value strings, ended by an empty one,
+ * in the segment at PSP:2Ch.  As in Watcom's library, case is ignored in the
+ * name.  With near data the value is copied, so the next call overwrites it. */
+#define DOSENV_MAX 128
+
+char *getenv(const char *name)
+{
+	union REGS r;
+	char __far *e;
+	const char *n;
+	unsigned seg;
+#ifndef FAR_DATA
+	static char value[DOSENV_MAX];
+	int i;
+#endif
+
+	r.h.ah = 0x62;			/* PSP segment in BX */
+	int86(0x21, &r, &r);
+	seg = *(unsigned __far *)MK_FP(r.x.bx, 0x2C);
+	if (seg == 0 || *name == 0)
+		return NULL;
+	e = (char __far *)MK_FP(seg, 0);
+	while (*e) {
+		n = name;
+		while (*n && toupper(*n) == toupper(*e)) {
+			n++;
+			e++;
+		}
+		if (*n == 0 && *e == '=') {
+			e++;
+#ifdef FAR_DATA
+			return (char *)e;
+#else
+			for (i = 0; i < DOSENV_MAX - 1 && e[i]; i++)
+				value[i] = e[i];
+			value[i] = 0;
+			return value;
+#endif
+		}
+		while (*e)
+			e++;
+		e++;
+	}
+	return NULL;
+}
+
+/* signal/raise, with the behaviour of Watcom's DOS library: a handler runs
+ * once and must install itself again, and SIGINT takes over INT 23h (Ctrl-C)
+ * while it is not SIG_DFL.  Nothing else raises a signal by itself. */
+static __sig_func sig_table[NSIG];	/* 0 = never set, as SIG_DFL */
+static unsigned old_int23_off, old_int23_seg;
+static int int23_taken;
+
+int raise(int sig)
+{
+	__sig_func f;
+
+	if (sig < 1 || sig >= NSIG)
+		return -1;
+	f = sig_table[sig];
+	if (f == SIG_IGN)
+		return 0;
+	if (f == 0 || f == SIG_DFL) {
+		if (sig == SIGABRT)
+			_exit(3);
+		return 0;
+	}
+	signal(sig, SIG_DFL);
+	(*f)(sig);
+	return 0;
+}
+
+/* DOS calls INT 23h with interrupts off, and a handler may not come back
+ * (longjmp), so they go on here.  Returning restarts the DOS call. */
+void __far __attribute__((interrupt)) int23_isr(void)
+{
+	__asm__ volatile ("sti");
+	raise(SIGINT);
+}
+
+typedef void (*isr_func)(void);
+
+static void take_int23(int on)
+{
+	volatile unsigned __far *ivt;
+	union REGS r;
+	struct SREGS s;
+	isr_func f;
+	unsigned long a;
+
+	if (on == int23_taken)
+		return;
+	segread(&s);
+	if (on) {
+		ivt = (volatile unsigned __far *)MK_FP(0, 0x23 * 4);
+		old_int23_off = ivt[0];
+		old_int23_seg = ivt[1];
+		f = int23_isr;
+		a = (unsigned long)f;
+		r.x.dx = (unsigned)a;
+		if (sizeof(f) == 4)
+			s.ds = (unsigned)(a >> 16);
+		else
+			s.ds = s.cs;	/* near code: the one code segment */
+	} else {
+		r.x.dx = old_int23_off;
+		s.ds = old_int23_seg;
+	}
+	int23_taken = on;
+	r.x.ax = 0x2523;		/* set vector 23h to DS:DX */
+	int86x(0x21, &r, &r, &s);
+}
+
+__sig_func signal(int sig, __sig_func func)
+{
+	__sig_func old;
+
+	if (sig < 1 || sig >= NSIG)
+		return SIG_ERR;
+	old = sig_table[sig];
+	if (old == 0)
+		old = SIG_DFL;
+	sig_table[sig] = func;
+	if (sig == SIGINT)
+		take_int23(func != SIG_DFL);
+	return old;
 }

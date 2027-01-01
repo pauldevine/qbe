@@ -1,0 +1,12 @@
+sizeof 1111111
+uchar  111111111111111
+wide   1111
+wrap   1111
+byte   1111
+schar  1111111
+bits   111111111
+int>f  1111111111
+long>f 111111
+f>int  111111
+f>long 111111
+conv_probe done

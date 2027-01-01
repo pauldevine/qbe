@@ -40,7 +40,7 @@ if [ "$MODE" != "--mp-only" ]; then
 		case "$base" in
 		softfloat_probe|float_literal_probe|float_fardata_probe|softlibm_probe|\
 		softtrig_probe|double_float_probe|float_arg_coerce_probe|float_cmp_cx_probe|\
-		mathfns_probe|float_narrow_probe|wconst_probe|bool_probe)
+		mathfns_probe|float_narrow_probe|wconst_probe|bool_probe|conv_probe)
 			sf="--softfloat" ;;
 		esac
 		fs=0

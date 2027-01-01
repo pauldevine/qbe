@@ -6,15 +6,15 @@
  * widens dos_libc.c with the str/ctype/stdlib surface a normal minic program
  * (stevie) calls beyond that.  This probe exercises that whole fill, the same
  * way printf_nolibstub_probe gates the printf/heap path: it is built BOTH ways
- * in test-dos.sh — with libstub (libstub.asm's own str/ctype/atoi/getc/getenv/
- * system/signal/exit, the EQUIVALENCE ANCHOR) and libstub-free (dos_libc.c's
+ * in test-dos.sh — with libstub (libstub.asm's own str/ctype/getc/system/
+ * exit, the EQUIVALENCE ANCHOR) and libstub-free (dos_libc.c's
  * fill) — and both diff ONE shared golden.
  *
  * Because the libstub build is the anchor, the probe only prints results the
  * two runtimes MUST agree on: bucketed comparison signs (not raw return
  * magnitudes), boolean ctype as 1/0, the exact chars from toupper/tolower, and
- * the exact stub returns (atoi->0, getc->-1, getenv->NULL, system->0,
- * signal->0) that dos_libc.c matches to libstub byte-for-byte.  Bug-loud: a
+ * the stub return (system->0) that dos_libc.c matches to libstub.  atoi,
+ * getenv and signal are real in dos_libc.c only: see stdlib_probe.c.  Bug-loud: a
  * wrong range, a non-matching stub, or a missing libc symbol (fails the link)
  * all diff the golden.
  *
@@ -27,7 +27,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
-#include <signal.h>
 
 /* Not declared in minic/include — declare K&R (the way stevie does for its
  * own libc externs) so mktemp's char* return assigns cleanly. */
@@ -99,10 +98,7 @@ int main(void)
 	 * getc is NOT probed here: the .EXE libstub gives it a real blocking
 	 * stdin read (the .COM `mov ax,-1` stub is overridden), and dos_libc.c
 	 * matches by delegating to fgetc — covered by the FAT/VFS tests. */
-	printf("atoi %d\n", atoi("123"));
-	printf("getenv %s\n", getenv("PATH") ? "set" : "null");
 	printf("system %d\n", system("echo hi"));
-	printf("signal %d\n", signal(SIGINT, 0));
 
 	/* stevie-surface extras: strcspn is real (count up to first reject
 	 * char); chmod/remove/mktemp match libstub's deterministic stubs.

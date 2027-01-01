@@ -40,12 +40,12 @@ shiminc, and several declarations differ:
 |---|---|---|
 | `struct stat` | Watcom-shaped, `off_t st_size` (long) | `dos_vfs.c` `vfs_stat` writes nothing (the §7s cross-regime fix) |
 | `off_t`, `lseek` | `long` | shiminc `off_t` is `int`; `vfs_lseek` returns the low word |
-| `signal` | returns `void (*)(int)` | `dos_libc.c` `int signal(int, int)` stub |
 | `struct dirent` / `DIR` | Watcom layout, `DIR` = `struct dirent` | newlibc `libgloss/dirent.c`, a different struct |
 | `O_TEXT`, `O_BINARY` | 0x10, 0x20 (free bits in shiminc's scheme) | ignored by `vfs_open` |
 | `_fmode` | `extern int` in stdlib.h | none |
 | time (`struct tm`, `localtime`, ...) | declared | none |
 | `union REGS` | adds Watcom's `.w` view to `.x`/`.h` | same word layout as `dos_syscall*.asm` expects |
 
-`FILE` (`struct __sFILE { int _file; }`), `jmp_buf` (`int[8]`, the
+`signal` and `raise` match `dos_libc.c`, which uses the same numbers and
+Watcom's one-shot handlers.  `FILE` (`struct __sFILE { int _file; }`), `jmp_buf` (`int[8]`, the
 `setjmp_rt.asm` layout) and `errno` match the runtime.

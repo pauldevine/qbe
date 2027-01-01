@@ -28,6 +28,7 @@
 # Exits 77 (skip) if MAME or its roms are missing.
 
 set -eu
+export LC_ALL=C	# a garbled capture is bytes, not UTF-8
 
 BIN="${1:-}"
 RUN_SECS="${2:-${VICTOR_RUN_SECS:-20}}"
@@ -223,8 +224,11 @@ for i = 1, #events do
     end
     events[i].fn()
 end
-if run_seconds > now then
-    emu.wait(run_seconds - now)
+-- Run out the budget, or stop once the program has said it is done.
+while now < run_seconds do
+    emu.wait(1)
+    now = now + 1
+    if read_file('$CAP'):find('__V9END__', 1, true) then break end
 end
 manager.machine:exit()
 EOF
@@ -268,14 +272,14 @@ fi
 	-snapshot_directory "$WORK/home/snap" \
 	-diff_directory "$WORK/home/diff" \
 	-comment_directory "$WORK/home/comments" \
-	-ramsize 896K \
+	-ram 896k \
 	-autoboot_script "$LUA" \
 	-autoboot_delay 0 \
 	"${VIDEO_ARGS[@]}" -sound none -skip_gameinfo \
 	-seconds_to_run "$(( RUN_SECS + 30 ))" \
 	"${RS232_ARGS[@]}" \
 	${DISK_ARGS[@]+"${DISK_ARGS[@]}"} \
-	>/dev/null 2>&1 &
+	>"$WORK/mame.log" 2>&1 &
 MAME_PID=$!
 
 WALL_SECS="${VICTOR_WALL_SECS:-$(( RUN_SECS * 4 + 120 ))}"
@@ -288,6 +292,7 @@ MAME_PID=""
 
 if [ ! -s "$CAP" ]; then
 	echo "run-victor-baremetal: serial capture is empty (load failed or no output)" >&2
+	tail -5 "$WORK/mame.log" >&2
 	exit 1
 fi
 

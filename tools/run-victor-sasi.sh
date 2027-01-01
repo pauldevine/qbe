@@ -30,6 +30,7 @@
 # Exits 77 (skip) if MAME, its roms, the disk, or vtg_image_util is missing.
 
 set -eu
+export LC_ALL=C	# a garbled capture is bytes, not UTF-8
 
 EXE="${1:-}"
 RUN_SECS="${2:-${VICTOR_RUN_SECS:-220}}"
@@ -119,6 +120,18 @@ if [ -n "${VICTOR_SRC:-}" ]; then
 		|| { echo "run-victor-sasi: failed to inject $VICTOR_SRC as PROG.PY" >&2; exit 1; }
 fi
 
+# RUN_SECS is a limit: stop once AUTOEXEC.BAT has echoed the end sentinel.
+cat > "$WORK/stop.lua" <<EOF
+while true do
+    emu.wait(1)
+    local f = io.open('$CAP', 'rb')
+    local done = f and f:read('*all'):find('__V9END__', 1, true)
+    if f then f:close() end
+    if done then break end
+end
+manager.machine:exit()
+EOF
+
 # --- Run MAME headless (SASI hard disk, NO floppy) ----------------------
 # Launch in the BACKGROUND so we keep its pid; -seconds_to_run is MAME's own
 # (emulated-time) exit bound, and the wall-clock watchdog below is the backstop
@@ -133,12 +146,13 @@ SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-dummy}" "$MAME_BIN" victor9k \
 	-snapshot_directory "$WORK/home/snap" \
 	-diff_directory "$WORK/home/diff" \
 	-comment_directory "$WORK/home/comments" \
-	-ramsize 896K \
+	-ram 896k \
 	-scsi:0 harddisk -hard1 "$RUN_IMG" \
 	-video none -sound none -nothrottle -skip_gameinfo \
 	-seconds_to_run "$RUN_SECS" \
+	-autoboot_delay 0 -autoboot_script "$WORK/stop.lua" \
 	-rs232a null_modem -bitbanger "$CAP" \
-	>/dev/null 2>&1 &
+	>"$WORK/mame.log" 2>&1 &
 MAME_PID=$!
 
 # Wall-clock watchdog: MAME ignores SIGTERM, so force-kill (-9) it if it outlives
@@ -156,6 +170,7 @@ MAME_PID=""
 
 if [ ! -s "$CAP" ]; then
 	echo "run-victor-sasi: serial capture is empty (boot failed or no output)" >&2
+	tail -5 "$WORK/mame.log" >&2
 	exit 1
 fi
 

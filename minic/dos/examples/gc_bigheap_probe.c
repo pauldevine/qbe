@@ -52,10 +52,6 @@
  *   BUGGY -> b>=2048 lines show the wrong/zero `direct` byte + "FAIL".
  */
 
-/* build-example.sh does NOT pass -DFAR_DATA (only build-micropython.sh does),
- * so self-define it to get the 32-bit uintptr_t a far pointer needs — matching
- * how MicroPython is actually compiled.  (A harness gap worth fixing; see §4h.) */
-#define FAR_DATA 1
 #define DOS_FAR_DATA 1
 
 #include <stdio.h>

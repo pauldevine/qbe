@@ -69,17 +69,18 @@ MP_LIBC_DEFS=""
 # Far-data models route each module's statics to its own far segment so
 # total static data can exceed the single 64KB DGROUP.  DOS_FAR_DATA tells
 # the port's inline-asm console HAL (mphalport.c) to read its args under the
-# 4-byte-far-pointer ABI.  FAR_DATA tells minic/include/stdint.h to make
+# 4-byte-far-pointer ABI.  FAR_DATA (model-defs.sh) tells minic/include/stdint.h to make
 # intptr_t/uintptr_t (hence mp_int_t/mp_uint_t/mp_obj_t-tagging) 32-bit so a
 # far pointer survives a uintptr_t round-trip — without it gc_setup_area's
 # pointer math truncates the segment and gc_alloc's scan loop spins forever.
 FARSTATIC_FLAG=""
 FARDATA_DEF=""
 case "$MODEL" in
-	compact|large|huge) FARSTATIC_FLAG="--far-static-data"; FARDATA_DEF="-DDOS_FAR_DATA=1 -DFAR_DATA=1" ;;
+	compact|large|huge) FARSTATIC_FLAG="--far-static-data"; FARDATA_DEF="-DDOS_FAR_DATA=1" ;;
 esac
 
 QBE_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+. "$QBE_DIR/tools/model-defs.sh"
 MP="$HOME/projects/micropython"
 DOSPORT="$MP/ports/dos8086"
 # genhdr/ (qstrdefs.generated.h, moduledefs.h, root_pointers.h, mpversion.h,
@@ -177,8 +178,9 @@ ALL_SRCS=("${CORE_SRCS[@]}" "${PORT_SRCS[@]}" "${SOFTFLOAT_SRC[@]}")
 
 # cpp flags for every MP TU (and for genhdr generation).  The unquoted
 # $FARDATA_DEF/$MP_LIBC_DEFS/$MP_EXTRA_CPPFLAGS word-split on purpose.
-MP_CPPFLAGS=(-nostdinc -DDOS -D__TURBOC__ $FARDATA_DEF $MP_LIBC_DEFS
+MP_CPPFLAGS=(-nostdinc -DDOS -D__TURBOC__ $MODEL_DEFS $FARDATA_DEF $MP_LIBC_DEFS
 	"-DMP_GC_HEAP2_SIZE=$MP_HEAP2_SIZE"
+	-DMICROPY_BYTES_PER_GC_BLOCK=16L
 	$MP_EXTRA_CPPFLAGS
 	"-I$DOSPORT" "-I$STUB" "-I$INC_DIR" "-I$MP" "-I$GENHDR")
 
@@ -192,6 +194,13 @@ fi
 echo "=== Compiling ${#ALL_SRCS[@]} TUs (${#CORE_SRCS[@]} core + ${#PORT_SRCS[@]} port + ${#SOFTFLOAT_SRC[@]} softfloat) [model=$MODEL${FARSTATIC_FLAG:+, far-static-data}] ==="
 
 pass_objs=()
+# MicroPython takes size_t to be as wide as mp_int_t; here it is 16 bits and
+# mp_int_t 32.  Two of its constants, made of sizeofs, are then negated or
+# complemented at 16 bits and widened: -MP_OBJ_ITER_BUF_NSLOTS is 65532, and
+# ~(MICROPY_BYTES_PER_GC_BLOCK - 1) clears a far pointer's segment.  The second
+# has an override (MP_CPPFLAGS); the first gets a cast to int where it expands.
+ITER_SLOTS='((sizeof(mp_obj_iter_buf_t) + sizeof(mp_obj_t) - 1) / sizeof(mp_obj_t))'
+
 fail=()
 for f in "${ALL_SRCS[@]}"; do
 	base=$(basename "$f" .c)
@@ -207,7 +216,11 @@ for f in "${ALL_SRCS[@]}"; do
 			"$f" 2>"$err" > "$OUT_DIR/$base.raw.c"; then
 		fail+=("$base (cpp)"); [ $KEEP_GOING -eq 0 ] && { echo "FAIL cpp: $base"; cat "$err"; exit 1; }; continue
 	fi
-	tr -d '\r\032' < "$OUT_DIR/$base.raw.c" | sed "$NORMALIZE" > "$pp"
+	tr -d '\r\032' < "$OUT_DIR/$base.raw.c" | sed "$NORMALIZE" \
+		| sed "s:$ITER_SLOTS:((int)&):g" > "$pp"
+	if [ "$base" = "emitbc" ] && ! grep -qF -- "-((int)$ITER_SLOTS)" "$pp"; then
+		echo "FAIL: emitbc.c's -MP_OBJ_ITER_BUF_NSLOTS is not as expected"; exit 1
+	fi
 	if [ "$base" = "main" ] && [ "$MP_STACK_LIMIT" != "8192" ]; then
 		sed "s/mp_stack_set_limit(8192);/mp_stack_set_limit($MP_STACK_LIMIT);/" "$pp" > "$pp.tmp"
 		mv "$pp.tmp" "$pp"
@@ -288,7 +301,7 @@ if [ "$NO_LIBSTUB" = 1 ]; then
 	NL_HALT2DOS='s/__asm__[[:space:]]*volatile[[:space:]]*([[:space:]]*"hlt"[[:space:]]*)/{ __asm__ volatile ("mov ax, 0x4c00"); __asm__ volatile ("int 0x21"); }/g'
 	compile_newlibc_unit() {
 		local unit_src="$1" unit_base="$2"
-		clang -E -P -nostdinc -DDOS -D__ia16__ -DNO_LIBSTUB \
+		clang -E -P -nostdinc -DDOS -D__ia16__ $MODEL_DEFS -DNO_LIBSTUB \
 			"-I$SHIM" "-I$INC_DIR" \
 			"-I$NL/include" "-I$NL/drivers" "-I$NL/libgloss" "-I$NL/vfs" \
 			"$unit_src" 2>>"$OUT_DIR/nl.err" \

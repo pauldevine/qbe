@@ -97,6 +97,7 @@ if [ "$NO_LIBSTUB" = 1 ]; then
 fi
 
 QBE_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+. "$QBE_DIR/tools/model-defs.sh"
 SRC_DIR="$QBE_DIR/stevie-orig"
 OUT_DIR="$QBE_DIR/build/stevie-orig"
 MINIC="$QBE_DIR/minic/minic"
@@ -193,7 +194,7 @@ for src in "${SOURCES[@]}"; do
 	# DOS-style 0x1a (Ctrl-Z, SUB) end-of-file marker.  cpp passes
 	# both through; minic's lexer treats 0x1a as a stray byte and
 	# silently bails.  Strip both before handing off.
-	if ! cpp -P -nostdinc -isysroot/var/empty -DDOS -D__TURBOC__ $STEVIE_DEFS \
+	if ! cpp -P -nostdinc -isysroot/var/empty -DDOS -D__TURBOC__ $MODEL_DEFS $STEVIE_DEFS \
 			${EXTRA_CPPFLAGS[@]+"${EXTRA_CPPFLAGS[@]}"} \
 			"-I$INC_DIR" "-I$SRC_DIR" \
 			"$SRC_DIR/$src" 2>"$err" \
@@ -390,7 +391,7 @@ if [ $EXE -eq 1 ]; then
 		NL_HALT2DOS='s/__asm__[[:space:]]*volatile[[:space:]]*([[:space:]]*"hlt"[[:space:]]*)/{ __asm__ volatile ("mov ax, 0x4c00"); __asm__ volatile ("int 0x21"); }/g'
 		compile_newlibc_unit() {
 			local unit_src="$1" unit_base="$2"
-			clang -E -P -nostdinc -DDOS -D__ia16__ -DNO_LIBSTUB \
+			clang -E -P -nostdinc -DDOS -D__ia16__ $MODEL_DEFS -DNO_LIBSTUB \
 				"-I$SHIM" "-I$INC_DIR" \
 				"-I$NL/include" "-I$NL/drivers" "-I$NL/libgloss" "-I$NL/vfs" \
 				"$unit_src" 2>>"$OUT_DIR/link.err" \

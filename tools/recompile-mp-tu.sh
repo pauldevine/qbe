@@ -37,10 +37,15 @@ MP_DOS_TINY_STACK_CHECK=${MP_DOS_TINY_STACK_CHECK:-0}
 MP_DOS_STACKLESS_RECURSION_RAISE=${MP_DOS_STACKLESS_RECURSION_RAISE:-0}
 MP_EXTRA_CPPFLAGS=${MP_EXTRA_CPPFLAGS:-}
 NORMALIZE='s/\bunsigned short int\b/unsigned short/g;s/\bunsigned long int\b/unsigned long/g;s/\bsigned short int\b/short/g;s/\bsigned long int\b/long/g;s/\blong long int\b/long long/g;s/\blong int\b/long/g;s/\bshort int\b/short/g;s/\bsigned char\b/char/g;s/\bsigned long long\b/long long/g;s/\bsigned long\b/long/g;s/\bsigned int\b/int/g'
-clang -E -P -nostdinc -DDOS -D__TURBOC__ -DDOS_FAR_DATA=1 -DFAR_DATA=1 \
+# This and MICROPY_BYTES_PER_GC_BLOCK: see build-micropython.sh.
+ITER_SLOTS='((sizeof(mp_obj_iter_buf_t) + sizeof(mp_obj_t) - 1) / sizeof(mp_obj_t))'
+. tools/model-defs.sh
+clang -E -P -nostdinc -DDOS -D__TURBOC__ $MODEL_DEFS -DDOS_FAR_DATA=1 \
+  -DMICROPY_BYTES_PER_GC_BLOCK=16L \
   $MP_EXTRA_CPPFLAGS \
   "-I$DOSPORT" "-I$STUB" "-I$INC_DIR" "-I$MP" "-I$GENHDR" "$src" 2>"$OUT_DIR/$base.err" > "$OUT_DIR/$base.raw.c"
-tr -d '\r\032' < "$OUT_DIR/$base.raw.c" | sed "$NORMALIZE" > "$OUT_DIR/$base.pp.c"
+tr -d '\r\032' < "$OUT_DIR/$base.raw.c" | sed "$NORMALIZE" \
+  | sed "s:$ITER_SLOTS:((int)&):g" > "$OUT_DIR/$base.pp.c"
 if [ "$base" = "main" ] && [ "$MP_STACK_LIMIT" != "8192" ]; then
   sed "s/mp_stack_set_limit(8192);/mp_stack_set_limit($MP_STACK_LIMIT);/" "$OUT_DIR/$base.pp.c" > "$OUT_DIR/$base.pp.c.tmp"
   mv "$OUT_DIR/$base.pp.c.tmp" "$OUT_DIR/$base.pp.c"

@@ -99,7 +99,11 @@ OUT_DIR="$QBE_DIR/build/newlibc-baremetal/$base"
 # routes /dev/tty + the unprefixed console_* names to the raw channel-A serial
 # path; tools/run-victor-baremetal.sh's V9K_SERIAL_LOOPBACK mode supplies the
 # matching MAME wiring (-rs232a loopback + channel-B capture).
-EXTRA_CFLAGS=()
+#
+# V9K_CONSOLE_BAUD: newlibc's drivers/console.h defaults to 19200, for a real
+# terminal.  bm_console.c and MAME's null_modem run at 9600, so upstream
+# console.c must too, or the capture is garbage from console_init() on.
+EXTRA_CFLAGS=(-DV9K_CONSOLE_BAUD=9600UL)
 case "$base" in
 	serial_loopback_test) EXTRA_CFLAGS+=(-DBM_SERIAL_LOOPBACK) ;;
 esac

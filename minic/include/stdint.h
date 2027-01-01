@@ -6,7 +6,8 @@
  *
  * Pointer-sized types depend on the memory model: near data (medium/small/
  * tiny) has 16-bit data pointers; far data (compact/large/huge) has 32-bit
- * data pointers.  Build scripts pass -DFAR_DATA for the far-data models.
+ * data pointers.  tools/model-defs.sh defines FAR_DATA for the far-data
+ * models, and every build script passes it.  size_t is 16-bit in all models.
  */
 
 #ifndef _STDINT_H
@@ -61,13 +62,13 @@ typedef unsigned int uintptr_t;
 #define INTPTR_MAX  2147483647L
 #define INTPTR_MIN  (-2147483647L-1)
 #define UINTPTR_MAX 4294967295UL
-#define SIZE_MAX    4294967295UL
 #else
 #define INTPTR_MAX  32767
 #define INTPTR_MIN  (-32767-1)
 #define UINTPTR_MAX 65535U
-#define SIZE_MAX    65535U
 #endif
+
+#define SIZE_MAX    65535U
 
 /* MicroPython references INTPTR_UMAX (non-standard) for MP_UINT_MAX */
 #define INTPTR_UMAX UINTPTR_MAX

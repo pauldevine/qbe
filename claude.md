@@ -3,7 +3,7 @@
 **Project:** C11/C17 + GNU-extensions C Compiler for 8086 DOS using QBE Backend
 **Standard:** C11 feature set (`_Static_assert`, `_Generic`, `_Alignof`/`_Alignas`, compound literals, designated initializers, anonymous struct/union) + GNU extensions (`__attribute__`, inline `__asm__`, `__far` pointers).  Equivalently **C17-level** since C17 added no new language features over C11.  **No C23 language features.**  C only — no C++.
 **Real target hardware:** Victor 9000 / Sirius 1 (~896 KB RAM) — NOT the IBM-PC 640 KB ceiling.  DOSBox is the fast loop for images that fit; MAME victor9k + SASI disk for the real thing.
-**Last Updated:** 2026-10-10 (§9g)
+**Last Updated:** 2026-12-31 (§9i)
 
 ---
 
@@ -42,7 +42,7 @@ Compile **`~/projects/newlibc`** — a much-progressed Victor 9000 C library + d
 - **Gate before trust:** every fixed bug gets a reduced `minic/dos/examples/*_probe.c` wired into `tools/test-dos.sh` (bug-loud — verify the probe fails on the unfixed code) BEFORE the behavior is relied on.
 - **minic staleness trap:** top-level make skips minic.y rebuilds.  Always `rm -f minic/minic && touch minic/minic.y && make minic/minic` and verify the .ssa changed before trusting a gate run.  See [[minic-make-staleness]].
 - **After ANY i8086/emit.c change:** run `tools/run-emit-audit.sh` (the §4y standing tool — exact-liveness CHK markers + symbolic checker; 369 files / 117k regions / 0 violations is the baseline; ISR ret regions are tagged `live=isr` and skipped; the corpus CACHES probe asm — rm a probe's `build/chk-corpus` entries after changing its codegen).
-- **After ANY toolchain change:** rebuild MP compact (`tools/build-micropython.sh --model=compact`, needs a far-data model since MP_SPLIT_STACK=1) and byte-compare the body (default = libstub-free, body 689,760 since §8d; `--libstub` anchor body 731,088).  Byte-identical ⇒ no Victor run.
+- **After ANY toolchain change:** rebuild MP compact (`tools/build-micropython.sh --model=compact`, needs a far-data model since MP_SPLIT_STACK=1) and byte-compare the body (default = libstub-free, body 422,544 since §9i).  Byte-identical ⇒ no Victor run.
 - **Victor-bound probes MUST print per-phase progress** — a 5 MHz 8088 makes silence unreadable (a 700 s "hang" was just slowness).
 - **Victor harness is deterministic** — empty serial output means a host-invocation mistake or a real hang, never "MAME flakiness".  Run `tools/run-victor-sasi.sh` foreground.
 - **DOSBox fast loop for MP:** `MP_HEAP_SIZE=8192 MP_HEAP2_SIZE=12288 MP_STACK_SIZE=16384` → ~600 KB image that loads in DOSBox; PROG.PY beside the exe.
@@ -54,7 +54,7 @@ Compile **`~/projects/newlibc`** — a much-progressed Victor 9000 C library + d
 
 ```sh
 make check                      # QBE SSA tests
-tools/test-dos.sh               # the 274-entry per-model runtime gate (DOSBox)
+tools/test-dos.sh -j 4          # the 597-entry per-model runtime gate (DOSBox)
 tools/build-example.sh --model=<tiny|small|medium|compact|large|huge> <file.c>
 tools/build-stevie.sh --exe     # stevie editor
 tools/build-micropython.sh --model=compact   # the MP regression corpus

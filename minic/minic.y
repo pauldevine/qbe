@@ -2268,7 +2268,18 @@ widenop(Symb s)
 static const char *
 itofop(Symb s)
 {
-	return s.t == Con || KIND(s.ctyp) == LNG ? "sltof" : "swtof";
+	if (KIND(s.ctyp) == LNG)
+		return ISUNSIGNED(s.ctyp) ? "ultof" : "sltof";
+	if (s.t == Con)
+		return "sltof";
+	return ISUNSIGNED(s.ctyp) ? "uwtof" : "swtof";
+}
+
+/* The op that converts a float (always a single here) to the integer type t. */
+static const char *
+ftoiop(unsigned t)
+{
+	return ISUNSIGNED(t) ? "stoui" : "stosi";
 }
 
 void
@@ -2309,6 +2320,20 @@ widen_int_to_long(Symb *s)
 	s->u.n = tmp++;
 }
 
+/* Clean the high byte of a char value that a cast or a call left in s: its
+ * users test, widen and convert the whole word. */
+static void
+cleanchar(Symb *s)
+{
+	if (KIND(s->ctyp) != CHR || ISBOOL(s->ctyp))
+		return;
+	fprintf(of, "\t%%t%d =w %s ", tmp, ISUNSIGNED(s->ctyp) ? "extub" : "extsb");
+	psymb(*s);
+	fprintf(of, "\n");
+	s->t = Tmp;
+	s->u.n = tmp++;
+}
+
 /* Convert the value s of the expression n (0 if there is none) to _Bool:
  * 0 if it compares equal to 0, else 1 (C11 6.3.1.2).  The test is of the
  * whole value; storing the low byte would make 256 false. */
@@ -2325,7 +2350,7 @@ tobool(Node *n, Symb s)
 		if (KIND(s.ctyp) == STRUCT_T || KIND(s.ctyp) == UNION_T)
 			die("struct converted to _Bool");
 		if (KIND(s.ctyp) == CHR) {
-			/* a cast to char leaves the high byte alone */
+			/* an argument's high byte is not clean */
 			fprintf(of, "\t%%t%d =w extub ", tmp);
 			psymb(s);
 			fprintf(of, "\n");
@@ -2631,11 +2656,18 @@ load(Symb d, Symb s)
 void
 loadfar(Symb d, Symb s)
 {
+	Symb v;
 	char t;
 
-	fprintf(of, "\t");
-	psymb(d);
 	t = irtyp(d.ctyp);
+	/* loadfb clears the high byte: a signed char is loaded aside. */
+	v = d;
+	if (t == 'b' && !ISUNSIGNED(d.ctyp)) {
+		v.t = Tmp;
+		v.u.n = tmp++;
+	}
+	fprintf(of, "\t");
+	psymb(v);
 
 	/* Far pointer loads - use loadfb/loadfh/loadfw/loadfl.
 	 * `l` (LNG/long, 4 bytes on i8086) gets its own op so the high 16
@@ -2659,6 +2691,13 @@ loadfar(Symb d, Symb s)
 	fprintf(of, "%s", (symb_isvolatile(s) || ISVOLATILE(d.ctyp)) ? "volatile " : "");
 	psymb(s);
 	fprintf(of, "\n");
+	if (v.u.n != d.u.n) {
+		fprintf(of, "\t");
+		psymb(d);
+		fprintf(of, " =w extsb ");
+		psymb(v);
+		fprintf(of, "\n");
+	}
 }
 
 /*
@@ -3195,7 +3234,7 @@ coerce_arg(Symb s, unsigned ptyp)
 	 * typecheck (it wants a Kd operand, which never exists here). */
 	if (!ISFLOAT(ptyp) && ISFLOAT(s.ctyp)) {
 		fprintf(of, "\t%%t%d =%c %s ", tmp, irtyp_ret(ptyp),
-		    "stosi");
+		    ftoiop(ptyp));
 		psymb(s);
 		fprintf(of, "\n");
 		s.t = Tmp;
@@ -3972,7 +4011,9 @@ expr(Node *n)
 			load(sr, s0);
 			/* Bytes and shorts are extended to words during load */
 			if (KIND(sr.ctyp) == CHR || ((sr.ctyp & SHORT) && KIND(sr.ctyp) == INT)) {
-				if (ISUNSIGNED(sr.ctyp) && !ISBOOL(sr.ctyp))
+				/* an int holds every unsigned char, but not
+				 * every unsigned short (C11 6.3.1.1) */
+				if (ISUNSIGNED(sr.ctyp) && KIND(sr.ctyp) == INT)
 					sr.ctyp = INT | UNSIGNED;
 				else
 					sr.ctyp = INT;
@@ -4123,6 +4164,7 @@ expr(Node *n)
 
 	case 'C':
 		call(n, &sr);
+		cleanchar(&sr);
 		break;
 
 	case 'I':
@@ -4209,6 +4251,8 @@ expr(Node *n)
 				sr.t = Tmp;
 				sr.u.n = sret_slot;
 				sr.ctyp = aggr | (NEAR_DATA() ? 0 : FAR);
+			} else {
+				cleanchar(&sr);
 			}
 		}
 		break;
@@ -4420,6 +4464,11 @@ expr(Node *n)
 				psymb(sr);
 				fprintf(of, ", %lu\n", bitmask);
 				sr = masked;
+				/* The signed type holds every value of a field
+				 * narrower than it (C11 6.3.1.1). */
+				if (KIND(m->ctyp) != CHR
+				 && m->bitwidth < (KIND(m->ctyp) == LNG ? 32 : 16))
+					sr.ctyp &= ~UNSIGNED;
 			}
 			/* The result of reading a volatile lvalue is an ordinary
 			 * unqualified rvalue (C11 6.3.2.1): strip QVOLATILE (from a
@@ -4486,7 +4535,7 @@ expr(Node *n)
 			fprintf(of, "\t");
 			psymb(sr);
 			fprintf(of, " =%c %s ", irtyp_ret(sr.ctyp),
-				KIND(s0.ctyp) == LNG ? "dtosi" : "stosi");
+				ftoiop(sr.ctyp));
 			psymb(s0);
 			fprintf(of, "\n");
 		} else if (!ISFLOAT(s0.ctyp) && ISFLOAT(sr.ctyp)) {
@@ -4514,6 +4563,10 @@ expr(Node *n)
 			if (dst == 'l' && src == 'w') {
 				fprintf(of, " =l %s ",
 					widenop(s0));
+			} else if (KIND(sr.ctyp) == CHR) {
+				/* its users test and convert the whole word */
+				fprintf(of, " =w %s ",
+					ISUNSIGNED(sr.ctyp) ? "extub" : "extsb");
 			} else {
 				fprintf(of, " =%c copy ", dst);
 			}
@@ -4600,7 +4653,7 @@ expr(Node *n)
 					if (ISBOOL(m->ctyp))
 						s0 = tobool(n->r, s0);
 					if (ISFLOAT(s0.ctyp)) {
-						fprintf(of, "\t%%t%d =%c stosi ", tmp, opkls(m->ctyp));
+						fprintf(of, "\t%%t%d =%c %s ", tmp, opkls(m->ctyp), ftoiop(m->ctyp));
 						psymb(s0);
 						fprintf(of, "\n");
 						s0.t = Tmp;
@@ -4748,10 +4801,7 @@ expr(Node *n)
 			/* Convert float/double to int (opkls: a char/short target
 			 * converts at word width, `=h stosi` is not a QBE class) */
 			fprintf(of, "\t%%t%d =%c ", tmp, opkls(s1.ctyp));
-			if (KIND(s1.ctyp) == LNG)
-				fprintf(of, "dtosi ");
-			else
-				fprintf(of, "stosi ");
+			fprintf(of, "%s ", ftoiop(s1.ctyp));
 			psymb(s0);
 			fprintf(of, "\n");
 			s0.t = Tmp;
@@ -5676,8 +5726,8 @@ stmt(Stmt *s, int b, int c)
 				fprintf(of, "\n");
 				x.t = Tmp; x.ctyp = curfntyp; x.u.n = tmp++;
 			} else if (!ISFLOAT(curfntyp) && ISFLOAT(x.ctyp)) {
-				fprintf(of, "\t%%t%d =%c ", tmp, irtyp(curfntyp));
-				fprintf(of, KIND(curfntyp) == LNG ? "dtosi " : "stosi ");
+				fprintf(of, "\t%%t%d =%c ", tmp, irtyp_ret(curfntyp));
+				fprintf(of, "%s ", ftoiop(curfntyp));
 				psymb(x);
 				fprintf(of, "\n");
 				x.t = Tmp; x.ctyp = curfntyp; x.u.n = tmp++;
@@ -5927,6 +5977,17 @@ mknode(char op, Node *l, Node *r)
 	n->xptr = 0;
 	n->l = l;
 	n->r = r;
+	return n;
+}
+
+/* The value of a sizeof: a size_t, which is an unsigned int. */
+Node *
+mksize(void)
+{
+	Node *n;
+
+	n = mknode('N', 0, 0);
+	n->nlong = NUNS;
 	return n;
 }
 
@@ -11580,14 +11641,14 @@ post: NUM
     | FNUM
     | STR
     | IDENT
-    | SIZEOF '(' type ')' { $$ = mknode('N', 0, 0); $$->u.n = SIZE($3); }
+    | SIZEOF '(' type ')' { $$ = mksize(); $$->u.n = SIZE($3); }
     | SIZEOF '(' type '[' expr ']' ')' {
         /* sizeof(T[dim]) == SIZE(T)*dim.  When dim isn't a foldable
          * constant (MicroPython's MP_STATIC_ASSERT puts an address
          * comparison there and discards the result via (void)), use a
          * dummy dimension of 1 so the expression still type-checks. */
         int dim = constfoldable($5) ? const_eval($5) : 1;
-        $$ = mknode('N', 0, 0);
+        $$ = mksize();
         $$->u.n = SIZE($3) * dim;
     }
     | SIZEOF '(' expr ')' {
@@ -11596,7 +11657,7 @@ post: NUM
          * everything else routes through typeof_expr. */
         int member_array_bytes;
         Symb *vs;
-        $$ = mknode('N', 0, 0);
+        $$ = mksize();
         if ($3->op == 'V' && var_arraybytes($3->u.v) > 0)
             $$->u.n = var_arraybytes($3->u.v);
         else if ($3->op == 'V' && (vs = varget($3->u.v)) && vs->t != Con
@@ -11629,7 +11690,7 @@ post: NUM
         else
             align = 2;  /* int, short, pointers align to 2 bytes */
 
-        $$ = mknode('N', 0, 0);
+        $$ = mksize();
         $$->u.n = align;
     }
     | '(' type ')' '{' initlist '}' {

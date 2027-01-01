@@ -37,6 +37,7 @@
 # so the gate degrades gracefully on machines without the Victor MAME setup.
 
 set -eu
+export LC_ALL=C	# a garbled capture is bytes, not UTF-8
 
 EXE="${1:-}"
 RUN_SECS="${2:-${VICTOR_RUN_SECS:-90}}"
@@ -125,15 +126,16 @@ SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-dummy}" "$MAME_BIN" victor9k \
 	-snapshot_directory "$WORK/home/snap" \
 	-diff_directory "$WORK/home/diff" \
 	-comment_directory "$WORK/home/comments" \
-	-ramsize 896K \
+	-ram 896k \
 	-flop1 "$RUN_IMG" \
 	-video none -sound none -nothrottle -skip_gameinfo \
 	-seconds_to_run "$RUN_SECS" \
 	-rs232a null_modem -bitbanger "$CAP" \
-	>/dev/null 2>&1 || true   # -seconds_to_run forces a non-zero exit; ignore
+	>"$WORK/mame.log" 2>&1 || true   # -seconds_to_run forces a non-zero exit; ignore
 
 if [ ! -s "$CAP" ]; then
 	echo "run-victor-mame: serial capture is empty (boot failed or no output)" >&2
+	tail -5 "$WORK/mame.log" >&2
 	exit 1
 fi
 

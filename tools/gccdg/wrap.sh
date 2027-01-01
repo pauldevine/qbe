@@ -57,7 +57,7 @@ grep -rl -m1 '^//type: *rp' "$R" --include='*.c' | sort | while read -r src; do
 		echo '#define main gccdg_main'
 		echo "#include \"$src\""
 	} > "$WRAPPED/src/$PFX$id.c"
-	if clang -E -P -nostdinc -isysroot/var/empty -DDOS -D__TURBOC__ \
+	if clang -E -P -nostdinc -isysroot/var/empty -DDOS -D__TURBOC__ $MODEL_DEFS \
 			"-I$Q/minic/include" "-I$WRAPPED/src" "$WRAPPED/src/$PFX$id.c" \
 			2>"$WRAPPED/src/$PFX$id.cpp.err" | tr -d '\r\032' > "$WRAPPED/$PFX$id.c"; then
 		printf '%s\t%s\n' "$id" "$src" >> "$W/tests.txt"

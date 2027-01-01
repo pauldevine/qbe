@@ -109,7 +109,7 @@ c99_main_1	PASS
 c99_mixdecl_1	PASS
 char_compare	PASS
 charset__builtin1	PASS
-conv_3	ABORT
+conv_3	PASS
 cpp__embed_12	ABORT
 cpp__macro1	BUILDFAIL
 cpp__macro3	PASS
@@ -196,11 +196,16 @@ guality__pr69947	PASS
 guality__pr78726	PASS
 ifcvt_fabs_1	PASS
 ifelse_2	PASS
+initpri1	FAIL
+initpri3	FAIL
 ipa__iinline_3	PASS
 ipa__iinline_5	PASS
+ipa__iinline_6	PASS
+ipa__iinline_7	PASS
 ipa__ipa_bit_cp	BUILDFAIL
 ipa__ipa_bit_cp_1	BUILDFAIL
 ipa__ipa_icf_31	PASS
+ipa__ipa_icf_32	PASS
 ipa__ipa_pta_1	PASS
 ipa__ipa_pta_14	PASS
 ipa__ipa_pta_15	PASS
@@ -230,6 +235,7 @@ ipa__pr56988	PASS
 ipa__pr57347	PASS
 ipa__pr63747	PASS
 ipa__pr70306	ABORT
+ipa__pr70646	BUILDFAIL
 ipa__pr82808	PASS
 ipa__pr85449	PASS
 ipa__pr92497_1	BUILDFAIL
@@ -270,8 +276,10 @@ pr108447	BUILDFAIL
 pr108657	PASS
 pr111009	PASS
 pr111694	BUILDFAIL
+pr113596	BUILDFAIL
 pr113756	PASS
 pr114090	PASS
+pr114605	PASS
 pr114753	BUILDFAIL
 pr114902	PASS
 pr115092	PASS
@@ -419,7 +427,7 @@ pr89795	BUILDFAIL
 pr89984	BUILDFAIL
 pr90095_1	BUILDFAIL
 pr90095_2	BUILDFAIL
-pr90248	HANG
+pr90248	PASS
 pr90892	PASS
 pr91720	BUILDFAIL
 pr92301	PASS
@@ -451,7 +459,8 @@ sibcall_8	PASS
 sibcall_9	ABORT
 smod_1	ABORT
 sms_1	NOVERDICT
-spec_options	HANG
+spec_options	ABORT
+special__alias_2	BUILDFAIL
 store_merging_11	PASS
 store_merging_13	PASS
 store_merging_14	PASS
@@ -595,7 +604,7 @@ torture__movlne	PASS
 torture__pr100053	PASS
 torture__pr100499_1	PASS
 torture__pr100499_2	PASS
-torture__pr100499_3	ABORT
+torture__pr100499_3	PASS
 torture__pr100566	PASS
 torture__pr100740	PASS
 torture__pr100810	PASS
@@ -642,6 +651,7 @@ torture__pr109609	PASS
 torture__pr110176	PASS
 torture__pr110376	PASS
 torture__pr110491	PASS
+torture__pr110838	PASS
 torture__pr111000	PASS
 torture__pr111048	PASS
 torture__pr111137	PASS
@@ -737,7 +747,7 @@ torture__pr44913	PASS
 torture__pr45017	PASS
 torture__pr45623	PASS
 torture__pr45720	PASS
-torture__pr45764	NOVERDICT
+torture__pr45764	PASS
 torture__pr45830	PASS
 torture__pr45967	PASS
 torture__pr45967_2	PASS
@@ -755,6 +765,7 @@ torture__pr49651	PASS
 torture__pr49958	PASS
 torture__pr50067_3	PASS
 torture__pr51528	PASS
+torture__pr52060	PASS
 torture__pr52244	PASS
 torture__pr52530	ABORT
 torture__pr52693	PASS
@@ -840,7 +851,7 @@ torture__pr67690	PASS
 torture__pr67769	PASS
 torture__pr67916	PASS
 torture__pr67953	PASS
-torture__pr68528	PASS
+torture__pr68528	ABORT
 torture__pr68721	PASS
 torture__pr68963	PASS
 torture__pr69117	PASS
@@ -877,6 +888,7 @@ torture__pr79351	PASS
 torture__pr79666	PASS
 torture__pr79818	PASS
 torture__pr79910	PASS
+torture__pr80122	BUILDFAIL
 torture__pr80304	PASS
 torture__pr80362	PASS
 torture__pr80549	PASS
@@ -890,6 +902,8 @@ torture__pr83580	PASS
 torture__pr84528	PASS
 torture__pr85284	PASS
 torture__pr85588	ABORT
+torture__pr85989	PASS
+torture__pr86505	BUILDFAIL
 torture__pr86554_1	PASS
 torture__pr87132	PASS
 torture__pr87147	PASS
@@ -897,7 +911,7 @@ torture__pr87176	PASS
 torture__pr87177	PASS
 torture__pr87665	PASS
 torture__pr88621	NOVERDICT
-torture__pr88792	HANG
+torture__pr88792	PASS
 torture__pr88936_1	PASS
 torture__pr88936_2	PASS
 torture__pr88936_3	PASS
@@ -920,7 +934,7 @@ torture__pr96522	PASS
 torture__pr96760	PASS
 torture__pr97135	PASS
 torture__pr98117	NOVERDICT
-torture__pr98640	HANG
+torture__pr98640	ABORT
 torture__pr98773	PASS
 torture__pta_escape_1	PASS
 torture__pta_ptrarith_1	PASS
@@ -1015,8 +1029,8 @@ tree_ssa__pr109934	PASS
 tree_ssa__pr111583_1	PASS
 tree_ssa__pr111583_2	PASS
 tree_ssa__pr112721	PASS
-tree_ssa__pr21029	NOVERDICT
-tree_ssa__pr21332	HANG
+tree_ssa__pr21029	PASS
+tree_ssa__pr21332	PASS
 tree_ssa__pr22018	PASS
 tree_ssa__pr22236	PASS
 tree_ssa__pr22591	PASS
@@ -1070,7 +1084,7 @@ tree_ssa__reassoc_28	PASS
 tree_ssa__scev_1	PASS
 tree_ssa__scev_6	BUILDFAIL
 tree_ssa__slsr_40	PASS
-tree_ssa__sra_13	ABORT
+tree_ssa__sra_13	PASS
 tree_ssa__sra_14	PASS
 tree_ssa__ssa_ccp_12	BUILDFAIL
 tree_ssa__ssa_ccp_28	PASS
@@ -1111,7 +1125,7 @@ ubsan__ipa_icf_1	PASS
 ubsan__pr67662	ABORT
 ubsan__pr78248	PASS
 ubsan__pr81162	PASS
-ubsan__pr95810	PASS
+ubsan__pr95810	ABORT
 union_5	PASS
 unroll_1	PASS
 var_expand2	PASS

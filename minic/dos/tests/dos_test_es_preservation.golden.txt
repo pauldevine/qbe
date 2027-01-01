@@ -48,30 +48,30 @@ Test 4: SS Register Preservation
 --------------------------------
   Check if DOS corrupts SS (stack segment)
 
-  SS before DOS call: 0FF0
-  SS after DOS call:  0FF0
+  SS before DOS call: SSSS
+  SS after DOS call:  SSSS
   PASS: SS preserved by DOS
 
 Test 5: Multiple DOS Calls with ES Preservation
 -----------------------------------------------
   Simulates real-world pattern of DOS + hardware access
 
-  Initial ES: 0FF0
-  Iteration 1: saved=0FF0, after_dos=0FF0, restored=0FF0
-  Iteration 2: saved=0FF0, after_dos=0FF0, restored=0FF0
-  Iteration 3: saved=0FF0, after_dos=0FF0, restored=0FF0
-  Iteration 4: saved=0FF0, after_dos=0FF0, restored=0FF0
-  Iteration 5: saved=0FF0, after_dos=0FF0, restored=0FF0
+  Initial ES: SSSS
+  Iteration 1: saved=SSSS, after_dos=SSSS, restored=SSSS
+  Iteration 2: saved=SSSS, after_dos=SSSS, restored=SSSS
+  Iteration 3: saved=SSSS, after_dos=SSSS, restored=SSSS
+  Iteration 4: saved=SSSS, after_dos=SSSS, restored=SSSS
+  Iteration 5: saved=SSSS, after_dos=SSSS, restored=SSSS
   PASS: ES consistently preserved across multiple DOS calls
 
 Test 6: Safe Far Memory Access (ES-preserving)
 ----------------------------------------------
   Using helper functions that preserve ES
 
-  ES before access: 0FF0
+  ES before access: SSSS
   Screen RAM[0]:    4084
   CRTC R14:         07
-  ES after access:  0FF0
+  ES after access:  SSSS
   PASS: Safe helpers preserve ES
 
 Test 7: ES During Potential Interrupt Window

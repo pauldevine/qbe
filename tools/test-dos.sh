@@ -9,10 +9,54 @@
 # Run alongside tools/test.sh for full coverage:
 #   tools/test.sh all       # QBE SSA-level tests
 #   tools/test-dos.sh       # DOS pipeline + size budgets
+#   tools/test-dos.sh -j 8  # the same tests, split over 8 copies of the tree
 
 set -u
 
 QBE_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+TMP="${TEST_DOS_TMP:-/tmp}"
+
+# -j N: build once, copy the tree N times (the build scripts write to fixed
+# paths under build/), and let copy I run every Nth test in its own DOSBox.
+# A copy that ends without writing its counts is a failure.
+if [ "${1:-}" = -j ]; then
+	jobs="$2"
+	make -C "$QBE_DIR" -s qbe minic/minic || exit 1
+	top="$(mktemp -d -t test-dos-jobs.XXXXXX)"
+	trap 'rm -rf "$top"' EXIT
+	i=0
+	while [ "$i" -lt "$jobs" ]; do
+		mkdir -p "$top/$i/tmp"
+		rsync -a --exclude /build --exclude /.git --exclude /.claude \
+			"$QBE_DIR/" "$top/$i/qbe/" || exit 1
+		TEST_DOS_TMP="$top/$i/tmp" TEST_DOS_SHARD="$i/$jobs" \
+			"$top/$i/qbe/tools/test-dos.sh" > "$top/$i/log" 2>&1 &
+		i=$((i + 1))
+	done
+	wait
+	pass=0; fail=0; skip=0; i=0
+	while [ "$i" -lt "$jobs" ]; do
+		grep -v -e '\[built\]$' -e '^DOS pipeline:' "$top/$i/log"
+		if read -r p f s < "$top/$i/tmp/counts"; then
+			pass=$((pass + p)); fail=$((fail + f)); skip=$((skip + s))
+		else
+			echo "job $i ended early [FAIL]"
+			fail=$((fail + 1))
+		fi
+		i=$((i + 1))
+	done
+	echo "DOS pipeline: $pass ok, $fail FAILED, $skip skipped"
+	[ "$fail" -eq 0 ]
+	exit
+fi
+
+# mine: is the next test this job's?  Always, without -j.
+SHARD="${TEST_DOS_SHARD:-0/1}"
+ntest=0
+mine() {
+	ntest=$((ntest + 1))
+	[ $((ntest % ${SHARD#*/})) -eq "${SHARD%/*}" ]
+}
 
 # --- .COM smoke tests ------------------------------------------------------
 #
@@ -177,6 +221,26 @@ RUNTIME_TESTS=(
 	"minic/dos/examples/bool_probe.c:minic/dos/tests/bool_probe.golden.txt:compact"
 	"minic/dos/examples/bool_probe.c:minic/dos/tests/bool_probe.golden.txt:large"
 	"minic/dos/examples/bool_probe.c:minic/dos/tests/bool_probe.golden.txt:huge"
+	# sizeof is unsigned, a narrow type promotes to int, an unsigned integer
+	# converts to and from float by its value, a char result has a clean high
+	# byte, and a signed char in far data loads signed.
+	"minic/dos/examples/conv_probe.c:minic/dos/tests/conv_probe.golden.txt:small"
+	"minic/dos/examples/conv_probe.c:minic/dos/tests/conv_probe.golden.txt:medium"
+	"minic/dos/examples/conv_probe.c:minic/dos/tests/conv_probe.golden.txt:compact"
+	"minic/dos/examples/conv_probe.c:minic/dos/tests/conv_probe.golden.txt:large"
+	"minic/dos/examples/conv_probe.c:minic/dos/tests/conv_probe.golden.txt:huge"
+	# uintptr_t is as wide as a data pointer, SIZE_MAX as size_t.
+	"minic/dos/examples/ptrint_probe.c:minic/dos/tests/ptrint_probe.golden.txt:small"
+	"minic/dos/examples/ptrint_probe.c:minic/dos/tests/ptrint_probe.golden.txt:medium"
+	"minic/dos/examples/ptrint_probe.c:minic/dos/tests/ptrint_probe.golden.txt:compact"
+	"minic/dos/examples/ptrint_probe.c:minic/dos/tests/ptrint_probe.golden.txt:large"
+	"minic/dos/examples/ptrint_probe.c:minic/dos/tests/ptrint_probe.golden.txt:huge"
+	# atoi, atol, getenv, signal and raise are real in dos_libc.c.
+	"minic/dos/examples/stdlib_probe.c:minic/dos/tests/stdlib_probe.golden.txt:small"
+	"minic/dos/examples/stdlib_probe.c:minic/dos/tests/stdlib_probe.golden.txt:medium"
+	"minic/dos/examples/stdlib_probe.c:minic/dos/tests/stdlib_probe.golden.txt:compact"
+	"minic/dos/examples/stdlib_probe.c:minic/dos/tests/stdlib_probe.golden.txt:large"
+	"minic/dos/examples/stdlib_probe.c:minic/dos/tests/stdlib_probe.golden.txt:huge"
 	# GVN took a long that is 1 or 0 by a branch for the branch's 16-bit
 	# condition (copy.c, phicopyref): its high half was garbage, `return s`
 	# included.  Found by rustc_codegen_qbe (f64 as f32, inlined).
@@ -772,19 +836,20 @@ skip=0
 
 run() {
 	desc="$1"; shift
+	mine || return 0
 	printf '%-44s' "$desc"
-	if "$@" >/tmp/test-dos.out 2>&1; then
+	if "$@" >$TMP/test-dos.out 2>&1; then
 		echo "[ok]"
 		pass=$((pass + 1))
 	else
 		rc=$?
 		if [ "$rc" -eq 77 ]; then
 			echo "[skip]"
-			sed 's/^/    /' /tmp/test-dos.out
+			sed 's/^/    /' $TMP/test-dos.out
 			skip=$((skip + 1))
 		else
 			echo "[FAIL]"
-			sed 's/^/    /' /tmp/test-dos.out
+			sed 's/^/    /' $TMP/test-dos.out
 			fail=$((fail + 1))
 		fi
 	fi
@@ -818,7 +883,8 @@ ncases=0
 # sees the case.
 prep() {
 	desc="$1"; shift
-	if "$@" >/tmp/test-dos.out 2>&1; then
+	mine || return 1
+	if "$@" >$TMP/test-dos.out 2>&1; then
 		printf '%-44s[built]\n' "$desc"
 		return 0
 	else
@@ -826,11 +892,11 @@ prep() {
 		printf '%-44s' "$desc"
 		if [ "$rc" -eq 77 ]; then
 			echo "[skip]"
-			sed 's/^/    /' /tmp/test-dos.out
+			sed 's/^/    /' $TMP/test-dos.out
 			skip=$((skip + 1))
 		else
 			echo "[FAIL]"
-			sed 's/^/    /' /tmp/test-dos.out
+			sed 's/^/    /' $TMP/test-dos.out
 			fail=$((fail + 1))
 		fi
 		return 1
@@ -867,26 +933,26 @@ flush_runtime_batch() {
 	[ "$ncases" -gt 0 ] || return 0
 	batch_rc=0
 	"$QBE_DIR/tools/run-dos-batch.sh" "$MANIFEST" \
-		>/tmp/test-dos-batch.log 2>&1 || batch_rc=$?
+		>$TMP/test-dos-batch.log 2>&1 || batch_rc=$?
 	i=0
 	while [ "$i" -lt "$ncases" ]; do
 		printf '%-44s' "${CASE_DESC[$i]}"
 		outf="${CASE_OUT[$i]}"
 		if [ "$batch_rc" -eq 77 ]; then
 			echo "[skip]"
-			[ "$i" -eq 0 ] && sed 's/^/    /' /tmp/test-dos-batch.log
+			[ "$i" -eq 0 ] && sed 's/^/    /' $TMP/test-dos-batch.log
 			skip=$((skip + 1))
 		elif [ ! -f "$outf" ]; then
 			echo "[FAIL]"
-			echo "    no output captured (an earlier hang/crash aborted the batch; see /tmp/test-dos-batch.log)"
+			echo "    no output captured (an earlier hang/crash aborted the batch; see $TMP/test-dos-batch.log)"
 			fail=$((fail + 1))
 		elif printf '%s\n' "$(cat "$outf")" | "${CASE_FILTER[$i]}" \
-				| diff -u "${CASE_GOLDEN[$i]}" - >/tmp/test-dos.out 2>&1; then
+				| diff -u "${CASE_GOLDEN[$i]}" - >$TMP/test-dos.out 2>&1; then
 			echo "[ok]"
 			pass=$((pass + 1))
 		else
 			echo "[FAIL]"
-			sed 's/^/    /' /tmp/test-dos.out
+			sed 's/^/    /' $TMP/test-dos.out
 			fail=$((fail + 1))
 		fi
 		i=$((i + 1))
@@ -895,7 +961,7 @@ flush_runtime_batch() {
 
 # Build stevie.exe via tools/build-stevie.sh --exe and fail if the
 # resulting binary exceeds the size budget.  Captures the build log
-# in /tmp/test-dos.out via the run() wrapper.
+# in $TMP/test-dos.out via the run() wrapper.
 #
 # §7w pins --libstub here: this gate is a LIBSTUB size-regression detector
 # (libstub bugs first surfaced as a stevie size jump), and the budget is
@@ -932,7 +998,7 @@ build_runtime_probe() {
 	case "$base" in fardata_probe|farglobal_probe|farstruct_ptr_probe|slotarray_probe|gc_bigheap_probe|gc_churn_probe) farstatic=1 ;; esac
 	# Soft-float probes link the single-precision soft-float helper library.
 	sfflag=""
-	case "$base" in softfloat_probe|float_literal_probe|float_fardata_probe|softlibm_probe|softtrig_probe|double_float_probe|float_arg_coerce_probe|float_cmp_cx_probe|mathfns_probe|float_dblptr_probe|const_float_init_probe|float_narrow_probe|wconst_probe|bool_probe) sfflag="--softfloat" ;; esac
+	case "$base" in softfloat_probe|float_literal_probe|float_fardata_probe|softlibm_probe|softtrig_probe|double_float_probe|float_arg_coerce_probe|float_cmp_cx_probe|mathfns_probe|float_dblptr_probe|const_float_init_probe|float_narrow_probe|wconst_probe|bool_probe|conv_probe) sfflag="--softfloat" ;; esac
 	# Split-stack probe builds with SS in its own segment (qbe -s +
 	# omf_link --separate-stack); its ok8 asserts stack seg != DGROUP seg.
 	ssflag=""
@@ -1011,12 +1077,12 @@ build_newlibc_test() {
 # QBE without the volatile gates (volf would fold to `mov ax, 20`).
 run_volatile_asm_probe() {
 	src="$QBE_DIR/minic/dos/examples/volatile_probe.c"
-	ssa=/tmp/volatile_probe.ssa
-	asm=/tmp/volatile_probe.asm
-	"$QBE_DIR/minic/minic" -m medium < "$src" > "$ssa" 2>/tmp/volatile_probe.err \
-		|| { echo "minic failed:"; cat /tmp/volatile_probe.err; return 1; }
-	"$QBE_DIR/qbe" -t i8086 -m medium "$ssa" > "$asm" 2>/tmp/volatile_probe.err \
-		|| { echo "qbe failed:"; cat /tmp/volatile_probe.err; return 1; }
+	ssa=$TMP/volatile_probe.ssa
+	asm=$TMP/volatile_probe.asm
+	"$QBE_DIR/minic/minic" -m medium < "$src" > "$ssa" 2>$TMP/volatile_probe.err \
+		|| { echo "minic failed:"; cat $TMP/volatile_probe.err; return 1; }
+	"$QBE_DIR/qbe" -t i8086 -m medium "$ssa" > "$asm" 2>$TMP/volatile_probe.err \
+		|| { echo "qbe failed:"; cat $TMP/volatile_probe.err; return 1; }
 	# Slice each function body (between its `_name:` label and the next
 	# top-level label) and count word-sized memory accesses.
 	voln=$(awk '/^_volf:/{p=1;next} /^_[A-Za-z]/{p=0} /^\.section/{p=0} p' "$asm" | grep -c 'word \[')
@@ -1040,7 +1106,7 @@ run_volatile_asm_probe() {
 # nothing past 2); alloc8 keeps it.  Each function escapes one slot's
 # address, so its body rounds iff that slot is flagged.
 run_alloc4_align2_probe() {
-	ssa=/tmp/alloc4_align2.ssa
+	ssa=$TMP/alloc4_align2.ssa
 	cat > "$ssa" <<'SSA'
 export function w $a4() {
 @start
@@ -1061,11 +1127,11 @@ SSA
 		awk -v f="_$2:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$1" | grep -c 0xFFFC
 	}
 	for a in "" "-a 2"; do
-		"$QBE_DIR/qbe" -t i8086 -m medium $a "$ssa" > /tmp/alloc4_align2.asm \
-			2>/tmp/alloc4_align2.err \
-			|| { echo "qbe $a failed:"; cat /tmp/alloc4_align2.err; return 1; }
-		n4=$(rounds /tmp/alloc4_align2.asm a4)
-		n8=$(rounds /tmp/alloc4_align2.asm a8)
+		"$QBE_DIR/qbe" -t i8086 -m medium $a "$ssa" > $TMP/alloc4_align2.asm \
+			2>$TMP/alloc4_align2.err \
+			|| { echo "qbe $a failed:"; cat $TMP/alloc4_align2.err; return 1; }
+		n4=$(rounds $TMP/alloc4_align2.asm a4)
+		n8=$(rounds $TMP/alloc4_align2.asm a8)
 		echo "qbe ${a:-(default)}: alloc4 rounds $n4, alloc8 rounds $n8" >&2
 		[ "$n8" -gt 0 ] || { echo "alloc8 lost its 4-byte rounding" >&2; return 1; }
 		if [ -z "$a" ]; then
@@ -1082,8 +1148,8 @@ SSA
 # held to the first half only: a near return does not say whether it reads
 # DX (emit.c, live_blkout), so there a scratch DX is still saved before one.
 run_live_saves_probe() {
-	ssa=/tmp/live_saves.ssa
-	asm=/tmp/live_saves.asm
+	ssa=$TMP/live_saves.ssa
+	asm=$TMP/live_saves.asm
 	cat > "$ssa" <<'SSA'
 export function w $dead(w %a, w %b) {
 @start
@@ -1110,8 +1176,8 @@ export function w $live(w %a, w %b, w %c, w %d, w %e) {
 }
 SSA
 	for m in small medium large; do
-		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/live_saves.err \
-			|| { echo "qbe -m $m failed:"; cat /tmp/live_saves.err; return 1; }
+		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>$TMP/live_saves.err \
+			|| { echo "qbe -m $m failed:"; cat $TMP/live_saves.err; return 1; }
 		pushes() {	# pushes <fn>: AX to DX pushed after the prologue
 			awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} !p{next}
 				/mov bp, sp/{p=2;next} p==2&&/push/{next} p==2{p=3} p==3' "$asm" \
@@ -1128,8 +1194,8 @@ SSA
 # ones of BX, SI and DI that its body names, all three with inline asm and in
 # an interrupt handler, and the frame's size makes up for those it does not.
 run_prologue_probe() {
-	ssa=/tmp/prologue.ssa
-	asm=/tmp/prologue.asm
+	ssa=$TMP/prologue.ssa
+	asm=$TMP/prologue.asm
 	cat > "$ssa" <<'SSA'
 export function w $none(w %a) {
 @start
@@ -1172,8 +1238,8 @@ interrupt function $isr() {
 SSA
 	# the marks of QBE_EMIT_CHK=1 name registers, and change nothing
 	for chk in -uQBE_EMIT_CHK QBE_EMIT_CHK=1; do
-		env $chk "$QBE_DIR/qbe" -t i8086 -m large "$ssa" > "$asm" 2>/tmp/prologue.err \
-			|| { echo "qbe failed:"; cat /tmp/prologue.err; return 1; }
+		env $chk "$QBE_DIR/qbe" -t i8086 -m large "$ssa" > "$asm" 2>$TMP/prologue.err \
+			|| { echo "qbe failed:"; cat $TMP/prologue.err; return 1; }
 		frame() {	# frame <fn> <its frame, from `mov bp, sp` to `pop bp`>
 			got=$(awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} !p{next}
 				/mov bp, sp/{p=2;next} p==2&&/(push|pop|sub sp|lea sp|mov sp)/{
@@ -1192,8 +1258,8 @@ SSA
 # Compile-time probe for a load after inline asm (load.c): the asm may have
 # written the memory, so the value from before it is not used again.
 run_asm_load_probe() {
-	ssa=/tmp/asm_load.ssa
-	asm=/tmp/asm_load.asm
+	ssa=$TMP/asm_load.ssa
+	asm=$TMP/asm_load.asm
 	cat > "$ssa" <<'SSA'
 data $flag = { w 0 }
 export function w $line() {
@@ -1205,8 +1271,8 @@ export function w $line() {
 	ret %c
 }
 SSA
-	"$QBE_DIR/qbe" -t i8086 "$ssa" > "$asm" 2>/tmp/asm_load.err \
-		|| { echo "qbe failed:"; cat /tmp/asm_load.err; return 1; }
+	"$QBE_DIR/qbe" -t i8086 "$ssa" > "$asm" 2>$TMP/asm_load.err \
+		|| { echo "qbe failed:"; cat $TMP/asm_load.err; return 1; }
 	got=$(grep -c '\[_flag\]' "$asm")
 	echo "$got loads" >&2
 	[ "$got" = 2 ]
@@ -1217,8 +1283,8 @@ SSA
 # usual pass has none.  These stay: a volatile load, one that two paths need, one
 # whose rare path also goes elsewhere, one past the limit, one outside a loop.
 run_cold_load_probe() {
-	ssa=/tmp/cold_load.ssa
-	asm=/tmp/cold_load.asm
+	ssa=$TMP/cold_load.ssa
+	asm=$TMP/cold_load.asm
 	cat > "$ssa" <<'SSA'
 export function w $call(l %p, w %n) {
 @start
@@ -1441,11 +1507,11 @@ export function w $many(l %p, w %n) {
 	ret %j
 }
 SSA
-	"$QBE_DIR/qbe" -t i8086 -m large "$ssa" > "$asm" 2>/tmp/cold_load.err \
-		|| { echo "qbe failed:"; cat /tmp/cold_load.err; return 1; }
+	"$QBE_DIR/qbe" -t i8086 -m large "$ssa" > "$asm" 2>$TMP/cold_load.err \
+		|| { echo "qbe failed:"; cat $TMP/cold_load.err; return 1; }
 	at() {	# at <label>: the offsets its block loads, or compares in place
 		awk -v l="$1:" '$0==l{p=1;next} /^[A-Za-z_].*:$/{p=0} p' "$asm" |
-			sed -n 's/.*\(mov [a-z]*,\|cmp\) [a-z]* ptr es:\[[a-z]*+*\([0-9]*\)\].*/@\2/p' | tr -d '\n'
+			sed -nE 's/.*(mov [a-z]*,|cmp) [a-z]* ptr es:\[[a-z]*[+]*([0-9]*)\].*/@\2/p' | tr -d '\n'
 	}
 	got=
 	for f in call byte long store vol asm two three edge many; do
@@ -1461,8 +1527,8 @@ SSA
 # loaded into ES:BX once for two accesses, a loop's too, and again after a
 # call or a store to it.  QBE_NOPEEP=1 loads it each time.
 run_held_probe() {
-	ssa=/tmp/held.ssa
-	asm=/tmp/held.asm
+	ssa=$TMP/held.ssa
+	asm=$TMP/held.asm
 	cat > "$ssa" <<'SSA'
 export function w $gchar(l %b) {
 @start
@@ -1522,8 +1588,8 @@ SSA
 	# step's %p is in registers; with pairs off it is changed in its slot, and
 	# must be loaded again.
 	for off in -uQBE_NOPEEP QBE_NOPEEP=1 QBE_NOPAIR=1; do
-		env $off "$QBE_DIR/qbe" -t i8086 -m large "$ssa" > "$asm" 2>/tmp/held.err \
-			|| { echo "qbe failed:"; cat /tmp/held.err; return 1; }
+		env $off "$QBE_DIR/qbe" -t i8086 -m large "$ssa" > "$asm" 2>$TMP/held.err \
+			|| { echo "qbe failed:"; cat $TMP/held.err; return 1; }
 		got="$(les gchar) $(les walk) $(les call) $(les step)"
 		want="1 1 2 0"
 		[ $off = QBE_NOPEEP=1 ] && want="2 2 2 0"
@@ -1539,8 +1605,8 @@ SSA
 # and masks it again: one of the two must stay.  `carry` returns a low word that
 # the high word's shift gives a bit, by the carry alone.
 run_halves_probe() {
-	ssa=/tmp/halves.ssa
-	asm=/tmp/halves.asm
+	ssa=$TMP/halves.ssa
+	asm=$TMP/halves.asm
 	cat > "$ssa" <<'SSA'
 export function w $lt(l %p) {
 @start
@@ -1626,8 +1692,8 @@ SSA
 			| grep -E '^	(cmp|test|xor|and|shr|rcr) ' | tr -d '\t' | tr '\n' '/' | sed 's/ ptr//g'
 	}
 	for off in -uQBE_NOPEEP QBE_NOPEEP=1; do
-		env $off "$QBE_DIR/qbe" -t i8086 -m large "$ssa" > "$asm" 2>/tmp/halves.err \
-			|| { echo "qbe failed:"; cat /tmp/halves.err; return 1; }
+		env $off "$QBE_DIR/qbe" -t i8086 -m large "$ssa" > "$asm" 2>$TMP/halves.err \
+			|| { echo "qbe failed:"; cat $TMP/halves.err; return 1; }
 		got=
 		for fn in lt bit kept two signed wide once carry; do
 			got="$got $fn=$(insns $fn)"
@@ -1644,8 +1710,8 @@ SSA
 # only when BX, SI and DI are all live, and a constant is stored directly; with
 # near data an explicit far access leaves ES as it was.
 run_far_access_probe() {
-	ssa=/tmp/far_access.ssa
-	asm=/tmp/far_access.asm
+	ssa=$TMP/far_access.ssa
+	asm=$TMP/far_access.asm
 	cat > "$ssa" <<'SSA'
 export function w $few(l %p, l %q) {
 @start
@@ -1679,8 +1745,8 @@ export function w $many(l %p, w %a, w %b, w %c, w %d) {
 }
 SSA
 	for m in small medium compact large huge; do
-		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/far_access.err \
-			|| { echo "qbe -m $m failed:"; cat /tmp/far_access.err; return 1; }
+		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>$TMP/far_access.err \
+			|| { echo "qbe -m $m failed:"; cat $TMP/far_access.err; return 1; }
 		n() {	# n <fn> <regex>: the matching lines in fn
 			awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -cE "$2"
 		}
@@ -1709,8 +1775,8 @@ SSA
 # bits of the float.  Each function's result is a
 # constant; the last value moved into AX and into DX is compared.
 run_wconst_asm_probe() {
-	ssa=/tmp/wconst.ssa
-	asm=/tmp/wconst.asm
+	ssa=$TMP/wconst.ssa
+	asm=$TMP/wconst.asm
 	cat > "$ssa" <<'SSA'
 export function l $direct(l %p) {
 @s
@@ -1793,8 +1859,8 @@ export function s $castlit() {
 }
 SSA
 	for m in small medium compact large huge; do
-		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/wconst.err \
-			|| { echo "qbe -m $m failed:"; cat /tmp/wconst.err; return 1; }
+		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>$TMP/wconst.err \
+			|| { echo "qbe -m $m failed:"; cat $TMP/wconst.err; return 1; }
 		got=$(awk '/^_[a-z0-9]+:/{n=$1} /^\tmov (ax|dx), [0-9]+$/{r=$2; v[n r]=$3 % 65536}
 			/end function/{printf "%s%s/%s ", n, v[n "ax,"], v[n "dx,"]}' "$asm")
 		want="_direct:0/0 _copylit:0/0 _copyl:0/0 _found:0/0 _lit16:52429/65535 _copy16:52429/65535 _viaphi:0/0 _jnz:2/ _jnzphi:2/ _castlit:0/16256 "
@@ -1807,8 +1873,8 @@ SSA
 # other pointer (i8086/isel.c, far_addr), in the near ones a DS offset, always
 # in brackets.  minic writes the far ops itself, so its programs do not show it.
 run_fixed_addr_probe() {
-	ssa=/tmp/fixed_addr.ssa
-	asm=/tmp/fixed_addr.asm
+	ssa=$TMP/fixed_addr.ssa
+	asm=$TMP/fixed_addr.asm
 	cat > "$ssa" <<'SSA'
 export function w $lub() {
 @start
@@ -1857,8 +1923,8 @@ export function $stl(l %v) {
 }
 SSA
 	for m in small medium compact large huge; do
-		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/fixed_addr.err \
-			|| { echo "qbe -m $m failed:"; cat /tmp/fixed_addr.err; return 1; }
+		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>$TMP/fixed_addr.err \
+			|| { echo "qbe -m $m failed:"; cat $TMP/fixed_addr.err; return 1; }
 		for fn in lub lsb luh lw ll stb sth stw stl; do
 			body=$(awk -v f="_$fn:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm")
 			case $m in
@@ -1881,8 +1947,8 @@ SSA
 # borrow stays an add (gvn has merged keep's two into p - 8), unless a later one
 # brings the sum back to 0 or more.  The huge model folds nothing.
 run_far_offset_probe() {
-	ssa=/tmp/far_offset.ssa
-	asm=/tmp/far_offset.asm
+	ssa=$TMP/far_offset.ssa
+	asm=$TMP/far_offset.asm
 	cat > "$ssa" <<'SSA'
 export function w $fold(l %p, w %c) {
 @start
@@ -1922,8 +1988,8 @@ export function w $keep(l %p, l %q) {
 }
 SSA
 	for m in compact large huge; do
-		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/far_offset.err \
-			|| { echo "qbe -m $m failed:"; cat /tmp/far_offset.err; return 1; }
+		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>$TMP/far_offset.err \
+			|| { echo "qbe -m $m failed:"; cat $TMP/far_offset.err; return 1; }
 		n() {	# n <fn> <regex>: the matching lines in fn
 			awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -cE "$2"
 		}
@@ -1946,8 +2012,8 @@ SSA
 # outside the loop.  end steps back from what may be the end of a 65,536-byte
 # object, so the 32-bit step stays an add, with its carry.
 run_far_index_probe() {
-	ssa=/tmp/far_index.ssa
-	asm=/tmp/far_index.asm
+	ssa=$TMP/far_index.ssa
+	asm=$TMP/far_index.asm
 	cat > "$ssa" <<'SSA'
 export function w $one(l %p, l %i) {
 @start
@@ -1995,8 +2061,8 @@ export function w $end(l %p, l %i) {
 }
 SSA
 	for m in compact large; do
-		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/far_index.err \
-			|| { echo "qbe -m $m failed:"; cat /tmp/far_index.err; return 1; }
+		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>$TMP/far_index.err \
+			|| { echo "qbe -m $m failed:"; cat $TMP/far_index.err; return 1; }
 		n() {	# n <fn> <regex> [<regex>]: the matching lines in fn, up to the last
 			awk -v f="_$1:" -v e="${3:-^$}" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p&&$0~e{exit} p' "$asm" | grep -cE "$2"
 		}
@@ -2012,8 +2078,8 @@ SSA
 # back too (two), one below an index as well (under), and what was stored a field
 # away does not hide what was stored here (known: 5 is returned, nothing loaded).
 run_far_steps_probe() {
-	ssa=/tmp/far_steps.ssa
-	asm=/tmp/far_steps.asm
+	ssa=$TMP/far_steps.ssa
+	asm=$TMP/far_steps.asm
 	cat > "$ssa" <<'SSA'
 data $s = { z 100 }
 export function w $sym() {
@@ -2049,8 +2115,8 @@ export function w $known(l %p, w %c) {
 }
 SSA
 	for m in compact large; do
-		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/far_steps.err \
-			|| { echo "qbe -m $m failed:"; cat /tmp/far_steps.err; return 1; }
+		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>$TMP/far_steps.err \
+			|| { echo "qbe -m $m failed:"; cat $TMP/far_steps.err; return 1; }
 		n() {	# n <fn> <regex>: the matching lines in fn
 			awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -cE "$2"
 		}
@@ -2067,8 +2133,8 @@ SSA
 # bp-10); a constant is loaded, not pushed (gives); one that is not used costs
 # nothing (unused).
 run_env_probe() {
-	ssa=/tmp/env_regs.ssa
-	asm=/tmp/env_regs.asm
+	ssa=$TMP/env_regs.ssa
+	asm=$TMP/env_regs.asm
 	cat > "$ssa" <<'SSA'
 export function w $once(env %p) {
 @start
@@ -2091,8 +2157,8 @@ export function w $unused(env %p, w %v) {
 }
 SSA
 	for m in medium compact large; do
-		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/env_regs.err \
-			|| { echo "qbe -m $m failed:"; cat /tmp/env_regs.err; return 1; }
+		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>$TMP/env_regs.err \
+			|| { echo "qbe -m $m failed:"; cat $TMP/env_regs.err; return 1; }
 		n() {	# n <fn> <regex>: the matching lines in fn
 			awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -cE "$2"
 		}
@@ -2113,8 +2179,8 @@ SSA
 # into it (once: no sum of the pointer after the loop's label).  A sum that another
 # one starts from stays while a call has it (chain).
 run_far_sink_probe() {
-	ssa=/tmp/far_sink.ssa
-	asm=/tmp/far_sink.asm
+	ssa=$TMP/far_sink.ssa
+	asm=$TMP/far_sink.asm
 	for l in loadub loadfb; do
 	cat > "$ssa" <<SSA
 export function w \$rare(l %p, l %n) {
@@ -2202,8 +2268,8 @@ export function w \$ways(l %p, l %n) {
 }
 SSA
 	for m in compact large; do
-		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/far_sink.err \
-			|| { echo "qbe -m $m failed:"; cat /tmp/far_sink.err; return 1; }
+		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>$TMP/far_sink.err \
+			|| { echo "qbe -m $m failed:"; cat $TMP/far_sink.err; return 1; }
 		n() {	# n <fn> <regex> <from>: the matching lines in fn after the first that matches from
 			awk -v f="_$1:" -v s="$3" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p&&$0~s{q=1} !p{q=0} p&&q' "$asm" | grep -cE "$2"
 		}
@@ -2220,8 +2286,8 @@ SSA
 # $any there is none: 32 bits.  In $find what each way out returns, `n - rest`, is
 # worked out there and not in the loop.
 run_lengths_probe() {
-	ssa=/tmp/lengths.ssa
-	asm=/tmp/lengths.asm
+	ssa=$TMP/lengths.ssa
+	asm=$TMP/lengths.asm
 	count() {	# count <fn> <what n is>
 		cat <<SSA
 export function w \$$1(l %p, l %m) {
@@ -2282,8 +2348,8 @@ export function l $find(l %p, l %m) {
 }
 SSA
 	} > "$ssa"
-	"$QBE_DIR/qbe" -t i8086 -m large "$ssa" > "$asm" 2>/tmp/lengths.err \
-		|| { echo "qbe failed:"; cat /tmp/lengths.err; return 1; }
+	"$QBE_DIR/qbe" -t i8086 -m large "$ssa" > "$asm" 2>$TMP/lengths.err \
+		|| { echo "qbe failed:"; cat $TMP/lengths.err; return 1; }
 	got=
 	for fn in sum mask far any find; do
 		body=$(awk -v f="_$fn:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm")
@@ -2303,8 +2369,8 @@ SSA
 # `i + 1` (mem) is inc, with a jump past the high word's, and low words that differ jump
 # straight to the body.
 run_count_probe() {
-	ssa=/tmp/count.ssa
-	asm=/tmp/count.asm
+	ssa=$TMP/count.ssa
+	asm=$TMP/count.asm
 	loop() {	# loop <fn> <first i> <test> <step> [<n in the loop>]
 		cat <<SSA
 export function \$$1(l %p, l %m) {
@@ -2377,8 +2443,8 @@ export function $early(l %p, l %n) {
 SSA
 	} > "$ssa"
 	for m in small large; do
-		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/count.err \
-			|| { echo "qbe -m $m failed:"; cat /tmp/count.err; return 1; }
+		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>$TMP/count.err \
+			|| { echo "qbe -m $m failed:"; cat $TMP/count.err; return 1; }
 		n() {	# n <fn> <regex>: the matching lines in fn
 			awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -cE "$2"
 		}
@@ -2397,8 +2463,8 @@ SSA
 # the comparison.  In twice the result is read again, so it is made and tested;
 # i8086/peep.c, off here, would find the flags set already.
 run_cmp_flags_probe() {
-	ssa=/tmp/cmp_flags.ssa
-	asm=/tmp/cmp_flags.asm
+	ssa=$TMP/cmp_flags.ssa
+	asm=$TMP/cmp_flags.asm
 	cat > "$ssa" <<'SSA'
 export function w $order(l %a, l %b) {
 @start
@@ -2457,8 +2523,8 @@ export function w $twice(l %a, l %b, w %v) {
 }
 SSA
 	for m in small medium large; do
-		QBE_NOPEEP=1 "$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/cmp_flags.err \
-			|| { echo "qbe -m $m failed:"; cat /tmp/cmp_flags.err; return 1; }
+		QBE_NOPEEP=1 "$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>$TMP/cmp_flags.err \
+			|| { echo "qbe -m $m failed:"; cat $TMP/cmp_flags.err; return 1; }
 		n() {	# n <fn> <regex>: the matching lines in fn
 			awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -cE "$2"
 		}
@@ -2480,8 +2546,8 @@ SSA
 # loop needs no block of copies.  In old the counter's last value is read after
 # the new one is made, so the two are live at once and the copy stays.
 run_phi_slot_probe() {
-	ssa=/tmp/phi_slot.ssa
-	asm=/tmp/phi_slot.asm
+	ssa=$TMP/phi_slot.ssa
+	asm=$TMP/phi_slot.asm
 	cat > "$ssa" <<'SSA'
 export function l $sum(l %n) {
 @start
@@ -2508,8 +2574,8 @@ export function l $old(l %n) {
 }
 SSA
 	for m in small medium large; do
-		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/phi_slot.err \
-			|| { echo "qbe -m $m failed:"; cat /tmp/phi_slot.err; return 1; }
+		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>$TMP/phi_slot.err \
+			|| { echo "qbe -m $m failed:"; cat $TMP/phi_slot.err; return 1; }
 		n() {	# n <fn>: the blocks of copies on its edge back to the loop
 			awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -cE '^loop_loop(_f[0-9]+)?:'
 		}
@@ -2525,8 +2591,8 @@ SSA
 # changes its offset alone.  By default %s and %i are in registers (i8086/pair.c),
 # and the rest is emitted by binpair.
 run_add_inplace_probe() {
-	ssa=/tmp/add_inplace.ssa
-	asm=/tmp/add_inplace.asm
+	ssa=$TMP/add_inplace.ssa
+	asm=$TMP/add_inplace.asm
 	cat > "$ssa" <<'SSA'
 export function l $f(l %n, l %k, l %g) {
 @start
@@ -2554,8 +2620,8 @@ SSA
 			off=QBE_NOPAIR=1
 			want="add [m], ax;adc [m], ax;sub [m], 2;$want" ;;
 		esac
-		env $off "$QBE_DIR/qbe" -t i8086 -m ${m%.*} "$ssa" > "$asm" 2>/tmp/add_inplace.err \
-			|| { echo "qbe -m $m failed:"; cat /tmp/add_inplace.err; return 1; }
+		env $off "$QBE_DIR/qbe" -t i8086 -m ${m%.*} "$ssa" > "$asm" 2>$TMP/add_inplace.err \
+			|| { echo "qbe -m $m failed:"; cat $TMP/add_inplace.err; return 1; }
 		got=$(awk '/^loop:/{p=1;next} /^end:/{p=0} p' "$asm" \
 			| sed -nE 's/^\t(add|adc|sub|sbb|inc) (word )?/\1 /p' \
 			| sed -E 's/\[bp[-+][0-9]+\]/[m]/' | grep -E '^[a-z]+ \[m\]' | tr '\n' ';')
@@ -2569,8 +2635,8 @@ SSA
 # whose high word is 0, two 16-bit ones, else three; of two values whose high
 # words are 0, one ($words, $masks; not $near, whose shift leaves 17 bits).
 run_mul_const_probe() {
-	ssa=/tmp/mul_const.ssa
-	asm=/tmp/mul_const.asm
+	ssa=$TMP/mul_const.ssa
+	asm=$TMP/mul_const.asm
 	cat > "$ssa" <<'SSA'
 export function l $small(l %a) {
 @start
@@ -2625,8 +2691,8 @@ export function l $var(l %a, l %b) {
 }
 SSA
 	for m in small medium large; do
-		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/mul_const.err \
-			|| { echo "qbe -m $m failed:"; cat /tmp/mul_const.err; return 1; }
+		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>$TMP/mul_const.err \
+			|| { echo "qbe -m $m failed:"; cat $TMP/mul_const.err; return 1; }
 		n() {	# n <fn>: its multiplies
 			awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -cE '^[[:space:]]*i?mul '
 		}
@@ -2641,8 +2707,8 @@ SSA
 # function has no adc, sbb, rcl or mul.  $both reads all of it, and $vol's load
 # is `volatile` and stays whole.
 run_low_words_probe() {
-	ssa=/tmp/low_words.ssa
-	asm=/tmp/low_words.asm
+	ssa=$TMP/low_words.ssa
+	asm=$TMP/low_words.asm
 	cat > "$ssa" <<'SSA'
 export function w $index(l %p, l %i, l %q) {
 @start
@@ -2670,8 +2736,8 @@ export function w $vol(l %p) {
 	ret %w
 }
 SSA
-	"$QBE_DIR/qbe" -t i8086 -m large "$ssa" > "$asm" 2>/tmp/low_words.err \
-		|| { cat /tmp/low_words.err; return 1; }
+	"$QBE_DIR/qbe" -t i8086 -m large "$ssa" > "$asm" 2>$TMP/low_words.err \
+		|| { cat $TMP/low_words.err; return 1; }
 	n() {	# n <fn> <pattern>: its lines that match
 		awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -cE "$2"
 	}
@@ -2685,8 +2751,8 @@ SSA
 # first, and a word of the frame that a register holds pushed from there.  One
 # word alone is stored.
 run_push_args_probe() {
-	ssa=/tmp/push_args.ssa
-	asm=/tmp/push_args.asm
+	ssa=$TMP/push_args.ssa
+	asm=$TMP/push_args.asm
 	cat > "$ssa" <<'SSA'
 export function $many(l %a, l %b, w %c) {
 @start
@@ -2699,8 +2765,8 @@ export function $one(w %c) {
 	ret
 }
 SSA
-	"$QBE_DIR/qbe" -t i8086 -m large "$ssa" > "$asm" 2>/tmp/push_args.err \
-		|| { cat /tmp/push_args.err; return 1; }
+	"$QBE_DIR/qbe" -t i8086 -m large "$ssa" > "$asm" 2>$TMP/push_args.err \
+		|| { cat $TMP/push_args.err; return 1; }
 	n() {	# n <fn> <pattern>: its lines that match
 		awk -v f="_$1:" '$0==f{p=1;next} /^_[A-Za-z]/{p=0} p' "$asm" | grep -cE "$2"
 	}
@@ -2715,8 +2781,8 @@ SSA
 # Compile-time probe for a shift by a constant 0, which `udiv %x, 1` becomes:
 # no instruction (the 8086 has no `shr ax, 0`).
 run_shift_zero_probe() {
-	ssa=/tmp/shift_zero.ssa
-	asm=/tmp/shift_zero.asm
+	ssa=$TMP/shift_zero.ssa
+	asm=$TMP/shift_zero.asm
 	cat > "$ssa" <<'SSA'
 export function w $f(w %a, w %b) {
 @start
@@ -2726,8 +2792,8 @@ export function w $f(w %a, w %b) {
 	ret %z
 }
 SSA
-	"$QBE_DIR/qbe" -t i8086 -m large "$ssa" > "$asm" 2>/tmp/shift_zero.err \
-		|| { cat /tmp/shift_zero.err; return 1; }
+	"$QBE_DIR/qbe" -t i8086 -m large "$ssa" > "$asm" 2>$TMP/shift_zero.err \
+		|| { cat $TMP/shift_zero.err; return 1; }
 	! grep -E '^[[:space:]]*(shl|shr|sar) ' "$asm" >&2
 }
 
@@ -2735,8 +2801,8 @@ SSA
 # stores it names AX and reads DX too, so no other move may write DX before it.
 # With this many 16-bit values around the call, one did.
 run_call_dx_asm_probe() {
-	ssa=/tmp/call_dx.ssa
-	asm=/tmp/call_dx.asm
+	ssa=$TMP/call_dx.ssa
+	asm=$TMP/call_dx.asm
 	cat > "$ssa" <<'SSA'
 export function l $f(w %b, l %p0, l %p1) {
 @start
@@ -2807,8 +2873,8 @@ export function l $f(w %b, l %p0, l %p1) {
 SSA
 	for nopair in "" 1; do
 		env ${nopair:+QBE_NOPAIR=1} "$QBE_DIR/qbe" -t i8086 -m small "$ssa" \
-			> "$asm" 2>/tmp/call_dx.err \
-			|| { echo "qbe failed:"; cat /tmp/call_dx.err; return 1; }
+			> "$asm" 2>$TMP/call_dx.err \
+			|| { echo "qbe failed:"; cat $TMP/call_dx.err; return 1; }
 		awk '/call _h/ { p = 1; next }
 			p && /mov (dx|dl|dh),|xchg.*dx/ { exit }
 			p && /, dx$/ { ok = 1; exit }
@@ -2823,8 +2889,8 @@ SSA
 # slot below BP; QBE_NOPAIR=1 puts them back.  Nor do a mask, a shift, a
 # comparison, a product and a widened value.
 run_pair_asm_probe() {
-	ssa=/tmp/pair_asm.ssa
-	asm=/tmp/pair_asm.asm
+	ssa=$TMP/pair_asm.ssa
+	asm=$TMP/pair_asm.asm
 	cat > "$ssa" <<'SSA'
 export function w $at(l %self, l %i) {
 @start
@@ -2869,8 +2935,8 @@ export function l $widen(l %p) {
 }
 SSA
 	for m in compact large; do
-		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>/tmp/pair_asm.err \
-			|| { echo "qbe -m $m failed:"; cat /tmp/pair_asm.err; return 1; }
+		"$QBE_DIR/qbe" -t i8086 -m $m "$ssa" > "$asm" 2>$TMP/pair_asm.err \
+			|| { echo "qbe -m $m failed:"; cat $TMP/pair_asm.err; return 1; }
 		if grep '\[bp-' "$asm" | grep -v 'lea sp' >&2; then
 			echo "$m: a 32-bit value is in a slot" >&2
 			return 1
@@ -2889,12 +2955,12 @@ SSA
 # identical-bodied non-volatile funcs must optimize.
 run_volatile_global_asm_probe() {
 	src="$QBE_DIR/minic/dos/examples/volatile_global_probe.c"
-	ssa=/tmp/volatile_global_probe.ssa
-	asm=/tmp/volatile_global_probe.asm
-	"$QBE_DIR/minic/minic" -m medium < "$src" > "$ssa" 2>/tmp/volatile_global_probe.err \
-		|| { echo "minic failed:"; cat /tmp/volatile_global_probe.err; return 1; }
-	"$QBE_DIR/qbe" -t i8086 -m medium "$ssa" > "$asm" 2>/tmp/volatile_global_probe.err \
-		|| { echo "qbe failed:"; cat /tmp/volatile_global_probe.err; return 1; }
+	ssa=$TMP/volatile_global_probe.ssa
+	asm=$TMP/volatile_global_probe.asm
+	"$QBE_DIR/minic/minic" -m medium < "$src" > "$ssa" 2>$TMP/volatile_global_probe.err \
+		|| { echo "minic failed:"; cat $TMP/volatile_global_probe.err; return 1; }
+	"$QBE_DIR/qbe" -t i8086 -m medium "$ssa" > "$asm" 2>$TMP/volatile_global_probe.err \
+		|| { echo "qbe failed:"; cat $TMP/volatile_global_probe.err; return 1; }
 	fnops() {
 		awk -v fn="^_$1:" '$0~fn{p=1;next} /^_[A-Za-z]/{p=0} /^\.section/{p=0} p' "$asm" | grep -c 'word \['
 	}
@@ -2922,12 +2988,12 @@ run_volatile_global_asm_probe() {
 # identical-bodied plain twin.
 run_volatile_ptr_asm_probe() {
 	src="$QBE_DIR/minic/dos/examples/volatile_ptr_probe.c"
-	ssa=/tmp/volatile_ptr_probe.ssa
-	asm=/tmp/volatile_ptr_probe.asm
-	"$QBE_DIR/minic/minic" -m medium < "$src" > "$ssa" 2>/tmp/volatile_ptr_probe.err \
-		|| { echo "minic failed:"; cat /tmp/volatile_ptr_probe.err; return 1; }
-	"$QBE_DIR/qbe" -t i8086 -m medium "$ssa" > "$asm" 2>/tmp/volatile_ptr_probe.err \
-		|| { echo "qbe failed:"; cat /tmp/volatile_ptr_probe.err; return 1; }
+	ssa=$TMP/volatile_ptr_probe.ssa
+	asm=$TMP/volatile_ptr_probe.asm
+	"$QBE_DIR/minic/minic" -m medium < "$src" > "$ssa" 2>$TMP/volatile_ptr_probe.err \
+		|| { echo "minic failed:"; cat $TMP/volatile_ptr_probe.err; return 1; }
+	"$QBE_DIR/qbe" -t i8086 -m medium "$ssa" > "$asm" 2>$TMP/volatile_ptr_probe.err \
+		|| { echo "qbe failed:"; cat $TMP/volatile_ptr_probe.err; return 1; }
 	fnops() {
 		awk -v fn="^_$1:" '$0~fn{p=1;next} /^_[A-Za-z]/{p=0} /^\.section/{p=0} p' "$asm" | grep -c 'word \['
 	}
@@ -2953,12 +3019,12 @@ run_volatile_ptr_asm_probe() {
 # than its identical-bodied plain twin.
 run_volatile_struct_asm_probe() {
 	src="$QBE_DIR/minic/dos/examples/volatile_struct_probe.c"
-	ssa=/tmp/volatile_struct_probe.ssa
-	asm=/tmp/volatile_struct_probe.asm
-	"$QBE_DIR/minic/minic" -m medium < "$src" > "$ssa" 2>/tmp/volatile_struct_probe.err \
-		|| { echo "minic failed:"; cat /tmp/volatile_struct_probe.err; return 1; }
-	"$QBE_DIR/qbe" -t i8086 -m medium "$ssa" > "$asm" 2>/tmp/volatile_struct_probe.err \
-		|| { echo "qbe failed:"; cat /tmp/volatile_struct_probe.err; return 1; }
+	ssa=$TMP/volatile_struct_probe.ssa
+	asm=$TMP/volatile_struct_probe.asm
+	"$QBE_DIR/minic/minic" -m medium < "$src" > "$ssa" 2>$TMP/volatile_struct_probe.err \
+		|| { echo "minic failed:"; cat $TMP/volatile_struct_probe.err; return 1; }
+	"$QBE_DIR/qbe" -t i8086 -m medium "$ssa" > "$asm" 2>$TMP/volatile_struct_probe.err \
+		|| { echo "qbe failed:"; cat $TMP/volatile_struct_probe.err; return 1; }
 	fnops() {
 		awk -v fn="^_$1:" '$0~fn{p=1;next} /^_[A-Za-z]/{p=0} /^\.section/{p=0} p' "$asm" | grep -c 'word \['
 	}
@@ -2984,12 +3050,12 @@ run_volatile_struct_asm_probe() {
 # local pair adds coverage of a direct volatile LOCAL struct.
 run_volatile_direct_asm_probe() {
 	src="$QBE_DIR/minic/dos/examples/volatile_direct_probe.c"
-	ssa=/tmp/volatile_direct_probe.ssa
-	asm=/tmp/volatile_direct_probe.asm
-	"$QBE_DIR/minic/minic" -m medium < "$src" > "$ssa" 2>/tmp/volatile_direct_probe.err \
-		|| { echo "minic failed:"; cat /tmp/volatile_direct_probe.err; return 1; }
-	"$QBE_DIR/qbe" -t i8086 -m medium "$ssa" > "$asm" 2>/tmp/volatile_direct_probe.err \
-		|| { echo "qbe failed:"; cat /tmp/volatile_direct_probe.err; return 1; }
+	ssa=$TMP/volatile_direct_probe.ssa
+	asm=$TMP/volatile_direct_probe.asm
+	"$QBE_DIR/minic/minic" -m medium < "$src" > "$ssa" 2>$TMP/volatile_direct_probe.err \
+		|| { echo "minic failed:"; cat $TMP/volatile_direct_probe.err; return 1; }
+	"$QBE_DIR/qbe" -t i8086 -m medium "$ssa" > "$asm" 2>$TMP/volatile_direct_probe.err \
+		|| { echo "qbe failed:"; cat $TMP/volatile_direct_probe.err; return 1; }
 	fnops() {
 		awk -v fn="^_$1:" '$0~fn{p=1;next} /^_[A-Za-z]/{p=0} /^\.section/{p=0} p' "$asm" | grep -c 'word \['
 	}
@@ -3018,13 +3084,13 @@ run_volatile_direct_asm_probe() {
 # loadfw/storefw.
 run_volatile_copy_asm_probe() {
 	src="$QBE_DIR/minic/dos/examples/volatile_copy_probe.c"
-	ssa=/tmp/volatile_copy_probe.ssa
-	asm=/tmp/volatile_copy_probe.asm
-	"$QBE_DIR/minic/minic" -m medium < "$src" > "$ssa" 2>/tmp/volatile_copy_probe.err \
-		|| { echo "minic failed:"; cat /tmp/volatile_copy_probe.err; return 1; }
+	ssa=$TMP/volatile_copy_probe.ssa
+	asm=$TMP/volatile_copy_probe.asm
+	"$QBE_DIR/minic/minic" -m medium < "$src" > "$ssa" 2>$TMP/volatile_copy_probe.err \
+		|| { echo "minic failed:"; cat $TMP/volatile_copy_probe.err; return 1; }
 	# qbe must still accept + lower the volatile copy (no crash, no reorder).
-	"$QBE_DIR/qbe" -t i8086 -m medium "$ssa" > "$asm" 2>/tmp/volatile_copy_probe.err \
-		|| { echo "qbe failed:"; cat /tmp/volatile_copy_probe.err; return 1; }
+	"$QBE_DIR/qbe" -t i8086 -m medium "$ssa" > "$asm" 2>$TMP/volatile_copy_probe.err \
+		|| { echo "qbe failed:"; cat $TMP/volatile_copy_probe.err; return 1; }
 	# Extract a function body from the .ssa by name (literal "$NAME(" match).
 	fnbody() {
 		awk -v fn="\$$1(" 'index($0,fn){p=1} p{print} p&&/^}/{exit}' "$ssa"
@@ -3307,10 +3373,8 @@ done
 # §7r (Phase-6 libstub retirement, the stevie libc surface): the wider
 # str/ctype/stdlib fill a normal minic program (stevie) needs beyond §7q's
 # printf/malloc — strncmp/strchr/strrchr/strcat/strncpy, the ctype family,
-# and atoi/getenv/system/signal/exit.  dos_libc.c implements the real ones and
-# matches libstub's stubs (atoi->0, getenv->NULL, system->0, signal->NULL) so
-# the libstub-free build stays behavior-identical to the interactively-verified
-# libstub stevie.  Same 4-way gate as the printf probe: small + medium ×
+# and system/exit.  dos_libc.c implements the real ones and matches libstub's
+# system stub.  atoi/getenv/signal are real only there: see stdlib_probe.  Same 4-way gate as the printf probe: small + medium ×
 # {libstub anchor (libstub's own str/ctype/atoi/...), libstub-free (dos_libc.c
 # fill)}, all diffing ONE golden — bug-loud: a wrong range, a non-matching
 # stub, or a missing libc symbol (fails the link) all diff the golden.  getc
@@ -3462,6 +3526,7 @@ run "stevie.exe size (<= ${STEVIE_BUDGET}B)" \
 	run_stevie_size "$STEVIE_BUDGET"
 
 echo
+echo "$pass $fail $skip" > "$TMP/counts"
 total=$((pass + fail))
 if [ "$fail" -eq 0 ]; then
 	if [ "$skip" -gt 0 ]; then

@@ -200,7 +200,7 @@ foldflt(Con *res, int op, int w, Con *cl, Con *cr)
 		case Oswtof: xd = T.wordsz == 2 ? (int16_t)cl->bits.i : (int32_t)cl->bits.i; break;
 		case Ouwtof: xd = T.wordsz == 2 ? (uint16_t)cl->bits.i : (uint32_t)cl->bits.i; break;
 		case Osltof: xd = (int64_t)cl->bits.i; break;
-		case Oultof: xd = (uint64_t)cl->bits.i; break;
+		case Oultof: xd = T.wordsz == 2 ? (uint32_t)cl->bits.i : (uint64_t)cl->bits.i; break;
 		case Oexts: xd = cl->bits.s; break;
 		case Ocast: xd = ld; break;
 		default: die("unreachable");
@@ -219,7 +219,7 @@ foldflt(Con *res, int op, int w, Con *cl, Con *cr)
 		case Oswtof: xs = T.wordsz == 2 ? (int16_t)cl->bits.i : (int32_t)cl->bits.i; break;
 		case Ouwtof: xs = T.wordsz == 2 ? (uint16_t)cl->bits.i : (uint32_t)cl->bits.i; break;
 		case Osltof: xs = (int64_t)cl->bits.i; break;
-		case Oultof: xs = (uint64_t)cl->bits.i; break;
+		case Oultof: xs = T.wordsz == 2 ? (uint32_t)cl->bits.i : (uint64_t)cl->bits.i; break;
 		case Otruncd: xs = cl->bits.d; break;
 		case Ocast: xs = ls; break;
 		default: die("unreachable");

@@ -49,10 +49,10 @@ Restored runtime mask: 0xBB
 PASS: PIC mask test successful!
 
 === PIC Timer Interrupt Test ===
-Starting tick count: 6188
+Starting tick count: N
 Waiting 1 second (100 ticks at 100 Hz)...
-Final tick count: 6612
-Ticks elapsed: 424
+Final tick count: N
+Ticks elapsed: N
 
 PASS: Timer interrupts working!
 

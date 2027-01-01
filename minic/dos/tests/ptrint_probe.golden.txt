@@ -1,0 +1,7 @@
+size   11
+limits 111
+static 11
+stack  11
+string 11
+signed 1
+ptrint_probe done
