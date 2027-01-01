@@ -252,16 +252,14 @@ U32 sf_div(U32 a, U32 b)
 	return sf_round_pack(sign, exp, sig, guard, sticky);
 }
 
-/* Signed 32-bit int -> float (round-to-nearest-even). */
-U32 sf_from_int(S32 v)
+/* Sign and 32-bit magnitude -> float (round-to-nearest-even). */
+static U32 sf_from_mag(int sign, U32 u)
 {
-	int sign, exp, L, sh, guard, sticky;
-	U32 u, sig;
+	int exp, L, sh, guard, sticky;
+	U32 sig;
 
-	if (v == 0)
+	if (u == 0)
 		return 0;
-	sign = (v < 0) ? 1 : 0;
-	u = sign ? (~(U32)v + 1) : (U32)v;   /* magnitude; correct for INT_MIN */
 	L = topbit(u);
 	exp = 127 + L;
 	if (L <= 23) {
@@ -275,6 +273,18 @@ U32 sf_from_int(S32 v)
 		sticky = (u & (B(sh - 1) - 1)) != 0;
 	}
 	return sf_round_pack(sign, exp, sig, guard, sticky);
+}
+
+U32 sf_from_int(S32 v)
+{
+	if (v < 0)
+		return sf_from_mag(1, ~(U32)v + 1);  /* correct for INT_MIN */
+	return sf_from_mag(0, (U32)v);
+}
+
+U32 sf_from_uint(U32 v)
+{
+	return sf_from_mag(0, v);
 }
 
 /* float -> signed 32-bit int, truncating toward zero. */
@@ -297,6 +307,18 @@ S32 sf_to_int(U32 a)
 	sh = e - 23;
 	v = (sh >= 0) ? (m << sh) : (m >> (-sh));
 	return sign ? -(S32)v : (S32)v;
+}
+
+/* float -> unsigned 32-bit int.  Only 2^31 and up differ from sf_to_int. */
+U32 sf_to_uint(U32 a)
+{
+	int e = EXP_OF(a);
+
+	if (SIGN_OF(a) || e < 127 + 31 || sf_is_nan(a))
+		return (U32)sf_to_int(a);
+	if (e >= 127 + 32)                   /* out of range -> clamp */
+		return 0xFFFFFFFFUL;
+	return (FRAC_OF(a) | IMPLICIT) << 8;
 }
 
 /* Compare: -1 (a<b), 0 (a==b), 1 (a>b), 2 (unordered: a or b is NaN). */

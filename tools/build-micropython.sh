@@ -179,6 +179,7 @@ ALL_SRCS=("${CORE_SRCS[@]}" "${PORT_SRCS[@]}" "${SOFTFLOAT_SRC[@]}")
 # $FARDATA_DEF/$MP_LIBC_DEFS/$MP_EXTRA_CPPFLAGS word-split on purpose.
 MP_CPPFLAGS=(-nostdinc -DDOS -D__TURBOC__ $FARDATA_DEF $MP_LIBC_DEFS
 	"-DMP_GC_HEAP2_SIZE=$MP_HEAP2_SIZE"
+	-DMICROPY_BYTES_PER_GC_BLOCK=16L
 	$MP_EXTRA_CPPFLAGS
 	"-I$DOSPORT" "-I$STUB" "-I$INC_DIR" "-I$MP" "-I$GENHDR")
 
@@ -192,6 +193,13 @@ fi
 echo "=== Compiling ${#ALL_SRCS[@]} TUs (${#CORE_SRCS[@]} core + ${#PORT_SRCS[@]} port + ${#SOFTFLOAT_SRC[@]} softfloat) [model=$MODEL${FARSTATIC_FLAG:+, far-static-data}] ==="
 
 pass_objs=()
+# MicroPython takes size_t to be as wide as mp_int_t; here it is 16 bits and
+# mp_int_t 32.  Two of its constants, made of sizeofs, are then negated or
+# complemented at 16 bits and widened: -MP_OBJ_ITER_BUF_NSLOTS is 65532, and
+# ~(MICROPY_BYTES_PER_GC_BLOCK - 1) clears a far pointer's segment.  The second
+# has an override (MP_CPPFLAGS); the first gets a cast to int where it expands.
+ITER_SLOTS='((sizeof(mp_obj_iter_buf_t) + sizeof(mp_obj_t) - 1) / sizeof(mp_obj_t))'
+
 fail=()
 for f in "${ALL_SRCS[@]}"; do
 	base=$(basename "$f" .c)
@@ -207,7 +215,11 @@ for f in "${ALL_SRCS[@]}"; do
 			"$f" 2>"$err" > "$OUT_DIR/$base.raw.c"; then
 		fail+=("$base (cpp)"); [ $KEEP_GOING -eq 0 ] && { echo "FAIL cpp: $base"; cat "$err"; exit 1; }; continue
 	fi
-	tr -d '\r\032' < "$OUT_DIR/$base.raw.c" | sed "$NORMALIZE" > "$pp"
+	tr -d '\r\032' < "$OUT_DIR/$base.raw.c" | sed "$NORMALIZE" \
+		| sed "s:$ITER_SLOTS:((int)&):g" > "$pp"
+	if [ "$base" = "emitbc" ] && ! grep -qF -- "-((int)$ITER_SLOTS)" "$pp"; then
+		echo "FAIL: emitbc.c's -MP_OBJ_ITER_BUF_NSLOTS is not as expected"; exit 1
+	fi
 	if [ "$base" = "main" ] && [ "$MP_STACK_LIMIT" != "8192" ]; then
 		sed "s/mp_stack_set_limit(8192);/mp_stack_set_limit($MP_STACK_LIMIT);/" "$pp" > "$pp.tmp"
 		mv "$pp.tmp" "$pp"

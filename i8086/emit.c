@@ -4639,12 +4639,14 @@ emitins(Ins *i, Fn *fn, FILE *f)
 	 * (3) Integer <-> floating point conversions.
 	 *   int -> float   : _sf_from_int (signed 32-bit -> Ks, result DX:AX)
 	 *   float -> int   : _sf_to_int   (Ks -> signed 32-bit, low word to Kw)
+	 *   an unsigned 32-bit int: _sf_from_uint, _sf_to_uint
 	 * Double-precision conversions die.
 	 */
 	switch (i->op) {
 	case Oswtof:   /* signed 16-bit -> float */
 	case Ouwtof:   /* unsigned 16-bit -> float */
 	case Osltof:   /* signed 32-bit -> float */
+	case Oultof:   /* unsigned 32-bit -> float */
 		r0 = i->arg[0];
 		if (i->cls == Kd)
 			die("i8086: int->double not implemented — single-precision soft-float only");
@@ -4660,12 +4662,12 @@ emitins(Ins *i, Fn *fn, FILE *f)
 
 		/* Build the signed 32-bit argument in DX:AX (saved copies of the
 		 * caller's AX/DX are already on the stack, so AX/DX are free). */
-		if (i->op == Osltof) {
+		if (i->op == Osltof || i->op == Oultof) {
 			if (rtype(r0) == RSlot) {
 				fprintf(f, "\tmov ax, word [bp%+ld]\n", (long)slot(r0, fn));
 				fprintf(f, "\tmov dx, word [bp%+ld]\n", (long)slot(r0, fn) + 2);
 			} else
-				die("i8086: sltof source must be slot-resident");
+				die("i8086: ltof source must be slot-resident");
 		} else {
 			if (rtype(r0) == RSlot)
 				fprintf(f, "\tmov ax, word [bp%+ld]\n", (long)slot(r0, fn));
@@ -4681,7 +4683,8 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		}
 		fprintf(f, "\tpush dx\n");
 		fprintf(f, "\tpush ax\n");
-		fprintf(f, "\tcall%s _sf_from_int\n", sf_farcall() ? " far" : "");
+		fprintf(f, "\tcall%s _sf_from_%sint\n", sf_farcall() ? " far" : "",
+			i->op == Oultof ? "u" : "");
 		fprintf(f, "\tadd sp, 4\n");
 		fprintf(f, "\tmov word [bp%+ld], ax\n", (long)slot(i->to, fn));
 		fprintf(f, "\tmov word [bp%+ld], dx\n", (long)slot(i->to, fn) + 2);
@@ -4692,11 +4695,8 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		}
 		return;
 
-	case Oultof:
-		die("i8086: unsigned-32->float not implemented (sf_from_int is signed) — single-precision soft-float only");
-
-	case Ostosi:   /* float -> signed int (low word) */
-	case Ostoui:   /* float -> unsigned int (low word); truncation matches */
+	case Ostosi:   /* float -> signed int */
+	case Ostoui:   /* float -> unsigned int; for a Kw the low word is the same */
 		r0 = i->arg[0];
 		{
 		int dst_in_ax_t = (rtype(i->to) == RTmp && i->to.val == RAX);
@@ -4712,7 +4712,8 @@ emitins(Ins *i, Fn *fn, FILE *f)
 		if (save_dx_t) fprintf(f, "\tpush dx\n");
 
 		emit_push_long(r0, fn, f);   /* the Ks operand (slot) */
-		fprintf(f, "\tcall%s _sf_to_int\n", sf_farcall() ? " far" : "");
+		fprintf(f, "\tcall%s _sf_to_%sint\n", sf_farcall() ? " far" : "",
+			i->op == Ostoui && i->cls == Kl ? "u" : "");
 		fprintf(f, "\tadd sp, 4\n");
 
 		/* Result S32 in DX:AX.  A Kw destination takes the low word (AX);
