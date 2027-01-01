@@ -229,6 +229,12 @@ RUNTIME_TESTS=(
 	"minic/dos/examples/conv_probe.c:minic/dos/tests/conv_probe.golden.txt:compact"
 	"minic/dos/examples/conv_probe.c:minic/dos/tests/conv_probe.golden.txt:large"
 	"minic/dos/examples/conv_probe.c:minic/dos/tests/conv_probe.golden.txt:huge"
+	# uintptr_t is as wide as a data pointer, SIZE_MAX as size_t.
+	"minic/dos/examples/ptrint_probe.c:minic/dos/tests/ptrint_probe.golden.txt:small"
+	"minic/dos/examples/ptrint_probe.c:minic/dos/tests/ptrint_probe.golden.txt:medium"
+	"minic/dos/examples/ptrint_probe.c:minic/dos/tests/ptrint_probe.golden.txt:compact"
+	"minic/dos/examples/ptrint_probe.c:minic/dos/tests/ptrint_probe.golden.txt:large"
+	"minic/dos/examples/ptrint_probe.c:minic/dos/tests/ptrint_probe.golden.txt:huge"
 	# GVN took a long that is 1 or 0 by a branch for the branch's 16-bit
 	# condition (copy.c, phicopyref): its high half was garbage, `return s`
 	# included.  Found by rustc_codegen_qbe (f64 as f32, inlined).

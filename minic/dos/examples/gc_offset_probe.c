@@ -22,7 +22,6 @@
  *   "off=N a4=0  *** NOT 4-ALIGNED — GC SCAN MISSES IT ***".  Final ALL-4-ALIGNED
  *   or MISALIGNED.
  */
-#define FAR_DATA 1
 #define DOS_FAR_DATA 1
 
 #include <stdio.h>

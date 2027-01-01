@@ -14,3 +14,4 @@ WRAPPED="$W/wrapped"
 # Build-dir / exe prefix so the per-test build/examples/<name> dirs are
 # recognisable (and never collide with a gate probe of the same name).
 PFX="gd_"
+. "$Q/tools/model-defs.sh"

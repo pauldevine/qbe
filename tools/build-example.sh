@@ -113,6 +113,7 @@ if [ "${#SOURCES[@]}" -eq 0 ]; then
 fi
 
 QBE_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+. "$QBE_DIR/tools/model-defs.sh"
 for i in "${!SOURCES[@]}"; do
 	src="${SOURCES[$i]}"
 	if [ ! -f "$src" ]; then
@@ -174,7 +175,7 @@ compile_unit() {
 # program's main() is renamed and dos_shim.c's main() (which runs vfs_init()
 # before tail-calling it) sequences the VFS/console bring-up first.
 pp="$OUT_DIR/$unit_base.pp.c"
-cpp -P -nostdinc -isysroot/var/empty -DDOS -D__TURBOC__ ${EXAMPLE_DEFS:-} \
+cpp -P -nostdinc -isysroot/var/empty -DDOS -D__TURBOC__ $MODEL_DEFS ${EXAMPLE_DEFS:-} \
 	"-I$INC_DIR" "-I$(dirname "$unit_src")" \
 	"$unit_src" 2>>"$ERR" | tr -d '\r\032' | sed "$NORMALIZE_TYPES" > "$pp"
 "$MINIC" -m "$MODEL" $MINIC_NEAR_FLAG < "$pp" > "$OUT_DIR/$unit_base.ssa" 2>>"$ERR"
@@ -308,7 +309,7 @@ if [ "$NO_LIBSTUB" = 1 ]; then
 	# -> asm_to_omf -> nasm into <out-dir>/<obj-base>.obj.
 	compile_newlibc_unit() {
 		local unit_src="$1" unit_base="$2" outd="$3"
-		clang -E -P -nostdinc -DDOS -D__ia16__ -DNO_LIBSTUB \
+		clang -E -P -nostdinc -DDOS -D__ia16__ $MODEL_DEFS -DNO_LIBSTUB \
 			"-I$SHIM" "-I$INC_DIR" \
 			"-I$NL/include" "-I$NL/drivers" "-I$NL/libgloss" "-I$NL/vfs" \
 			"$unit_src" 2>>"$ERR" \
@@ -359,7 +360,8 @@ if [ "$NO_LIBSTUB" = 1 ]; then
 			local f
 			for f in "${NL_SUPPORT[@]}" "$DOS_DIR"/*.asm \
 				"$MINIC" "$QBE" "$QBE_DIR/tools/asm_to_omf.py" \
-				"$QBE_DIR/tools/near_to_far_rt.py" "$0"; do
+				"$QBE_DIR/tools/near_to_far_rt.py" \
+				"$QBE_DIR/tools/model-defs.sh" "$0"; do
 				[ -e "$f" ] && stat -f '%N %z %m' "$f"
 			done
 			find "$SHIM" "$NL/include" "$NL/drivers" "$NL/libgloss" \

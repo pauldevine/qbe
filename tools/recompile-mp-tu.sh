@@ -39,7 +39,8 @@ MP_EXTRA_CPPFLAGS=${MP_EXTRA_CPPFLAGS:-}
 NORMALIZE='s/\bunsigned short int\b/unsigned short/g;s/\bunsigned long int\b/unsigned long/g;s/\bsigned short int\b/short/g;s/\bsigned long int\b/long/g;s/\blong long int\b/long long/g;s/\blong int\b/long/g;s/\bshort int\b/short/g;s/\bsigned char\b/char/g;s/\bsigned long long\b/long long/g;s/\bsigned long\b/long/g;s/\bsigned int\b/int/g'
 # This and MICROPY_BYTES_PER_GC_BLOCK: see build-micropython.sh.
 ITER_SLOTS='((sizeof(mp_obj_iter_buf_t) + sizeof(mp_obj_t) - 1) / sizeof(mp_obj_t))'
-clang -E -P -nostdinc -DDOS -D__TURBOC__ -DDOS_FAR_DATA=1 -DFAR_DATA=1 \
+. tools/model-defs.sh
+clang -E -P -nostdinc -DDOS -D__TURBOC__ $MODEL_DEFS -DDOS_FAR_DATA=1 \
   -DMICROPY_BYTES_PER_GC_BLOCK=16L \
   $MP_EXTRA_CPPFLAGS \
   "-I$DOSPORT" "-I$STUB" "-I$INC_DIR" "-I$MP" "-I$GENHDR" "$src" 2>"$OUT_DIR/$base.err" > "$OUT_DIR/$base.raw.c"

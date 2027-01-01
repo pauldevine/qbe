@@ -29,10 +29,6 @@
  *   per-collection live/free census.
  */
 
-/* A far pointer needs the 32-bit uintptr_t (stdint.h #else gives 16-bit).
- * build-example.sh doesn't pass -DFAR_DATA (only build-micropython.sh does), so
- * self-define under far-data builds.  Harmless under medium (near, 2-byte). */
-#define FAR_DATA 1
 #define DOS_FAR_DATA 1
 
 #include <stdio.h>

@@ -35,6 +35,8 @@ Reading the results:
   headers, nested functions, `_BitInt`, `_Complex`, vector types,
   `__int128`, x86 `fenv_t`) — noise for this target, but a class that
   shows up many times is worth a look.
+- `wrap.sh` expands the headers, so the wrapped text belongs to one memory
+  model: re-run it with `MODEL=<model>` before a far-data sweep.
 - `results.txt` `ABORT`/`FAIL` on a test that compiled cleanly is either a
   miscompile or a test that silently assumes a 32-bit `int` (no dg marker,
   e.g. a `0x7fffffff` constant).  Check the source before chasing it; the
