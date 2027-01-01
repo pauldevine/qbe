@@ -13,6 +13,7 @@
 #define NFDS 20
 #define FD_EOF 1
 #define FD_ERR 2
+#define FD_TEXT 4
 extern unsigned char dos_fdflags[NFDS];
 
 static int ends_in(const char *s, const char *ext)
@@ -148,7 +149,8 @@ int dup2(int fd, int fd2)
 		return -1;
 	}
 	if (fd2 >= 0 && fd2 < NFDS)
-		dos_fdflags[fd2] = 0;
+		dos_fdflags[fd2] = fd >= 0 && fd < NFDS ?
+		    dos_fdflags[fd] & FD_TEXT : 0;
 	return fd2;
 }
 
@@ -198,7 +200,7 @@ int ferror(FILE *fp)
 void clearerr(FILE *fp)
 {
 	if (fp->_file < NFDS)
-		dos_fdflags[fp->_file] = 0;
+		dos_fdflags[fp->_file] &= FD_TEXT;
 }
 
 int fileno(FILE *fp)

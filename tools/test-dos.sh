@@ -241,6 +241,12 @@ RUNTIME_TESTS=(
 	"minic/dos/examples/stdlib_probe.c:minic/dos/tests/stdlib_probe.golden.txt:compact"
 	"minic/dos/examples/stdlib_probe.c:minic/dos/tests/stdlib_probe.golden.txt:large"
 	"minic/dos/examples/stdlib_probe.c:minic/dos/tests/stdlib_probe.golden.txt:huge"
+	"minic/dos/examples/ck_start_probe.c:minic/dos/tests/ck_start_probe.golden.txt:compact"
+	"minic/dos/examples/ck_start_probe.c:minic/dos/tests/ck_start_probe.golden.txt:large"
+	"minic/dos/examples/ck_start_probe.c:minic/dos/tests/ck_start_probe.golden.txt:huge"
+	"minic/dos/examples/ck_malloc_probe.c:minic/dos/tests/ck_malloc_probe.golden.txt:compact"
+	"minic/dos/examples/ck_malloc_probe.c:minic/dos/tests/ck_malloc_probe.golden.txt:large"
+	"minic/dos/examples/ck_malloc_probe.c:minic/dos/tests/ck_malloc_probe.golden.txt:huge"
 	"minic/dos/examples/ck_libc_probe.c:minic/dos/tests/ck_libc_probe.golden.txt:small"
 	"minic/dos/examples/ck_libc_probe.c:minic/dos/tests/ck_libc_probe.golden.txt:medium"
 	"minic/dos/examples/ck_libc_probe.c:minic/dos/tests/ck_libc_probe.golden.txt:compact"
@@ -534,6 +540,11 @@ RUNTIME_TESTS=(
 	"minic/dos/examples/near_globals_probe.c:minic/dos/tests/near_globals_probe.golden.txt:compact"
 	"minic/dos/examples/near_globals_probe.c:minic/dos/tests/near_globals_probe.golden.txt:large"
 	"minic/dos/examples/near_globals_probe.c:minic/dos/tests/near_globals_probe.golden.txt:huge"
+	"minic/dos/examples/near_object_probe.c:minic/dos/tests/near_object_probe.golden.txt:small"
+	"minic/dos/examples/near_object_probe.c:minic/dos/tests/near_object_probe.golden.txt:medium"
+	"minic/dos/examples/near_object_probe.c:minic/dos/tests/near_object_probe.golden.txt:compact"
+	"minic/dos/examples/near_object_probe.c:minic/dos/tests/near_object_probe.golden.txt:large"
+	"minic/dos/examples/near_object_probe.c:minic/dos/tests/near_object_probe.golden.txt:huge"
 	"minic/dos/examples/file_fnptr_probe.c:minic/dos/tests/file_fnptr_probe.golden.txt:small"
 	"minic/dos/examples/file_fnptr_probe.c:minic/dos/tests/file_fnptr_probe.golden.txt:medium"
 	"minic/dos/examples/file_fnptr_probe.c:minic/dos/tests/file_fnptr_probe.golden.txt:compact"
@@ -926,7 +937,8 @@ stage_runtime_case() {
 	cp "$exe" "$staged"
 	# Optional 4th arg = host file fed as DOS stdin (3rd manifest field);
 	# absent → empty field → no redirect in run-dos-batch.sh.
-	printf '%s\t%s\t%s\n' "$staged" "$BATCH_DIR/c$ncases.out" "$stdin" >> "$MANIFEST"
+	# Optional 6th arg = the program's command line (4th manifest field).
+	printf '%s\t%s\t%s\t%s\n' "$staged" "$BATCH_DIR/c$ncases.out" "${stdin:--}" "${6:-}" >> "$MANIFEST"
 	CASE_DESC[$ncases]="$desc"
 	CASE_GOLDEN[$ncases]="$golden"
 	CASE_OUT[$ncases]="$BATCH_DIR/c$ncases.out"
@@ -1025,9 +1037,14 @@ build_runtime_probe() {
 		ngflag="--near-globals"
 		extra="$QBE_DIR/minic/dos/examples/near_globals_probe2.c" ;;
 	esac
+	# `__near` objects, read through DS by an assembly file.
+	case "$base" in near_object_probe)
+		ngflag="--near-globals"
+		extra="$QBE_DIR/minic/dos/examples/near_object_probe.asm" ;;
+	esac
 	# C-Kermit's libc fill, built as C-Kermit is.
 	ckflag=""
-	case "$base" in ck_libc_probe)
+	case "$base" in ck_libc_probe|ck_start_probe|ck_malloc_probe)
 		ckflag="--ckermit"
 		case "$model" in compact|large|huge) ngflag="--near-globals" ;; esac ;;
 	esac
@@ -3183,8 +3200,11 @@ for entry in "${RUNTIME_TESTS[@]}"; do
 	model="${rest##*:}"
 	base="$(basename "$src" .c)"
 	if prep "$model runtime ($base)" build_runtime_probe "$src" "$model"; then
+		args=""
+		case "$base" in ck_start_probe) args='--safe -l "a b" c\"d\" x""y' ;; esac
 		stage_runtime_case "$model runtime ($base)" \
-			"$QBE_DIR/build/examples/$base/$base.exe" "$QBE_DIR/$golden"
+			"$QBE_DIR/build/examples/$base/$base.exe" "$QBE_DIR/$golden" \
+			"" "" "$args"
 	fi
 done
 

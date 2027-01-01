@@ -75,6 +75,7 @@ if [ -n "${DOS_STDIN:-}" ]; then
 	fi
 	REDIR_IN="< IN.TXT "
 fi
+# $DOS_ARGS: the program's command line.
 
 cleanup() {
 	rm -f "$SHORT_PATH" "$OUT_PATH" "$DONE_PATH" "$IN_PATH"
@@ -93,7 +94,7 @@ cat > "$CONF" <<EOF
 [autoexec]
 mount c "$EXE_DIR"
 c:
-$SHORT_NAME ${REDIR_IN}> OUT.TXT
+$SHORT_NAME ${DOS_ARGS:-} ${REDIR_IN}> OUT.TXT
 echo done > DONE.TXT
 exit
 EOF

@@ -1684,6 +1684,34 @@ varh_index(char *v)
 
 char glonear[NGlo];  /* -G: slot was accessed DS-relative, must stay in DGROUP */
 
+/* Objects declared `T __near name`: their storage stays in DGROUP whatever
+ * their size, so assembly code may reach them through DS.  Only the placement
+ * changes; C code reaches the object as its type says. */
+enum { NNearPin = 256 };
+static char nearpin[NNearPin][NString];
+static int nnearpin;
+
+static int
+near_pinned(char *v)
+{
+	int i;
+
+	for (i = 0; i < nnearpin; i++)
+		if (strcmp(nearpin[i], v) == 0)
+			return 1;
+	return 0;
+}
+
+static void
+near_pin(char *v)
+{
+	if (near_pinned(v))
+		return;
+	if (nnearpin == NNearPin)
+		die("too many __near objects");
+	strcpy(nearpin[nnearpin++], v);
+}
+
 /* -G: 1 when Symb `s` (a Glo/Ext object, NOT an address) qualifies for a
  * DGROUP-resident near access.  See NEAR_GLOBAL_MAX. */
 static int
@@ -2195,6 +2223,8 @@ maybe_mark_huge_global(int idx, char *symname, int total_bytes)
 	if (memmodel != MHuge) return 0;
 	if (total_bytes <= 65536) return 0;
 	if (symname == 0 || symname[0] == 0) return 0;
+	if (near_pinned(symname))
+		die("__near object does not fit in DGROUP");
 	n = snprintf(glosec[idx], sizeof glosec[idx], "_HUGE_%s", symname);
 	if (n < 0 || n >= (int)sizeof glosec[idx])
 		die("huge-section name too long");
@@ -2236,6 +2266,8 @@ emit_static_local(char *name, unsigned sym_ctyp, int isarray, char *init_buf)
 	ini[nglo] = alloc(strlen(init_buf) + 1);
 	strcpy(ini[nglo], init_buf);
 	strcpy(gloname[nglo], mangled);
+	if (near_pinned(name))
+		near_pin(mangled);
 	glostatic[nglo] = 1;  /* function-local static: internal linkage (§6b) */
 	/* A static local shadows any file-scope binding of the same name: route
 	 * the SOURCE name through the block-scope renamer (§7d) so body uses
@@ -12399,6 +12431,18 @@ yylex_inner()
 		    strcmp(v, "__restrict__") == 0)
 			return yylex_inner();
 
+		/* `T __near name`: pin the object in DGROUP (near_pin) and
+		 * drop the keyword.  Before a `*` it would make a 2-byte
+		 * pointer, which only the near-data models have. */
+		if (strcmp(v, "__near") == 0) {
+			i = yylex_inner();
+			if (i == IDENT)
+				near_pin(yylval.n->u.v);
+			else if (i != '*' || !NEAR_DATA())
+				die("__near is only supported directly before the name of an object");
+			return i;
+		}
+
 		for (i=0; kwds[i].s; i++)
 			if (strcmp(v, kwds[i].s) == 0) {
 				/* A type keyword (int/char/struct/...) starts a
@@ -12645,6 +12689,8 @@ glo_goes_far(int i)
 		return 0;
 	if (gloname[i][0] == 0)   /* anonymous: move string literals only */
 		return strncmp(ini[i], "{ b \"", 5) == 0;
+	if (near_pinned(gloname[i]))
+		return 0;
 	h = varh_index(gloname[i]);
 	if (h >= 0 && varh[h].glo == i && !varh[h].isextern && !varh[h].isarray)
 		return SIZE(varh[h].ctyp) >= NEAR_GLOBAL_MAX;

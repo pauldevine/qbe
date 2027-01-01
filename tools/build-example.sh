@@ -38,6 +38,10 @@ NEAR_GLOBALS=0
 # (minic/dos/ckermit/libc), the runtime tools/build-ckermit.sh needs.  The
 # runtime's own files then get -DCK_LIBC, which leaves out what the fill has.
 CKERMIT=0
+# --name: the program's name (default: the first source's).  --stack-size:
+# bytes, inside DGROUP.  A source may also be an .obj that is ready to link.
+NAME=""
+STACK_SIZE=8192
 LIBSTUB_EXPLICIT=0   # 1 once --libstub / --no-libstub forces a choice
 SOURCES=()
 for arg in "$@"; do
@@ -45,12 +49,14 @@ for arg in "$@"; do
 		--model=*) MODEL="${arg#--model=}" ;;
 		--softfloat) SOFTFLOAT=1 ;;
 		--split-stack) SPLITSTACK=1 ;;
+		--name=*) NAME="${arg#--name=}" ;;
+		--stack-size=*) STACK_SIZE="${arg#--stack-size=}" ;;
 		--near-globals) NEAR_GLOBALS=1 ;;
 		--ckermit) CKERMIT=1; NO_LIBSTUB=1; LIBSTUB_EXPLICIT=1 ;;
 		--libstub) NO_LIBSTUB=0; LIBSTUB_EXPLICIT=1 ;;
 		--no-libstub) NO_LIBSTUB=1; LIBSTUB_EXPLICIT=1 ;;
 		-h|--help)
-			echo "usage: $0 [--model=<tiny|small|medium|compact|large|huge>] [--softfloat] [--split-stack] [--near-globals] [--ckermit] [--libstub|--no-libstub] <source.c> [extra.c ...]" >&2
+			echo "usage: $0 [--model=<tiny|small|medium|compact|large|huge>] [--softfloat] [--split-stack] [--near-globals] [--ckermit] [--libstub|--no-libstub] [--name=<base>] [--stack-size=<n>] <source.c> [extra.c|extra.asm|extra.obj ...]" >&2
 			exit 0 ;;
 		--*) echo "$0: unknown option: $arg" >&2; exit 2 ;;
 		*) SOURCES+=("$arg") ;;
@@ -133,7 +139,7 @@ for i in "${!SOURCES[@]}"; do
 done
 
 SRC="${SOURCES[0]}"
-base="$(basename "$SRC" .c)"
+base="${NAME:-$(basename "$SRC" .c)}"
 OUT_DIR="$QBE_DIR/build/examples/$base"
 MINIC="$QBE_DIR/minic/minic"
 MINIC_NEAR_FLAG=""
@@ -184,7 +190,8 @@ compile_unit() {
 pp="$OUT_DIR/$unit_base.pp.c"
 if [ "$CKERMIT" = 1 ]; then
 	clang -E -P -undef -nostdinc -DMSDOS -D__DOS__ -D__MINIC__ $MODEL_DEFS \
-		${EXAMPLE_DEFS:-} "-I$CK_DIR/include" "$unit_src" 2>>"$ERR"
+		${EXAMPLE_DEFS:-} "-I$CK_DIR/include" "$unit_src" 2>>"$ERR" |
+		CK_XI="$CK_XI" perl -p "$QBE_DIR/tools/ckermit/fixups.pl"
 else
 	cpp -P -nostdinc -isysroot/var/empty -DDOS -D__TURBOC__ $MODEL_DEFS \
 		${EXAMPLE_DEFS:-} "-I$INC_DIR" "-I$(dirname "$unit_src")" \
@@ -282,13 +289,32 @@ nasm -w-label-redef-late -f obj "$OUT_DIR/$unit_base.omf.asm" \
 # cpp (harmless on TUs without a main); empty for an ordinary libstub build.
 EXAMPLE_DEFS=""
 [ "$NO_LIBSTUB" = 1 ] && EXAMPLE_DEFS="-Dmain=newlibc_test_main"
+# ck_main.c comes between the two, and wants the first unit's table of
+# startup functions even if it is empty (tools/ckermit/fixups.pl).
+CK_XI=""
+if [ "$CKERMIT" = 1 ]; then
+	EXAMPLE_DEFS="-Dmain=ck_program_main"
+	CK_XI=1
+fi
 
 # Compile the requested translation units.  The first source controls the
 # output directory and executable basename; every source contributes one .obj.
 OBJ_FILES=()
 for unit_src in "${SOURCES[@]}"; do
-	unit_base="$(basename "$unit_src" .c)"
-	compile_unit "$unit_src" "$unit_base"
+	case "$unit_src" in
+	*.obj)
+		OBJ_FILES+=("$unit_src")
+		continue ;;
+	*.asm)	# an assembly unit; FAR_CODE says how the C side calls it
+		unit_base="$(basename "$unit_src" .asm)_asm"
+		ASM_DEFS="-DFAR_CODE=1"
+		[ "$MODEL" = small ] && ASM_DEFS=""
+		nasm $ASM_DEFS -f obj "$unit_src" -o "$OUT_DIR/$unit_base.obj" 2>>"$ERR" ;;
+	*)
+		unit_base="$(basename "$unit_src" .c)"
+		compile_unit "$unit_src" "$unit_base"
+		CK_XI="" ;;
+	esac
 	OBJ_FILES+=("$OUT_DIR/$unit_base.obj")
 done
 
@@ -493,6 +519,10 @@ if [ "$NO_LIBSTUB" = 1 ]; then
 			"$OUT_DIR/far_stdlib_bridge.obj" "$OUT_DIR/setjmp_rt.obj" "$OUT_DIR/heap.obj")
 	fi
 	nasm -f obj "$DOS_DIR/heap.asm" -o "$OUT_DIR/heap.obj" 2>>"$ERR"
+	if [ "$CKERMIT" = 1 ]; then	# must be the last object of the link
+		nasm -f obj "$CK_DIR/libc/ck_heap.asm" -o "$OUT_DIR/ck_heap.obj" 2>>"$ERR"
+		RUNTIME_OBJS+=("$OUT_DIR/ck_heap.obj")
+	fi
 else
 	"$QBE_DIR/tools/libstub_to_exe.py" "--model=$MODEL" \
 		"$DOS_DIR/libstub.asm" "$OUT_DIR/libstub_exe.asm" 2>>"$ERR"
@@ -510,7 +540,7 @@ GC_FLAG=""
 	-o "$OUT_DIR/$base.exe" \
 	--map "$OUT_DIR/$base.map" \
 	--entry _start \
-	--stack-size 8192 \
+	--stack-size "$STACK_SIZE" \
 	$GC_FLAG \
 	$LINK_SPLIT_FLAG \
 	"$OUT_DIR/crt0_exe.obj" \

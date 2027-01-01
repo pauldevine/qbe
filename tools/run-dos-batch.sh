@@ -27,6 +27,9 @@
 #   completed before the hang are still delivered (each redirect closes its
 #   file when its program exits).
 #
+#   args (optional 4th TAB field): the program's command line.  Give "-" for
+#   an empty stdin field before it: tabs in a row count as one.
+#
 # Exit status: 0 all programs ran to completion; 1 watchdog killed DOSBox;
 # 77 DOSBox not found (skip convention, mirrors run-dos-exe.sh).
 #
@@ -54,13 +57,15 @@ fi
 EXES=()
 OUTS=()
 INS=()
+ARGS=()
 n=0
-while IFS=$'\t' read -r exe out stdin; do
+while IFS=$'\t' read -r exe out stdin args; do
 	[ -n "$exe" ] || continue
 	if [ ! -f "$exe" ]; then
 		echo "run-dos-batch: missing program: $exe" >&2
 		exit 2
 	fi
+	[ "$stdin" = - ] && stdin=""
 	if [ -n "$stdin" ] && [ ! -f "$stdin" ]; then
 		echo "run-dos-batch: missing stdin file: $stdin" >&2
 		exit 2
@@ -68,6 +73,7 @@ while IFS=$'\t' read -r exe out stdin; do
 	EXES[$n]="$exe"
 	OUTS[$n]="$out"
 	INS[$n]="$stdin"
+	ARGS[$n]="$args"
 	n=$((n + 1))
 done < "$MANIFEST"
 if [ "$n" -eq 0 ]; then
@@ -116,7 +122,7 @@ while [ "$i" -lt "$n" ]; do
 		cp "${INS[$i]}" "$STAGE/$name.IN"
 		redir="< $name.IN "
 	fi
-	printf '%s.%s %s> %s.TXT\r\n' "$name" "$ext" "$redir" "$name" >> "$BAT"
+	printf '%s.%s %s %s> %s.TXT\r\n' "$name" "$ext" "${ARGS[$i]}" "$redir" "$name" >> "$BAT"
 	i=$((i + 1))
 done
 printf 'echo done > DONE.TXT\r\n' >> "$BAT"

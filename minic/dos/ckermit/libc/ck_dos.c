@@ -34,6 +34,70 @@ int ck_int21(union REGS *r, const void *p)
 	return r->x.ax;
 }
 
+#ifdef FAR_DATA		/* dos_syscall.asm has one for near data */
+int intdosx(union REGS *in, union REGS *out, struct SREGS *s)
+{
+	return int86x(0x21, in, out, s);
+}
+#endif
+
+void _disable(void)
+{
+	__asm__ volatile("cli");
+}
+
+void _enable(void)
+{
+	__asm__ volatile("sti");
+}
+
+void _dos_gettime(struct dostime_t *t)
+{
+	union REGS r;
+
+	r.h.ah = 0x2C;
+	int86(0x21, &r, &r);
+	t->hour = r.h.ch;
+	t->minute = r.h.cl;
+	t->second = r.h.dh;
+	t->hsecond = r.h.dl;
+}
+
+unsigned _dos_getfileattr(const char *path, unsigned *attr)
+{
+	union REGS r;
+	int rc;
+
+	r.x.ax = 0x4300;
+	rc = ck_int21(&r, path);
+	if (rc == 0)
+		*attr = r.x.cx;
+	return rc;
+}
+
+void __far *_dos_getvect(unsigned intno)
+{
+	union REGS r;
+	struct SREGS s;
+
+	segread(&s);
+	r.x.ax = 0x3500 | (intno & 0xFF);
+	int86x(0x21, &r, &r, &s);
+	return MK_FP(s.es, r.x.bx);
+}
+
+void _dos_setvect(unsigned intno, void __far *handler)
+{
+	union REGS r;
+	struct SREGS s;
+
+	segread(&s);
+	r.x.ax = 0x2500 | (intno & 0xFF);
+	r.x.dx = FP_OFF(handler);
+	s.ds = FP_SEG(handler);
+	int86x(0x21, &r, &r, &s);
+}
+
 int ck_find(struct ck_find *f, const char *pattern)
 {
 	union REGS r;

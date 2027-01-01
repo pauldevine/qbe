@@ -1,0 +1,15 @@
+order   1 abcdl
+argv0   1
+took    1
+arg 1   [-l]
+arg 2   [a b]
+arg 3   [c"d"]
+arg 4   [xy]
+argc    1
+vector  111
+time    1
+attr    111
+intdosx 111
+x
+y
+write   11

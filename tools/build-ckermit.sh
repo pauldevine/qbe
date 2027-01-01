@@ -2,17 +2,19 @@
 # build-ckermit.sh -- compile C-Kermit (the Victor 9000 port in
 # ~/projects/ckermit) with THIS toolchain, against OUR headers.
 #
-#   tools/build-ckermit.sh [--model=large] [--keep-going] [module...]
+#   tools/build-ckermit.sh [--model=large] [--keep-going] [-j N] [module...]
 #
 # Per module: clang -E (minic/dos/ckermit/include, no Watcom headers) ->
 # strip Watcom language extensions (tools/ckermit/fixups.pl, W rules) ->
 # minic -G -> qbe -> asm_to_omf -> nasm.  Objects land in
-# build/ckermit/<model>/.  ckcpro.c is regenerated from ckcpro.w by the host
+# build/ckermit/<model>/.  Without a module list, all of them are compiled
+# (N at a time, default 6) and linked with the runtime and the libc fill into
+# build/examples/ckermit/ckermit.exe.  ckcpro.c is regenerated from ckcpro.w by the host
 # tool wart (built from ckwart.c), as victorow.mak does.
 #
 # The ckermit tree is read-only here: its authoritative build is Open Watcom
 # (victorow.mak).  Configuration comes from ckvictor.h, force-included first,
-# exactly as there.  Linking (runtime + libc fill) is not done yet.
+# exactly as there.
 #
 # Preprocessor flags: tools/ckermit/cppflags.sh.  tools/ckermit/hdrcheck.sh
 # verifies that our headers select the same C-Kermit code as Watcom's.
@@ -22,8 +24,11 @@ CK="${CK:-$HOME/projects/ckermit}"
 MODEL=large
 KEEP_GOING=0
 MODS=()
-for a in "$@"; do
+JOBS=6
+while [ $# -gt 0 ]; do
+	a="$1"; shift
 	case "$a" in
+	-j) JOBS="$1"; shift ;;
 	--model=*) MODEL="${a#--model=}" ;;
 	--keep-going|-k) KEEP_GOING=1 ;;
 	-*) echo "unknown option $a" >&2; exit 2 ;;
@@ -38,8 +43,9 @@ esac
 
 ALL_MODS="ckcmai ckclib ckcfns ckcfn2 ckcfn3 ckcpro ckucmd ckuusr ckuus2 ckuus3
  ckuus4 ckuus5 ckuus6 ckuus7 ckuusx ckuusy ckutio ckufio ckusig ckuxla ckcuni
- ckcnet ckctel ckvictor"
-[ ${#MODS[@]} -eq 0 ] && MODS=($ALL_MODS)
+ ckcnet ckctel ckvictor ckvisr"
+LINK=0
+[ ${#MODS[@]} -eq 0 ] && { LINK=1; MODS=($ALL_MODS); }
 
 OUT="$Q/build/ckermit/$MODEL"
 mkdir -p "$OUT"
@@ -63,13 +69,35 @@ if [ ! -f "$GEN/ckcpro.c" ] || [ "$CK/ckcpro.w" -nt "$GEN/ckcpro.c" ] || [ "$WAR
 	(cd "$CK" && "$WART" ckcpro.w "$GEN/ckcpro.c") >/dev/null || { echo "build-ckermit: wart failed" >&2; exit 1; }
 fi
 
+if [ $LINK = 1 ]; then
+	rm -f "$OUT"/*.obj
+	opts=("--model=$MODEL"); [ $KEEP_GOING = 1 ] && opts+=(-k)
+	printf '%s\n' "${MODS[@]}" | xargs -P "$JOBS" -I{} "$0" "${opts[@]}" {} || exit 1
+	objs=(); for m in "${MODS[@]}"; do objs+=("$OUT/$m.obj"); done
+	# 8 KB of stack, as victorow.mak gives it.
+	rm -f "$Q/build/examples/ckermit/ckermit.exe"
+	"$Q/tools/build-example.sh" --ckermit --near-globals "--model=$MODEL" \
+		--name=ckermit --stack-size=8192 "${objs[@]}" || {
+		tail -20 "$Q/build/examples/ckermit/build.err" >&2; exit 1; }
+	exit 0
+fi
+
 fail=0
 for m in "${MODS[@]}"; do
 	src="$CK/$m.c"
 	[ "$m" = ckcpro ] && src="$GEN/ckcpro.c"
 	err="$OUT/$m.err"
 	stage() { echo "$m $1: $(head -c 400 "$err" | tr '\n' ' ')"; fail=1; }
-	if ! clang "${CPPFLAGS[@]}" -P -include "$CK/ckvictor.h" "$src" -o "$OUT/$m.i" 2>"$err"; then stage CPP
+	if [ "$m" = ckvisr ]; then	# the receive interrupt handler, for wasm
+		if ! perl "$Q/tools/ckermit/wasm2nasm.pl" "$CK/ckvisr.asm" > "$OUT/$m.omf.asm" 2>"$err"; then stage WASM2NASM
+		elif ! nasm -f obj "$OUT/$m.omf.asm" -o "$OUT/$m.obj" 2>"$err"; then stage NASM
+		else echo "$m PASS"; continue
+		fi
+		[ $KEEP_GOING = 1 ] || exit 1
+		continue
+	fi
+	main=(); [ "$m" = ckcmai ] && main=(-Dmain=ck_program_main)
+	if ! clang "${CPPFLAGS[@]}" ${main[@]+"${main[@]}"} -P -include "$CK/ckvictor.h" "$src" -o "$OUT/$m.i" 2>"$err"; then stage CPP
 	elif ! perl -p "$FIXUPS" "$OUT/$m.i" | tr -d '\r\032' | perl -pe "$NORMALIZE" > "$OUT/$m.c" 2>"$err"; then stage FIXUPS
 	elif ! "$MINIC" -m "$MODEL" -G < "$OUT/$m.c" > "$OUT/$m.ssa" 2>"$err"; then stage MINIC
 	elif ! "$QBE" -t i8086 -m "$MODEL" "$OUT/$m.ssa" > "$OUT/$m.asm" 2>"$err"; then stage QBE
