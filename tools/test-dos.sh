@@ -241,6 +241,16 @@ RUNTIME_TESTS=(
 	"minic/dos/examples/stdlib_probe.c:minic/dos/tests/stdlib_probe.golden.txt:compact"
 	"minic/dos/examples/stdlib_probe.c:minic/dos/tests/stdlib_probe.golden.txt:large"
 	"minic/dos/examples/stdlib_probe.c:minic/dos/tests/stdlib_probe.golden.txt:huge"
+	"minic/dos/examples/ck_libc_probe.c:minic/dos/tests/ck_libc_probe.golden.txt:small"
+	"minic/dos/examples/ck_libc_probe.c:minic/dos/tests/ck_libc_probe.golden.txt:medium"
+	"minic/dos/examples/ck_libc_probe.c:minic/dos/tests/ck_libc_probe.golden.txt:compact"
+	"minic/dos/examples/ck_libc_probe.c:minic/dos/tests/ck_libc_probe.golden.txt:large"
+	"minic/dos/examples/ck_libc_probe.c:minic/dos/tests/ck_libc_probe.golden.txt:huge"
+	"minic/dos/examples/static_local_init_probe.c:minic/dos/tests/static_local_init_probe.golden.txt:small"
+	"minic/dos/examples/static_local_init_probe.c:minic/dos/tests/static_local_init_probe.golden.txt:medium"
+	"minic/dos/examples/static_local_init_probe.c:minic/dos/tests/static_local_init_probe.golden.txt:compact"
+	"minic/dos/examples/static_local_init_probe.c:minic/dos/tests/static_local_init_probe.golden.txt:large"
+	"minic/dos/examples/static_local_init_probe.c:minic/dos/tests/static_local_init_probe.golden.txt:huge"
 	# GVN took a long that is 1 or 0 by a branch for the branch's 16-bit
 	# condition (copy.c, phicopyref): its high half was garbage, `return s`
 	# included.  Found by rustc_codegen_qbe (f64 as f32, inlined).
@@ -998,7 +1008,7 @@ build_runtime_probe() {
 	case "$base" in fardata_probe|farglobal_probe|farstruct_ptr_probe|slotarray_probe|gc_bigheap_probe|gc_churn_probe) farstatic=1 ;; esac
 	# Soft-float probes link the single-precision soft-float helper library.
 	sfflag=""
-	case "$base" in softfloat_probe|float_literal_probe|float_fardata_probe|softlibm_probe|softtrig_probe|double_float_probe|float_arg_coerce_probe|float_cmp_cx_probe|mathfns_probe|float_dblptr_probe|const_float_init_probe|float_narrow_probe|wconst_probe|bool_probe|conv_probe) sfflag="--softfloat" ;; esac
+	case "$base" in softfloat_probe|float_literal_probe|float_fardata_probe|softlibm_probe|softtrig_probe|double_float_probe|float_arg_coerce_probe|float_cmp_cx_probe|mathfns_probe|float_dblptr_probe|const_float_init_probe|float_narrow_probe|wconst_probe|bool_probe|conv_probe|static_local_init_probe) sfflag="--softfloat" ;; esac
 	# Split-stack probe builds with SS in its own segment (qbe -s +
 	# omf_link --separate-stack); its ok8 asserts stack seg != DGROUP seg.
 	ssflag=""
@@ -1009,6 +1019,12 @@ build_runtime_probe() {
 	case "$base" in near_globals_probe)
 		ngflag="--near-globals"
 		extra="$QBE_DIR/minic/dos/examples/near_globals_probe2.c" ;;
+	esac
+	# C-Kermit's libc fill, built as C-Kermit is.
+	ckflag=""
+	case "$base" in ck_libc_probe)
+		ckflag="--ckermit"
+		case "$model" in compact|large|huge) ngflag="--near-globals" ;; esac ;;
 	esac
 	# §7w: libstub-free is build-example.sh's default, so every codegen probe
 	# builds through newlibc's portable stdio.  The libstub-retirement campaign
@@ -1032,7 +1048,7 @@ build_runtime_probe() {
 	libstubflag=""
 	case "$base" in es_libstub_probe|far_memmove_probe) libstubflag="--libstub" ;; esac
 	QBE_FAR_STATIC_DATA="$farstatic" \
-		"$QBE_DIR/tools/build-example.sh" --model="$model" $sfflag $ssflag $ngflag $libstubflag "$QBE_DIR/$src" $extra >/dev/null
+		"$QBE_DIR/tools/build-example.sh" --model="$model" $sfflag $ssflag $ngflag $ckflag $libstubflag "$QBE_DIR/$src" $extra >/dev/null
 }
 
 # §6b newlibc DOS-hosted tests (Phase-6 step 2).  Each builds a newlibc

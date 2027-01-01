@@ -1,0 +1,14 @@
+cwd     11111111111111
+readdir 1111111111111
+stat    111111111111111111
+seek    11111111
+chmod   11111
+kept    1111111
+time    1111111111
+tz      111111111
+stdio   111111111111111111
+dup2    11111
+putenv  11111111
+misc    111111
+rmdir   1
+atexit ck_libc_probe done

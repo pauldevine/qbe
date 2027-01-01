@@ -20,12 +20,14 @@ set -eu
 
 QBE_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 
-# Each entry: `<src>:<golden>:<model>`.  Built via tools/build-example.sh
+# Each entry: `<src>:<golden>:<model>[:<build-example flags>]`.  Built via tools/build-example.sh
 # --model=<model>, run on the Victor under MAME, serial stdout diff'd against
 # the golden.  Start with the harness smoke test (cprobe) and grow as the
 # >640KB / on-target cases come online (e.g. mpython.exe once shrunk).
 VICTOR_TESTS=(
 	"minic/dos/examples/cprobe.c:minic/dos/tests/cprobe.golden.txt:medium"
+	# The attributes and dates that DOSBox does not keep.
+	"minic/dos/examples/ck_libc_probe.c:minic/dos/tests/ck_libc_probe.victor.txt:large:--ckermit --near-globals"
 )
 
 # §8z: the phase-1 Victor DOS hardware probes (newlibc dos_tests/), run on the
@@ -97,9 +99,10 @@ run_victor_probe() {
 	src="$1"
 	golden="$2"
 	model="$3"
+	flags="$4"
 	base="$(basename "$src" .c)"
 	exe="$QBE_DIR/build/examples/$base/$base.exe"
-	"$QBE_DIR/tools/build-example.sh" --model="$model" "$QBE_DIR/$src" >/dev/null
+	"$QBE_DIR/tools/build-example.sh" --model="$model" $flags "$QBE_DIR/$src" >/dev/null
 	out="$("$QBE_DIR/tools/run-victor-sasi.sh" "$exe")" || return $?
 	echo "$out" | diff -u "$QBE_DIR/$golden" - >&2
 }
@@ -161,12 +164,11 @@ run "victor bare-metal (hello_bm, raw @ 0x3000)" run_baremetal_hello
 run "victor bare-metal (timer_bm, live ISR)" run_baremetal_timer
 
 for entry in "${VICTOR_TESTS[@]}"; do
-	src="${entry%%:*}"
-	rest="${entry#*:}"
-	golden="${rest%%:*}"
-	model="${rest##*:}"
+	IFS=: read -r src golden model flags <<EOF
+$entry
+EOF
 	desc="victor ($(basename "$src" .c), $model)"
-	run "$desc" run_victor_probe "$src" "$golden" "$model"
+	run "$desc" run_victor_probe "$src" "$golden" "$model" "$flags"
 done
 
 for entry in "${DOS_TESTS[@]}"; do

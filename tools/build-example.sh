@@ -33,6 +33,11 @@ NO_LIBSTUB=1
 # The runtime/support TUs stay without -G (all-DGROUP data, far access),
 # which is link-compatible in both directions.
 NEAR_GLOBALS=0
+# --ckermit: the program is compiled against C-Kermit's header set
+# (minic/dos/ckermit/include) and linked with its libc fill
+# (minic/dos/ckermit/libc), the runtime tools/build-ckermit.sh needs.  The
+# runtime's own files then get -DCK_LIBC, which leaves out what the fill has.
+CKERMIT=0
 LIBSTUB_EXPLICIT=0   # 1 once --libstub / --no-libstub forces a choice
 SOURCES=()
 for arg in "$@"; do
@@ -41,10 +46,11 @@ for arg in "$@"; do
 		--softfloat) SOFTFLOAT=1 ;;
 		--split-stack) SPLITSTACK=1 ;;
 		--near-globals) NEAR_GLOBALS=1 ;;
+		--ckermit) CKERMIT=1; NO_LIBSTUB=1; LIBSTUB_EXPLICIT=1 ;;
 		--libstub) NO_LIBSTUB=0; LIBSTUB_EXPLICIT=1 ;;
 		--no-libstub) NO_LIBSTUB=1; LIBSTUB_EXPLICIT=1 ;;
 		-h|--help)
-			echo "usage: $0 [--model=<tiny|small|medium|compact|large|huge>] [--softfloat] [--split-stack] [--near-globals] [--libstub|--no-libstub] <source.c> [extra.c ...]" >&2
+			echo "usage: $0 [--model=<tiny|small|medium|compact|large|huge>] [--softfloat] [--split-stack] [--near-globals] [--ckermit] [--libstub|--no-libstub] <source.c> [extra.c ...]" >&2
 			exit 0 ;;
 		--*) echo "$0: unknown option: $arg" >&2; exit 2 ;;
 		*) SOURCES+=("$arg") ;;
@@ -141,6 +147,7 @@ fi
 INC_DIR="$QBE_DIR/minic/include"
 QBE="$QBE_DIR/qbe"
 DOS_DIR="$QBE_DIR/minic/dos"
+CK_DIR="$DOS_DIR/ckermit"
 
 NORMALIZE_TYPES='
 s/\bunsigned short int\b/unsigned short/g
@@ -175,9 +182,14 @@ compile_unit() {
 # program's main() is renamed and dos_shim.c's main() (which runs vfs_init()
 # before tail-calling it) sequences the VFS/console bring-up first.
 pp="$OUT_DIR/$unit_base.pp.c"
-cpp -P -nostdinc -isysroot/var/empty -DDOS -D__TURBOC__ $MODEL_DEFS ${EXAMPLE_DEFS:-} \
-	"-I$INC_DIR" "-I$(dirname "$unit_src")" \
-	"$unit_src" 2>>"$ERR" | tr -d '\r\032' | sed "$NORMALIZE_TYPES" > "$pp"
+if [ "$CKERMIT" = 1 ]; then
+	clang -E -P -undef -nostdinc -DMSDOS -D__DOS__ -D__MINIC__ $MODEL_DEFS \
+		${EXAMPLE_DEFS:-} "-I$CK_DIR/include" "$unit_src" 2>>"$ERR"
+else
+	cpp -P -nostdinc -isysroot/var/empty -DDOS -D__TURBOC__ $MODEL_DEFS \
+		${EXAMPLE_DEFS:-} "-I$INC_DIR" "-I$(dirname "$unit_src")" \
+		"$unit_src" 2>>"$ERR"
+fi | tr -d '\r\032' | sed "$NORMALIZE_TYPES" > "$pp"
 "$MINIC" -m "$MODEL" $MINIC_NEAR_FLAG < "$pp" > "$OUT_DIR/$unit_base.ssa" 2>>"$ERR"
 
 # Stage 2: SSA → ASM
@@ -307,17 +319,25 @@ if [ "$NO_LIBSTUB" = 1 ]; then
 	NL_HALT2DOS='s/__asm__[[:space:]]*volatile[[:space:]]*([[:space:]]*"hlt"[[:space:]]*)/{ __asm__ volatile ("mov ax, 0x4c00"); __asm__ volatile ("int 0x21"); }/g'
 	# compile_newlibc_unit <source.c> <obj-base> <out-dir>: cpp -> minic -> qbe
 	# -> asm_to_omf -> nasm into <out-dir>/<obj-base>.obj.
+	NL_DEFS="-DNO_LIBSTUB"
+	[ "$CKERMIT" = 1 ] && NL_DEFS="-DNO_LIBSTUB -DCK_LIBC"
 	compile_newlibc_unit() {
 		local unit_src="$1" unit_base="$2" outd="$3"
-		clang -E -P -nostdinc -DDOS -D__ia16__ $MODEL_DEFS -DNO_LIBSTUB \
-			"-I$SHIM" "-I$INC_DIR" \
-			"-I$NL/include" "-I$NL/drivers" "-I$NL/libgloss" "-I$NL/vfs" \
-			"$unit_src" 2>>"$ERR" \
+		case "$unit_src" in
+		"$CK_DIR"/*)
+			clang -E -P -undef -nostdinc -D__MINIC__ $MODEL_DEFS \
+				"-I$CK_DIR/include" "$unit_src" 2>>"$ERR" ;;
+		*)
+			clang -E -P -nostdinc -DDOS -D__ia16__ $MODEL_DEFS $NL_DEFS \
+				"-I$SHIM" "-I$INC_DIR" \
+				"-I$NL/include" "-I$NL/drivers" "-I$NL/libgloss" "-I$NL/vfs" \
+				"$unit_src" 2>>"$ERR" ;;
+		esac \
 			| tr -d '\r\032' | sed "$NL_NORMALIZE" | sed "$NL_HALT2DOS" \
 			> "$outd/$unit_base.pp.c"
 		"$MINIC" -m "$MODEL" < "$outd/$unit_base.pp.c" \
 			> "$outd/$unit_base.ssa" 2>>"$ERR"
-		"$QBE" -t i8086 -m "$MODEL" "$outd/$unit_base.ssa" \
+		"$QBE" -t i8086 -m "$MODEL" $QBE_SPLIT_FLAG "$outd/$unit_base.ssa" \
 			> "$outd/$unit_base.asm" 2>>"$ERR"
 		"$QBE_DIR/tools/asm_to_omf.py" "--model=$MODEL" "$unit_base" \
 			"$outd/$unit_base.asm" "$outd/$unit_base.omf.asm" 2>>"$ERR"
@@ -339,6 +359,14 @@ if [ "$NO_LIBSTUB" = 1 ]; then
 		"$DOS_DIR/newlibc/dos_shim.c"
 		"$DOS_DIR/newlibc/dos_libc.c"
 	)
+	CACHE_KEY="$MODEL${QBE_SPLIT_FLAG:+-split}"	# the runtime needs qbe -s too
+	if [ "$CKERMIT" = 1 ]; then
+		CACHE_KEY="$CACHE_KEY-ckermit"
+		for i in "${!NL_SUPPORT[@]}"; do	# ck_dir.c has opendir
+			case "${NL_SUPPORT[$i]}" in */dirent.c) unset "NL_SUPPORT[$i]" ;; esac
+		done
+		NL_SUPPORT+=("$CK_DIR"/libc/*.c)
+	fi
 
 	# §7y: the newlibc support set depends ONLY on (model, its sources +
 	# headers, the toolchain) — never on the example being built — so the
@@ -354,7 +382,7 @@ if [ "$NO_LIBSTUB" = 1 ]; then
 	# a per-OUT_DIR recompile (the pre-§7y behavior).
 	NL_CACHE="${NL_CACHE:-1}"
 	if [ "$NL_CACHE" = 1 ]; then
-		CACHE="${NL_CACHE_DIR:-$QBE_DIR/build/nl-cache}/$MODEL"
+		CACHE="${NL_CACHE_DIR:-$QBE_DIR/build/nl-cache}/$CACHE_KEY"
 		nl_stamp_input() {
 			printf '%s\n' "$MODEL"
 			local f
@@ -365,7 +393,7 @@ if [ "$NO_LIBSTUB" = 1 ]; then
 				[ -e "$f" ] && stat -f '%N %z %m' "$f"
 			done
 			find "$SHIM" "$NL/include" "$NL/drivers" "$NL/libgloss" \
-				"$NL/vfs" "$INC_DIR" -name '*.h' \
+				"$NL/vfs" "$INC_DIR" "$CK_DIR" -name '*.h' \
 				-exec stat -f '%N %z %m' {} + 2>/dev/null | sort
 		}
 		nl_stamp="$(nl_stamp_input | shasum | cut -d' ' -f1)"
