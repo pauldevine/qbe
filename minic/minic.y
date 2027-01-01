@@ -4044,7 +4044,7 @@ expr(Node *n)
 	case 'S':
 		sr.t = Glo;
 		sr.u.n = n->u.n;
-		sr.ctyp = IDIR(INT);
+		sr.ctyp = IDIR(CHR);
 		break;
 
 	case 'L':
@@ -6869,6 +6869,17 @@ emit_struct_array_data(int sidx, char *name)
  * designator skips and a trailing `z` to the full type size). */
 
 
+/* The assembler name of a global: a static local's is mangled.  A function
+ * has no slot of its own in gloname[]. */
+static char *
+symname(char *v, Symb *sv)
+{
+	if (sv->t == Glo && KIND(sv->ctyp) != FUN
+	    && sv->u.n > 0 && sv->u.n < NGlo && gloname[sv->u.n][0])
+		return gloname[sv->u.n];
+	return v;
+}
+
 /* Resolve a static lvalue (global var, `.`/`->` member access, or array
  * index) to a symbol + byte offset, returning its C type.  Sets *o to
  * the symbol-relative address.  Used by cival_addr for `&lvalue`. */
@@ -6877,12 +6888,12 @@ cival_lval(Node *n, struct CIVal *o)
 {
 	if (n->op == 'V') {
 		Symb *sv = varget(n->u.v);
-		if (!sv || sv->t == Con)
+		if (!sv || sv->t == Con || sv->t == Var)
 			die("unsupported address-of base in initializer");
 		o->issym = 1;
 		o->sym[0] = 0;
 		o->off = 0;
-		strcpy(o->sym, n->u.v);
+		strcpy(o->sym, symname(n->u.v, sv));
 		return sv->ctyp;
 	}
 	if (n->op == '.') {
@@ -6919,6 +6930,41 @@ void
 cival_addr(Node *n, struct CIVal *o)
 {
 	cival_lval(n, o);
+}
+
+/* What one step of the address constant n is, in bytes: `arr + 1` is the next
+ * element of arr. */
+static long
+cival_step(Node *n)
+{
+	struct CIVal v;
+	unsigned t = NIL;
+	Symb *sv;
+
+	switch (n->op) {
+	case 'S':
+		return 1;
+	case 'V':
+		if ((sv = varget(n->u.v)))
+			t = sv->ctyp;
+		break;
+	case 'A':
+		if (n->l->op == 'V' && var_arraybytes(n->l->u.v) > 0)
+			return var_arraybytes(n->l->u.v);
+		t = cival_lval(n->l, &v);
+		return KIND(t) == FUN ? 1 : SIZE(t);
+	case 'K':
+		t = n->u.n;
+		break;
+	case '+':
+		cival_eval(n->l, &v);
+		return cival_step(v.issym ? n->l : n->r);
+	case '-':
+		return cival_step(n->l);
+	}
+	if (KIND(t) != PTR || DREF(t) == NIL || KIND(DREF(t)) == FUN)
+		return 1;
+	return SIZE(DREF(t));
 }
 
 /* Constant-fold an initializer value to an integer or symbol+addend. */
@@ -6959,7 +7005,7 @@ cival_eval(Node *n, struct CIVal *o)
 			die("non-constant local in static initializer");
 		/* global / extern / function name: decays to its address */
 		o->issym = 1;
-		strcpy(o->sym, n->u.v);
+		strcpy(o->sym, symname(n->u.v, sv));
 		return;
 	case 'A':                              /* &lvalue */
 		cival_addr(n->l, o);
@@ -6974,6 +7020,10 @@ cival_eval(Node *n, struct CIVal *o)
 			die("two symbols added in static initializer");
 		o->issym = a.issym || b.issym;
 		strcpy(o->sym, a.issym ? a.sym : b.sym);
+		if (a.issym)
+			b.off *= cival_step(n->l);
+		else if (b.issym)
+			a.off *= cival_step(n->r);
 		o->off = a.off + b.off;
 		return;
 	case '-':
@@ -6990,6 +7040,8 @@ cival_eval(Node *n, struct CIVal *o)
 			die("subtract symbol in static initializer");
 		o->issym = a.issym;
 		strcpy(o->sym, a.sym);
+		if (a.issym)
+			b.off *= cival_step(n->l);
 		o->off = a.off - b.off;
 		return;
 	default:
@@ -7755,17 +7807,17 @@ emit_local_init(unsigned ctyp, Node *ident, Node *initexpr)
 	}
 }
 
-/* `static T name = init;` inside a function.  Lower constant shapes
- * (integer literal, negated literal, string literal) directly into the
- * mangled file-scope data global so the variable's address is stable
- * across calls and the value persists.  Anything else falls back to
- * the historical alloc-on-stack + runtime-init path; that path doesn't
- * give true `static` semantics, but it preserves behaviour for code
- * that only reads the variable after the (re)init runs. */
+/* `static T name = init;` inside a function: a mangled file-scope data
+ * global, initialized once.  The initializer is a constant expression, as
+ * at file scope: `(char *)0`, `&x`, `arr + 4`, `-1`, `1.5f`.  (Only literals
+ * used to get here; the rest became an auto variable, set anew by every
+ * call.)  A struct initialized from a compound literal still does. */
 void
 emit_static_local_init(unsigned ctyp, Node *ident, Node *initexpr)
 {
-	char buf[64];
+	char buf[NString + 96];
+	int bl, first;
+
 	if (ctyp == NIL)
 		die("invalid void declaration");
 	if (ISBOOL(ctyp) && (constfoldable(initexpr) || hasfloat(initexpr))) {
@@ -7774,15 +7826,21 @@ emit_static_local_init(unsigned ctyp, Node *ident, Node *initexpr)
 	} else if (initexpr->op == 'S') {
 		sprintf(buf, "{ %c $glo%d }", irtyp(ctyp), initexpr->u.n);
 		emit_static_local(ident->u.v, ctyp, 0, buf);
-	} else if (initexpr->op == 'N') {
+	} else if (initexpr->op == 'N' && !ISFLOAT(ctyp)) {
 		sprintf(buf, "{ %c %d }", irtyp(ctyp), initexpr->u.n);
 		emit_static_local(ident->u.v, ctyp, 0, buf);
 	} else if (initexpr->op == '-' && initexpr->l &&
-	           initexpr->l->op == 'N' && !initexpr->r) {
+	           initexpr->l->op == 'N' && !initexpr->r && !ISFLOAT(ctyp)) {
 		sprintf(buf, "{ %c %d }", irtyp(ctyp), -initexpr->l->u.n);
 		emit_static_local(ident->u.v, ctyp, 0, buf);
-	} else {
+	} else if (is_aggr(ctyp)) {
 		emit_local_init(ctyp, ident, initexpr);
+	} else {
+		bl = sprintf(buf, "{");
+		first = 1;
+		agg_emit_scalar(ctyp, initexpr, buf, &bl, &first);
+		strcpy(buf + bl, " }");
+		emit_static_local(ident->u.v, ctyp, 0, buf);
 	}
 }
 
@@ -11660,6 +11718,8 @@ post: NUM
         $$ = mksize();
         if ($3->op == 'V' && var_arraybytes($3->u.v) > 0)
             $$->u.n = var_arraybytes($3->u.v);
+        else if ($3->op == 'S')
+            $$->u.n = strlit_bytelen($3->u.n);
         else if ($3->op == 'V' && (vs = varget($3->u.v)) && vs->t != Con
                  && KIND(vs->ctyp) == CHR)
             /* a bare char variable: typeof_expr reports the value after

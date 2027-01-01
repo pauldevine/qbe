@@ -1,0 +1,8 @@
+cast 0 1
+address 20 30
+static -6 -5
+sums 1 2
+block 28 38
+abcdef Sun Mon z z q
+step 200000 300000 6 30
+size 6 5 5
