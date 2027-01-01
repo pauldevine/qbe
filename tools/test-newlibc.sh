@@ -13,7 +13,9 @@
 # Each run degrades to "skip" (exit 77) when MAME/roms or the newlibc
 # tree is missing.
 #
-# Usage:  tools/test-newlibc.sh [--show] [test-name ...]
+# Usage:  tools/test-newlibc.sh [--show] [-j N] [test-name ...]
+#   -j N        run N tests at a time (emulated time does not depend on the
+#               host's load, so the output is the same)
 #   --show      run MAME in a WINDOW, throttled to authentic 5 MHz speed
 #               (V9K_SHOW=1 in run-victor-baremetal.sh), so the Victor
 #               screen is watchable.  Golden-diffing works as usual, but
@@ -28,13 +30,20 @@ QBE_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 NL="${NEWLIBC_DIR:-$HOME/projects/newlibc/phase3_newlib}"
 
 SHOW=0
+JOBS=1
 ONLY=()
-for arg in "$@"; do
+OUT="$(mktemp -d -t test-newlibc.XXXXXX)"
+trap 'rm -rf "$LOGS"' EXIT
+LOGS="$OUT"
+OUT="$OUT/out"
+while [ $# -gt 0 ]; do
+	arg="$1"; shift
 	case "$arg" in
+		-j) JOBS="$1"; shift ;;
 		--show) SHOW=1 ;;
 		-h|--help)
 			cat >&2 <<-'USAGE'
-			usage: tools/test-newlibc.sh [--show] [test-name ...]
+			usage: tools/test-newlibc.sh [--show] [-j N] [test-name ...]
 			  --show      run MAME in a WINDOW, throttled to authentic
 			              5 MHz speed, so the Victor screen is watchable;
 			              combine with a test name to watch just one
@@ -485,18 +494,18 @@ skip=0
 run() {
 	desc="$1"; shift
 	printf '%-44s' "$desc"
-	if "$@" >/tmp/test-newlibc.out 2>&1; then
+	if "$@" >"$OUT" 2>&1; then
 		echo "[ok]"
 		pass=$((pass + 1))
 	else
 		rc=$?
 		if [ "$rc" -eq 77 ]; then
 			echo "[skip]"
-			sed 's/^/    /' /tmp/test-newlibc.out
+			sed 's/^/    /' "$OUT"
 			skip=$((skip + 1))
 		else
 			echo "[FAIL]"
-			sed 's/^/    /' /tmp/test-newlibc.out
+			sed 's/^/    /' "$OUT"
 			fail=$((fail + 1))
 		fi
 	fi
@@ -538,8 +547,44 @@ run_bm_test() {
 		V9K_HARD_DISK="$hard_disk" V9K_SERIAL_LOOPBACK="$loopback_flag" \
 		"$QBE_DIR/tools/run-victor-baremetal.sh" \
 		"$out_dir/$name.bin" "$secs")" || return $?
-	echo "$out" | diff -u "$QBE_DIR/minic/dos/tests/$name.golden.txt" - >&2
+	filter=cat
+	case "$name" in pic_test|simple_interrupt_test) filter=mask_ticks ;; esac
+	echo "$out" | $filter | diff -u "$QBE_DIR/minic/dos/tests/$name.golden.txt" - >&2
 }
+
+# mask_ticks: how many timer ticks a test sees moves with the speed of the
+# generated code, so the goldens of pic_test and simple_interrupt_test hold N
+# for a count.  A count is masked only if it can be right: a second is at least
+# 100 ticks, time does not run backwards, and the difference pic_test prints is
+# the difference.  Any other count stays, and fails the diff.
+mask_ticks() {
+	awk '
+	/^Starting tick count: [0-9]+$/ { a=$4; $4="N" }
+	/^Final tick count: [0-9]+$/ && $4 >= a+100 { b=$4; $4="N" }
+	/^Ticks elapsed: [0-9]+$/ && $3 == b-a { $3="N" }
+	/^Start: [0-9]+ ticks$/ { $2="N" }
+	/^  [1-5] sec: [0-9]+ ticks$/ && $3 >= 100*$1 && $3 >= t+100 {
+		t=$3; sub(/[0-9]+ ticks/, "N ticks") }
+	{ print }'
+}
+
+if [ "$JOBS" -gt 1 ]; then
+	[ "${#ONLY[@]}" -gt 0 ] || ONLY=("${NEWLIBC_BM_TESTS[@]%%:*}")
+	printf '%s\n' "${ONLY[@]}" | xargs -P "$JOBS" -I{} \
+		sh -c '"$1" "$2" > "$3/$2.log" 2>&1' - "$0" {} "$LOGS" || true
+	for t in "${ONLY[@]}"; do
+		grep -v -e '^$' -e '^newlibc bare-metal battery:' "$LOGS/$t.log" || true
+		case "$(tail -1 "$LOGS/$t.log")" in
+			*"1 passed, 0 failed"*) pass=$((pass + 1)) ;;
+			*"0 failed, 1 skipped"*) skip=$((skip + 1)) ;;
+			*) fail=$((fail + 1)) ;;
+		esac
+	done
+	echo
+	echo "newlibc bare-metal battery: $pass passed, $fail failed, $skip skipped"
+	[ "$fail" -eq 0 ]
+	exit
+fi
 
 matched=0
 for entry in "${NEWLIBC_BM_TESTS[@]}"; do

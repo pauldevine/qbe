@@ -1,20 +1,20 @@
 #!/bin/bash
 # On-TARGET runtime gate: build a probe and run it on a REAL Victor 9000
-# (MAME machine `victor9k`, ~896KB RAM) via tools/run-victor-mame.sh, diffing
+# (MAME machine `victor9k`, ~896KB RAM) via tools/run-victor-sasi.sh, diffing
 # its serial-captured stdout against a golden.
 #
 # This is the Victor analog of the DOSBox path in tools/test-dos.sh.  It is a
-# SEPARATE gate because each MAME run boots MS-DOS 3.1 from floppy (~1 min
-# wall-clock), so we don't want it slowing the fast DOSBox gate.  Use it for
+# SEPARATE gate because each MAME run boots MS-DOS from a SASI disk (up to
+# a minute), so we don't want it slowing the fast DOSBox gate.  Use it for
 # the on-target / >640KB / Victor-hardware cases DOSBox (a 640KB IBM PC)
 # cannot run; keep the small near/far probes on the DOSBox gate.
 #
 # Each MAME run degrades to "skip" (exit 77) when MAME, its roms, the base
-# Victor disk, or vtg_image_util is missing — see run-victor-mame.sh.
+# Victor disk, or vtg_image_util is missing — see run-victor-sasi.sh.
 #
 # Usage:  tools/test-victor.sh
 # Env:    $VICTOR_DISK / $MAME / $MAME_ROMS / $VTG_IMAGE_UTIL (see
-#         run-victor-mame.sh); $VICTOR_RUN_SECS (per-run emulated seconds).
+#         run-victor-sasi.sh); $VICTOR_RUN_SECS (per-run emulated seconds).
 
 set -eu
 
@@ -67,22 +67,24 @@ DOS_TESTS=(
 pass=0
 fail=0
 skip=0
+OUT="$(mktemp -t test-victor.XXXXXX)"
+trap 'rm -f "$OUT"' EXIT
 
 run() {
 	desc="$1"; shift
 	printf '%-44s' "$desc"
-	if "$@" >/tmp/test-victor.out 2>&1; then
+	if "$@" >"$OUT" 2>&1; then
 		echo "[ok]"
 		pass=$((pass + 1))
 	else
 		rc=$?
 		if [ "$rc" -eq 77 ]; then
 			echo "[skip]"
-			sed 's/^/    /' /tmp/test-victor.out
+			sed 's/^/    /' "$OUT"
 			skip=$((skip + 1))
 		else
 			echo "[FAIL]"
-			sed 's/^/    /' /tmp/test-victor.out
+			sed 's/^/    /' "$OUT"
 			fail=$((fail + 1))
 		fi
 	fi
@@ -90,7 +92,7 @@ run() {
 
 # Build a probe at the requested model and diff its Victor/MAME serial stdout
 # against a golden.  Two-step: build (fail fast) then run+diff.  Exit 77 from
-# run-victor-mame.sh propagates so a missing MAME/disk shows "skip", not "fail".
+# run-victor-sasi.sh propagates so a missing MAME/disk shows "skip", not "fail".
 run_victor_probe() {
 	src="$1"
 	golden="$2"
@@ -98,7 +100,7 @@ run_victor_probe() {
 	base="$(basename "$src" .c)"
 	exe="$QBE_DIR/build/examples/$base/$base.exe"
 	"$QBE_DIR/tools/build-example.sh" --model="$model" "$QBE_DIR/$src" >/dev/null
-	out="$("$QBE_DIR/tools/run-victor-mame.sh" "$exe")" || return $?
+	out="$("$QBE_DIR/tools/run-victor-sasi.sh" "$exe")" || return $?
 	echo "$out" | diff -u "$QBE_DIR/$golden" - >&2
 }
 
@@ -144,6 +146,10 @@ run_dos_test_victor() {
 	"$QBE_DIR/tools/build-newlibc-test.sh" "$name" $flags >/dev/null || return 1
 	exe="$QBE_DIR/build/newlibc-tests/$name/$name.exe"
 	out="$("$QBE_DIR/tools/run-victor-sasi.sh" "$exe" "$secs")" || return $?
+	# The program's stack segment moves with its size.  Mask that one value, so
+	# that a register which differs from it still shows.
+	ss="$(echo "$out" | sed -n 's/.*SS before DOS call: *\([0-9A-F]\{4\}\).*/\1/p')"
+	[ -z "$ss" ] || out="$(echo "$out" | sed "s/\([:=] *\)$ss/\1SSSS/g")"
 	echo "$out" | diff -u "$golden" - >&2
 }
 

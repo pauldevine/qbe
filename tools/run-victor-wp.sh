@@ -23,6 +23,7 @@
 # Exits 77 (skip) if a resource is missing.
 
 set -eu
+export LC_ALL=C	# a garbled capture is bytes, not UTF-8
 
 EXE="${1:-}"
 DBGSCRIPT="${2:-}"
@@ -96,13 +97,13 @@ SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-dummy}" "$MAME_BIN" victor9k \
 	-snapshot_directory "$WORK/home/snap" \
 	-diff_directory "$WORK/home/diff" \
 	-comment_directory "$WORK/home/comments" \
-	-ramsize 896K \
+	-ram 896k \
 	-scsi:0 harddisk -hard1 "$RUN_IMG" \
 	-video none -sound none -nothrottle -skip_gameinfo \
 	-seconds_to_run "$RUN_SECS" \
 	-debug -debugger none -debugscript "$DBGSCRIPT" \
 	-rs232a null_modem -bitbanger "$CAP" \
-	>/dev/null 2>&1 &
+	>"$WORK/mame.log" 2>&1 &
 MAME_PID=$!
 
 WALL_SECS="${VICTOR_WALL_SECS:-$(( RUN_SECS * 4 + 180 ))}"
