@@ -57,7 +57,8 @@ def transform_line(line, prefix, far_data=False, split_sym_long=False):
     True under far-DATA models (every data pointer is far) AND under medium
     (near-DATA but FAR-CODE: minic emits `.long _sym` only for 4-byte far
     CODE pointers — function pointers in static initializers — or explicit
-    __far data pointers; both are seg:off)."""
+    __far data pointers; both are seg:off) AND under small (explicit __far
+    data pointers only)."""
     # 32-bit op stub note
     line = re.sub(r'; TODO: 32-bit op \d+',
                   '; XXX 32-bit op stub - codegen incomplete', line)
@@ -381,7 +382,7 @@ def main():
     # initializers are 4-byte far CODE pointers (function pointers in static
     # tables) — those need seg:off or an indirect far CALL through them
     # jumps to segment 0.
-    split_sym_long = model in ('compact', 'large', 'huge', 'medium')
+    split_sym_long = model != 'tiny'
 
     sections = {'text': [], 'data': [], 'bss': [], 'fardata': []}
     # `huge_sections` is OrderedDict-like: maps `_HUGE_<sym>` → list of

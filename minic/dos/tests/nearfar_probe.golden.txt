@@ -1,0 +1,27 @@
+cast 7 11
+store 8
+assign 11
+array 22
+arg 8 11 4
+ret 8
+null 1 0 1 1
+NULL 1
+cond 11 8 8 1
+same 1 0
+diff 3 1
+once 8 1
+static 11 3 2 4
+chars sc
+members 2 m 11 l
+items 11 8
+sizes 1 4
+farpp 11 11
+farpp 8
+setq 1 1 99
+incq 3
+popq 3 4
+memb 99
+global 8 2
+viapp 1
+setpp 11
+nearfar_probe done

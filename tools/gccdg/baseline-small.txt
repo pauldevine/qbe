@@ -1,5 +1,6 @@
 20000623_1	PASS
 20000906_1	PASS
+20001023_1	PASS
 20001108_1	PASS
 20001117_1	PASS
 20010822_1	PASS
@@ -21,6 +22,7 @@
 20030721_1	PASS
 20030805_1	PASS
 20030826_1	PASS
+20030826_2	PASS
 20031102_1	PASS
 20031216_1	PASS
 20040219_1	PASS
@@ -182,6 +184,7 @@ graphite__pr79622	PASS
 graphite__pr83385	PASS
 graphite__pr83668	PASS
 graphite__pr86865	PASS
+guality__asm_1	PASS
 guality__loop_1	PASS
 guality__pr43329_1	PASS
 guality__pr54519_6	PASS
@@ -405,7 +408,7 @@ pr80693	PASS
 pr81019	PASS
 pr81020	PASS
 pr81588	PASS
-pr82703	ABORT
+pr82703	PASS
 pr82916	PASS
 pr83363	PASS
 pr83364	PASS
@@ -636,6 +639,7 @@ torture__pr106070	PASS
 torture__pr106414_1	PASS
 torture__pr106414_2	PASS
 torture__pr106513	ABORT
+torture__pr106590	PASS
 torture__pr106892	PASS
 torture__pr107176	ABORT
 torture__pr107407	PASS
@@ -710,6 +714,7 @@ torture__pr28230	PASS
 torture__pr30364_1	ABORT
 torture__pr30364_2	ABORT
 torture__pr30364_3	ABORT
+torture__pr30375	PASS
 torture__pr30665_1	PASS
 torture__pr30665_2	PASS
 torture__pr31115	PASS
@@ -865,6 +870,7 @@ torture__pr71055	PASS
 torture__pr71062	PASS
 torture__pr71423	PASS
 torture__pr71452	PASS
+torture__pr71522	PASS
 torture__pr71532	PASS
 torture__pr71598_1	PASS
 torture__pr71598_2	PASS
@@ -936,6 +942,7 @@ torture__pr97135	PASS
 torture__pr98117	PASS
 torture__pr98640	ABORT
 torture__pr98773	PASS
+torture__pta_callused_1	PASS
 torture__pta_escape_1	PASS
 torture__pta_ptrarith_1	PASS
 torture__pta_ptrarith_2	PASS

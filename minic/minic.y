@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <setjmp.h>
 
 enum {
 	NString = 128,  /* max identifier length; MicroPython has 49-char names
@@ -98,7 +99,9 @@ static unsigned tsidx(unsigned t);
 static unsigned tptr(unsigned t);
 #define IDIR(x) tptr(x)                        /* pointer, by the memory model */
 #define IDIR_FAR(x) (tderive(PTR, x) | FAR)    /* far pointer */
-#define PTRTO(x) (ISFAR(x) ? IDIR_FAR(x) : IDIR(x))    /* the declarator `x *` */
+/* The declarator `x *`.  The FAR of `__far int` makes the pointer far; that of
+ * a far pointer does not: `int __far **` is, by itself, an ordinary pointer. */
+#define PTRTO(x) (ISFAR(x) && KIND(x) != PTR ? IDIR_FAR(x) : IDIR(x))
 #define FUNC(x) tderive(FUN, x)
 #define AGGR(kind, idx) ((unsigned)(idx) << 3 | (kind))
 #define DREF(x) tbase(x)
@@ -301,7 +304,13 @@ int scope_for = 0;       /* declaring a for-init variable: a scope of its own */
 char scope_from[NString], scope_to[NString]; /* last declaration's rename, for scope_fix */
 int rename_serial = 0;   /* monotonic counter for unique mangled names */
 Symb expr(Node *), lval(Node *);
+static int farplace(Symb);
 static Node *bindlval(Node *);
+static void szeval(Node *);
+static Node *mk_aoa_array_init(char *, Node *, int, int, int, int *);
+void emit_static_array(unsigned, char *, long, Node *);
+void emit_global_array(unsigned, char *, long, Node *);
+int strlit_bytelen(int);
 void branch(Node *, int, int);
 int stmt(Stmt *, int, int);
 void emit_struct_copy(Symb, Symb);
@@ -481,6 +490,11 @@ struct {
  * to 0 by the lexer on every type keyword and by the `type '*'` pointer
  * rules, so a stale dim never leaks into a following plain declaration. */
 int g_td_arraydim = 0;
+static int brace_dim;          /* g_td_arraydim and g_td_arrayelem before the */
+static unsigned brace_elem;    /* `= {` of a declaration (see yylex) */
+static int in_brace_init;
+/* Was the type t of a declaration with `= {` an array typedef? */
+#define BRACED_ARRAY(t) (brace_dim > 0 && (t) == IDIR(brace_elem))
 unsigned parsed_arrayelem;  /* ... and its g_td_arrayelem */
 int parsed_arraydim;   /* g_td_arraydim of the file-scope declaration being
                         * parsed, captured at type_and_ident (the lexer
@@ -557,13 +571,25 @@ char parsed_ident[NString];  /* Stores identifier parsed in typed_decl */
 static struct { unsigned base0, result; int k; } starchain[NSTARCHAIN];
 static int nstarchain;
 
+/* `T * __far` was the last type read, and gave farstar_type.  The __far is for
+ * what follows it: in `T * __far *p`, p is a far pointer to a near one.  With
+ * no `*` after it, it is taken as `T __far *`. */
+static unsigned farstar, farstar_type;
+
 static void
 starchain_push(unsigned base0, unsigned result, int k)
 {
 	int i = nstarchain++ % NSTARCHAIN;
+	farstar_type = 0;
 	starchain[i].base0 = base0;
 	starchain[i].result = result;
 	starchain[i].k = k;
+}
+
+static unsigned
+starof(unsigned t)
+{
+	return farstar_type && t == farstar_type ? IDIR_FAR(IDIR(farstar)) : PTRTO(t);
 }
 
 /* `type '*'` reduced: from -> to.  Extends the latest chain when it ends at
@@ -572,6 +598,7 @@ static void
 starchain_note(unsigned from, unsigned to)
 {
 	int i = (nstarchain - 1) % NSTARCHAIN;
+	farstar_type = 0;
 	if (nstarchain > 0 && starchain[i].result == from) {
 		starchain[i].result = to;
 		starchain[i].k++;
@@ -609,9 +636,13 @@ ed_elem(unsigned start, Node *n)
 
 int emit_srcline;  /* srcline of the Stmt being emitted, for die() */
 
+static jmp_buf *diejmp;  /* where die() goes instead of exiting (see mksizeof) */
+
 void
 die(char *s)
 {
+	if (diejmp)
+		longjmp(*diejmp, 1);
 	if (emit_srcline)
 		fprintf(stderr, "error:%d: %s (in statement ending near line %d)\n", line, s, emit_srcline);
 	else
@@ -868,18 +899,27 @@ static void scope_end_for(char *mangled);  /* after the grammar: needs yylval */
 
 /* A declarator's initializer, and those after it in the same declaration,
  * were lexed before it got its name: `int a = f(), b = a;`, `struct list
- * head = { &head };`.  Give their uses of it the new name.  Member names
- * are another namespace. */
-static void
+ * head = { &head };`.  Give their uses of it the new name.  A sizeof that
+ * names it was worked out too early, and is done again when it is used
+ * (szeval).  Member names are another namespace.  Says if it was found. */
+static int
 scope_fix(Node *n)
 {
-	if (!scope_from[0])
-		return;
+	char *from = scope_from[0] ? scope_from : scope_to;
+	int hit = 0;
+
 	for (; n; n = (n->op == '.' || n->op == 'D') ? 0 : n->r) {
-		if (n->op == 'V' && strcmp(n->u.v, scope_from) == 0)
+		if (n->op == 'V' && strcmp(n->u.v, from) == 0) {
 			strcpy(n->u.v, scope_to);
-		scope_fix(n->l);
+			hit = 1;
+		}
+		if (scope_fix(n->l)) {
+			hit = 1;
+			if (n->op == 'N')
+				n->xptr = 1;  /* a sizeof: work it out again */
+		}
 	}
+	return hit;
 }
 
 /* Return the active mangled name for a source identifier, or NULL.  The
@@ -1973,6 +2013,7 @@ ceval(Node *n, unsigned *t)
 	*t = INT;
 	switch (n->op) {
 	case 'N':
+		szeval(n);
 		*t = NTYPE(n);
 		return constconv(n->u.n, *t);
 	case 'V':
@@ -2515,6 +2556,70 @@ widen_int_to_long(Symb *s)
 	s->t = Tmp;
 	s->ctyp = LNG;  /* a long holds every unsigned int */
 	s->u.n = tmp++;
+}
+
+static int
+isnullconst(Node *n)
+{
+	while (n && n->op == 'K' && n->u.n != NIL && !ISFLOAT(n->u.n)
+	&& (KIND(n->u.n) == PTR || KIND(n->u.n) == INT || KIND(n->u.n) == LNG))
+		n = n->l;
+	return n && n->op == 'N' && n->u.n == 0 && !n->l;
+}
+
+/* Does converting a value of type `from` to `to` make a near pointer far? */
+#define NEARTOFAR(from, to) (KIND(to) == PTR && ISFAR(to) \
+	&& KIND(from) == PTR && irtyp(from) == 'w')
+
+/* The far pointer, of type `to`, for the near pointer s, the value of the
+ * expression n (0 if there is none).  Its segment is DS, which the near-data
+ * models keep equal to SS, or CS for a near function; a null pointer stays
+ * null.  Call it only if NEARTOFAR().  It emits no labels. */
+static Symb
+neartofar(Node *n, Symb s, unsigned to)
+{
+	int seg, k;
+	Symb *v;
+
+	to &= ~QVOLATILE;
+	if (isnullconst(n) || (s.t == Con && s.u.n == 0)) {
+		s.t = Con;
+		s.u.n = 0;
+		s.ctyp = to;
+		return s;
+	}
+	/* an array, a string or a variable's address is never null */
+	k = n && (n->op == 'S'
+		|| (n->op == 'A' && n->l->op == 'V')
+		|| (n->op == 'V' && (v = varget(n->u.v))
+			&& (v->t == Var || v->t == Glo || v->t == Ext)
+			&& (var_isarray(n->u.v) || KIND(v->ctyp) == FUN)));
+	seg = tmp;
+	tmp++;
+	fprintf(of, "\t%%_seg%d =w alloc4 2\n", seg);
+	fprintf(of, "\tasm \"mov word %%_seg%d, %s\"\n", seg,
+		KIND(DREF(s.ctyp)) == FUN ? "cs" : "ds");
+	fprintf(of, "\t%%t.%d =w loadw %%_seg%d\n", seg, seg);
+	if (!k) {
+		fprintf(of, "\t%%t.%d =w cnew ", tmp);
+		psymb(s);
+		fprintf(of, ", 0\n");
+		fprintf(of, "\t%%t.%d =w sub 0, %%t.%d\n", tmp+1, tmp);
+		fprintf(of, "\t%%t.%d =w and %%t.%d, %%t.%d\n", tmp+2, seg, tmp+1);
+		seg = tmp + 2;
+		tmp += 3;
+	}
+	k = tmp;
+	tmp += 4;
+	fprintf(of, "\t%%t.%d =l extuw %%t.%d\n", k, seg);
+	fprintf(of, "\t%%t.%d =l shl %%t.%d, 16\n", k+1, k);
+	fprintf(of, "\t%%t.%d =l extuw ", k+2);
+	psymb(s);
+	fprintf(of, "\n\t%%t.%d =l or %%t.%d, %%t.%d\n", k+3, k+1, k+2);
+	s.t = Tmp;
+	s.u.n = k+3;
+	s.ctyp = to;
+	return s;
 }
 
 /* Clean the high byte of a char value that a cast or a call left in s: its
@@ -3387,10 +3492,10 @@ fnproto_find(char *name)
 /* Coerce a call argument value `s' to the declared parameter type `ptyp'
  * (C11 6.5.2.2p7).  Integer-scalar width mismatches are fixed (the case that
  * shifts the stack-argument layout), and int<->float mismatches get the REAL
- * C argument conversion; pointer and by-value aggregate arguments keep their
- * own type. */
+ * C argument conversion, as does a near pointer for a far one; other pointer
+ * and by-value aggregate arguments keep their own type. */
 static Symb
-coerce_arg(Symb s, unsigned ptyp)
+coerce_arg(Node *n, Symb s, unsigned ptyp)
 {
 	char ac, pc;
 
@@ -3399,6 +3504,8 @@ coerce_arg(Symb s, unsigned ptyp)
 		return s;
 	if (ISBOOL(ptyp))
 		return tobool(0, s);
+	if (NEARTOFAR(s.ctyp, ptyp))
+		return neartofar(n, s, ptyp);
 	/* Integer argument to a prototyped FLOAT parameter: a real conversion,
 	 * not a width fix.  Without it the raw integer word lands in the
 	 * callee's binary32 slot and reads back as a denormal (~1e-44) — e.g.
@@ -3588,7 +3695,7 @@ call(Node *n, Symb *sr)
 				for (a=n->r; a; a=a->r, argi++) {
 					a->u.s = eval_arg(a);
 					if (fpid >= 0 && argi < fpproto[fpid].nparam)
-						a->u.s = coerce_arg(a->u.s,
+						a->u.s = coerce_arg(a->l, a->u.s,
 						    fpproto[fpid].ptyp[argi]);
 				}
 			}
@@ -3650,7 +3757,7 @@ call(Node *n, Symb *sr)
 		 * 6.5.2.2p4) so its stack width matches what the callee reads;
 		 * leave true-vararg arguments (index >= nparam) untouched. */
 		if (proto >= 0 && argi < fnproto[proto].nparam)
-			a->u.s = coerce_arg(a->u.s, fnproto[proto].ptyp[argi]);
+			a->u.s = coerce_arg(a->l, a->u.s, fnproto[proto].ptyp[argi]);
 	}
 	{
 	char *cf = call_target_name(f);
@@ -3844,7 +3951,7 @@ far_ptr_offset_binop(int op, Symb dst, Symb lhs, Symb rhs)
  * stores are `storef%c` — a near `=w add` + `store%c` would TRUNCATE the
  * segment and scatter members into the wrong segment (the latent member-init
  * truncation the old %_clit-only near path carried). */
-static void clit_store(const char *, int, unsigned, Symb, int, char);
+static void clit_store(const char *, int, unsigned, Node *, Symb, int, char);
 static int strlit_decode(int, unsigned char *, int);
 static void emit_clit_array(const char *, int, unsigned, int, Node *, int, char);
 static Symb asgconv(Node *, Symb, unsigned);
@@ -3891,7 +3998,7 @@ emit_clit_aggr(const char *dst, int base_off, int sidx, Node *init)
 				bv.t = Con;
 				bv.ctyp = INT;
 				bv.u.n = sbytes[k];
-				clit_store(dst, off + k, m->ctyp, bv, far, klass);
+				clit_store(dst, off + k, m->ctyp, 0, bv, far, klass);
 			}
 		} else if (item->op == '{' && m->count > 0) {
 			/* Nested braces fill an ARRAY member `T arr[N]` element by
@@ -3915,7 +4022,7 @@ emit_clit_aggr(const char *dst, int base_off, int sidx, Node *init)
 					a.u.n, klass, dst, off);
 				bfstore(m, asgconv(item, val, m->ctyp), a);
 			} else
-				clit_store(dst, off, m->ctyp, val, far, klass);
+				clit_store(dst, off, m->ctyp, item, val, far, klass);
 		}
 
 		i = midx + 1;
@@ -3927,12 +4034,13 @@ emit_clit_aggr(const char *dst, int base_off, int sidx, Node *init)
  * storage `dst` (the member/element store emit_clit_aggr always did, now
  * shared with emit_clit_array). */
 static void
-clit_store(const char *dst, int off, unsigned ctyp, Symb val, int far, char klass)
+clit_store(const char *dst, int off, unsigned ctyp, Node *n, Symb val, int far, char klass)
 {
 	char tc = irtyp(ctyp);
 
-	if (KIND(ctyp) == CHR || KIND(ctyp) == INT || KIND(ctyp) == LNG)
-		val = asgconv(0, val, ctyp);
+	if (KIND(ctyp) == CHR || KIND(ctyp) == INT || KIND(ctyp) == LNG
+	|| KIND(ctyp) == PTR)
+		val = asgconv(n, val, ctyp);
 	/* storef has no float/double form; far float members
 	 * (no in-tree consumer) keep the plain store, as before. */
 	const char *spfx = (far && tc != 's' && tc != 'd') ? "storef" : "store";
@@ -3975,20 +4083,22 @@ emit_clit_array(const char *dst, int base_off, unsigned elem, int count,
 				die("braced initializer for non-aggregate array member element");
 			emit_clit_aggr(dst, base_off + idx * es, SIDX(elem), item->l);
 		} else
-			clit_store(dst, base_off + idx * es, elem, expr(item), far, klass);
+			clit_store(dst, base_off + idx * es, elem, item, expr(item), far, klass);
 		k = idx + 1;
 		init = init->r;
 	}
 }
 
 /* Convert the value s0 of the expression n (0 if there is none) to the
- * arithmetic type `to`, for a store.  A char is left to the store to
- * truncate; pointers are not touched. */
+ * type `to`, for a store.  A char is left to the store to truncate; of
+ * pointers only a near one that must become far is touched. */
 static Symb
 asgconv(Node *n, Symb s0, unsigned to)
 {
 	if (ISBOOL(to)) {
 		s0 = tobool(n, s0);
+	} else if (NEARTOFAR(s0.ctyp, to)) {
+		s0 = neartofar(n, s0, to);
 	} else
 	/* Float/int conversions */
 	if (ISFLOAT(to) && !ISFLOAT(s0.ctyp)) {
@@ -4073,12 +4183,14 @@ asgvalue(Symb s, unsigned to, unsigned from)
 	unsigned t, ct;
 
 	t = to & ~QVOLATILE;
-	/* On a pointer lvalue FAR may speak of the place, not the value. */
+	/* In far data the FAR of a pointer lvalue may speak of the place. */
 	if (KIND(t) != PTR)
 		t &= ~FAR;
+	else if (NEAR_DATA())
+		;
 	else if (KIND(from) == PTR)
 		t = (t & ~FAR) | ISFAR(from);
-	else if (!NEAR_DATA())
+	else
 		t = (t & ~FAR) | ISFAR(IDIR(DREF(t)));
 	if (s.t == Con && !ISFLOAT(t) && KIND(t) != PTR && KIND(t) != FUN)
 		s.u.n = constcast(s.u.n, t, &ct);
@@ -4246,7 +4358,7 @@ expr(Node *n)
 	struct Member *bf;
 	unsigned rtyp;
 	int o, l;
-	int s1_far_storage = 0, uns;
+	int s1_far_storage = 0, sl_far = 0, uns;
 	char ty[2];
 
 	sr.t = Tmp;
@@ -4328,12 +4440,14 @@ expr(Node *n)
 			char w0 = irtyp_ret(s0.ctyp);
 			char w1 = irtyp_ret(s1.ctyp);
 			int widen0 = 0, widen1 = 0, prom0 = 0, prom1 = 0;
+			int far0 = NEARTOFAR(s0.ctyp, s1.ctyp);
+			int far1 = NEARTOFAR(s1.ctyp, s0.ctyp);
 			if (s0.ctyp == s1.ctyp)
 				sr.ctyp = s0.ctyp;
 			else if (w0 == 'l' && w1 == 'w') {
-				sr.ctyp = s0.ctyp; widen1 = 1;
+				sr.ctyp = s0.ctyp; widen1 = !far1;
 			} else if (w1 == 'l' && w0 == 'w') {
-				sr.ctyp = s1.ctyp; widen0 = 1;
+				sr.ctyp = s1.ctyp; widen0 = !far0;
 			} else if ((KIND(s0.ctyp) == INT || KIND(s0.ctyp) == CHR)
 			       && (KIND(s1.ctyp) == INT || KIND(s1.ctyp) == CHR)
 			       && !ISFLOAT(s0.ctyp) && !ISFLOAT(s1.ctyp)) {
@@ -4360,6 +4474,8 @@ expr(Node *n)
 				fprintf(of, "\n");
 				s0.t = Tmp; s0.u.n = tmp++; s0.ctyp = INT;
 			}
+			if (far0)
+				s0 = neartofar(n->r->l, s0, sr.ctyp);
 			if (widen0) {
 				Symb e;
 				e.t = Tmp; e.u.n = tmp++; e.ctyp = sr.ctyp;
@@ -4380,6 +4496,8 @@ expr(Node *n)
 				fprintf(of, "\n");
 				s1.t = Tmp; s1.u.n = tmp++; s1.ctyp = INT;
 			}
+			if (far1)
+				s1 = neartofar(n->r->r, s1, sr.ctyp);
 			if (widen1) {
 				Symb e;
 				e.t = Tmp; e.u.n = tmp++; e.ctyp = sr.ctyp;
@@ -4455,6 +4573,7 @@ expr(Node *n)
 		break;
 
 	case 'N':
+		szeval(n);
 		sr.t = Con;
 		sr.u.n = n->u.n;
 		sr.ctyp = NTYPE(n);
@@ -4539,8 +4658,7 @@ expr(Node *n)
 
 				while (init) {
 					Symb val = expr(init->l);
-					if (ISBOOL(elemtyp))
-						val = tobool(init->l, val);
+					val = asgconv(init->l, val, elemtyp);
 					if (i == 0) {
 						fprintf(of, "\tstore%c ", irtyp(elemtyp));
 						psymb(val);
@@ -4569,8 +4687,7 @@ expr(Node *n)
 				init = n->l;
 				if (init) {
 					Symb val = expr(init->l);
-					if (ISBOOL(ctyp))
-						val = tobool(init->l, val);
+					val = asgconv(init->l, val, ctyp);
 					fprintf(of, "\tstore%c ", t);
 					psymb(val);
 					fprintf(of, ", %%_clit%d\n", clitnum);
@@ -4650,7 +4767,7 @@ expr(Node *n)
 				for (a=n->r; a; a=a->r, argi++) {
 					a->u.s = eval_arg(a);
 					if (fpid >= 0 && argi < fpproto[fpid].nparam)
-						a->u.s = coerce_arg(a->u.s,
+						a->u.s = coerce_arg(a->l, a->u.s,
 						    fpproto[fpid].ptyp[argi]);
 				}
 			}
@@ -4776,7 +4893,12 @@ expr(Node *n)
 		 * Code needing volatile through the pointer declares it
 		 * `volatile T *p` (whose pointee bit is set independently by the
 		 * VOLATILE type rules).  Mirrors §3l's `&named_volatile` behavior. */
-		sr.ctyp = IDIR(sr.ctyp & ~QVOLATILE);
+		sr.ctyp &= ~QVOLATILE;
+		if (NEAR_DATA() && lval_storage_far)
+			sr.ctyp = IDIR_FAR(KIND(sr.ctyp) == PTR ? sr.ctyp
+				: sr.ctyp & ~FAR);
+		else
+			sr.ctyp = IDIR(sr.ctyp);
 		break;
 
 	case '.':
@@ -4923,6 +5045,10 @@ expr(Node *n)
 		}
 		if (ISBOOL(sr.ctyp)) {
 			sr = tobool(n->l, s0);
+			break;
+		}
+		if (NEARTOFAR(s0.ctyp, sr.ctyp)) {
+			sr = neartofar(n->l, s0, sr.ctyp);
 			break;
 		}
 		/* For most casts, just copy the value with new type */
@@ -5108,6 +5234,7 @@ expr(Node *n)
 		if (bfmember(n->l))
 			return expr(mkincdec(bindlval(n->l), o));
 		sl = lval(n->l);
+		sl_far = farplace(sl);
 		s0.t = Tmp;
 		s0.u.n = tmp++;
 		/* Strip the lvalue-deref FAR marker (set when sl reached us
@@ -5125,7 +5252,7 @@ expr(Node *n)
 		 * *variable* lives in normal memory and its slot holds the
 		 * 4-byte pointer value -- use plain load/store, matching the
 		 * assignment case below.  See [[minic-far-var-assign-storefw]]. */
-		if ((ISFAR(sl.ctyp) && KIND(sl.ctyp) != PTR && KIND(sl.ctyp) != FUN) || FARSTORAGE(sl)) {
+		if (sl_far) {
 			loadfar(s0, sl);
 		} else {
 			load(s0, sl);
@@ -5151,7 +5278,7 @@ expr(Node *n)
 		if (ISBOOL(sl.ctyp))
 			sr = tobool(0, sr);
 		/* Store new value (handle far pointer) */
-		if ((ISFAR(sl.ctyp) && KIND(sl.ctyp) != PTR && KIND(sl.ctyp) != FUN) || FARSTORAGE(sl)) {
+		if (sl_far) {
 			char t = irtyp(sl.ctyp);
 			if (t == 'b')
 				fprintf(of, "\tstorefb ");
@@ -5187,6 +5314,7 @@ expr(Node *n)
 			return sr;
 		}
 		sl = lval(n->l);
+		sl_far = farplace(sl);
 		s0.t = Tmp;
 		s0.u.n = tmp++;
 		/* Strip FAR on non-PTR scalars but KEEP it on PTR/FUN values
@@ -5195,7 +5323,7 @@ expr(Node *n)
 		        ? sl.ctyp
 		        : (sl.ctyp & ~FAR);
 		/* Load current value (see note above on PTR/FUN exclusion). */
-		if ((ISFAR(sl.ctyp) && KIND(sl.ctyp) != PTR && KIND(sl.ctyp) != FUN) || FARSTORAGE(sl)) {
+		if (sl_far) {
 			loadfar(s0, sl);
 		} else {
 			load(s0, sl);
@@ -5224,6 +5352,13 @@ expr(Node *n)
 				s1.u.n = tmp++;
 			}
 			s1.ctyp = INT;
+		}
+		if (strchr("ne<l-", o)) {
+			/* a near pointer and a far one */
+			if (NEARTOFAR(s0.ctyp, s1.ctyp))
+				s0 = neartofar(n->l, s0, IDIR_FAR(DREF(s0.ctyp)));
+			else if (NEARTOFAR(s1.ctyp, s0.ctyp))
+				s1 = neartofar(n->r, s1, IDIR_FAR(DREF(s1.ctyp)));
 		}
 		sr.ctyp = prom(o, &s0, &s1);
 		if (strchr("LR", o) && !ISFLOAT(sr.ctyp) && KIND(sr.ctyp) != PTR)
@@ -5425,7 +5560,7 @@ expr(Node *n)
 		if (ISBOOL(sl.ctyp))
 			sr = tobool(0, sr);
 		/* Store new value (see note on the p/m prefix case above). */
-		if ((ISFAR(sl.ctyp) && KIND(sl.ctyp) != PTR && KIND(sl.ctyp) != FUN) || FARSTORAGE(sl)) {
+		if (sl_far) {
 			char t = irtyp(sl.ctyp);
 			if (t == 'b')
 				fprintf(of, "\tstorefb ");
@@ -5450,6 +5585,23 @@ expr(Node *n)
 		sr = s0;
 	}
 	return sr;
+}
+
+/* The type of an lvalue of type t whose place is far if `far` is FAR.  A
+ * pointer's own FAR says what its value is, so in the near-data models only
+ * lval_storage_far tells of its place. */
+static unsigned
+placed(unsigned t, unsigned far)
+{
+	return NEAR_DATA() && KIND(t) == PTR ? t : t | far;
+}
+
+/* Is the lvalue s, just returned by lval(), loaded and stored with far ops? */
+static int
+farplace(Symb s)
+{
+	return (ISFAR(s.ctyp) && KIND(s.ctyp) != PTR && KIND(s.ctyp) != FUN)
+		|| FARSTORAGE(s) || (NEAR_DATA() && lval_storage_far);
 }
 
 Symb
@@ -5535,8 +5687,7 @@ lval(Node *n)
 				init = n->l;
 				if (init) {
 					Symb val = expr(init->l);
-					if (ISBOOL(ctyp))
-						val = tobool(init->l, val);
+					val = asgconv(init->l, val, ctyp);
 					fprintf(of, "\tstore%c ", irtyp(ctyp));
 					psymb(val);
 					fprintf(of, ", %%_clit%d\n", clitnum);
@@ -5570,7 +5721,7 @@ lval(Node *n)
 			/* Storage is far iff the dereferenced POINTER was far (i.e. the
 			 * pointee lives at a far seg:off address). */
 			lval_storage_far = far_flag ? 1 : 0;
-			sr.ctyp = DREF(sr.ctyp) | far_flag;
+			sr.ctyp = placed(DREF(sr.ctyp), far_flag);
 		}
 		break;
 	case '.':
@@ -5628,7 +5779,7 @@ lval(Node *n)
 			if (m->offset > 0) {
 				sr.t = Tmp;
 				sr.u.n = tmp++;
-				sr.ctyp = m->ctyp | far_flag | ISVOLATILE(s0.ctyp);
+				sr.ctyp = placed(m->ctyp, far_flag) | ISVOLATILE(s0.ctyp);
 				fprintf(of, "\t");
 				psymb(sr);
 				fprintf(of, " =%c add ", klass);
@@ -5637,7 +5788,7 @@ lval(Node *n)
 			} else {
 				/* Offset 0, just use struct address */
 				sr = s0;
-				sr.ctyp = m->ctyp | far_flag | ISVOLATILE(s0.ctyp);
+				sr.ctyp = placed(m->ctyp, far_flag) | ISVOLATILE(s0.ctyp);
 			}
 		}
 		break;
@@ -5928,6 +6079,8 @@ stmt(Stmt *s, int b, int c)
 			 * narrowing conversions are handled too for completeness. */
 			if (ISBOOL(curfntyp)) {
 				x = tobool(s->p1, x);
+			} else if (NEARTOFAR(x.ctyp, curfntyp)) {
+				x = neartofar(s->p1, x, curfntyp);
 			} else if (ISFLOAT(curfntyp) && !ISFLOAT(x.ctyp)) {
 				fprintf(of, "\t%%t.%d =%c ", tmp, irtyp(curfntyp));
 				fprintf(of, "%s ", itofop(x));
@@ -6198,6 +6351,72 @@ mksize(void)
 	n = mknode('N', 0, 0);
 	n->nlong = NUNS;
 	return n;
+}
+
+/* The size of the expression e, which is not evaluated.  A bare array is its
+ * whole size; everything else goes through typeof_expr. */
+static int
+sizeof_expr(Node *e)
+{
+	int n;
+	Symb *vs;
+
+	if (e->op == 'V' && var_arraybytes(e->u.v) > 0)
+		return var_arraybytes(e->u.v);
+	if (e->op == 'S')
+		return strlit_bytelen(e->u.n);
+	if (e->op == 'V' && (vs = varget(e->u.v)) && vs->t != Con
+	&& KIND(vs->ctyp) == CHR)
+		/* a bare char variable: typeof_expr reports the value after
+		 * the load's integer promotion (2), not the object (1) */
+		return 1;
+	if ((n = sizeof_member_array_expr(e)) > 0)
+		return n;
+	if (e->op == '+' && e->l->op == 'V'
+	&& (n = var_aoa_dim(e->l->u.v)) > 0
+	&& e->r->op == '*' && e->r->r->op == 'N' && e->r->r->u.n == n
+	&& (vs = varget(e->l->u.v)))
+		/* one subscript of a 2-D / array-typedef-row array (mkidx's
+		 * aoa row-address shape): the ROW's size, not a pointer's */
+		return n * SIZE(DREF(vs->ctyp));
+	return SIZE(typeof_expr(e));
+}
+
+/* sizeof e.  In `T *p = malloc(sizeof *p)` it is read before p is declared;
+ * if it has no meaning yet, leave it to szeval(), which reports the error if
+ * it still has none when its value is needed. */
+Node *
+mksizeof(Node *e)
+{
+	FILE *save_of = of;
+	int save_tmp = tmp, save_lbl = lbl, save_clit = clit;
+	jmp_buf env;
+	Node *n;
+
+	n = mksize();
+	n->l = e;
+	if (setjmp(env) == 0) {
+		diejmp = &env;
+		n->u.n = sizeof_expr(e);
+	} else {
+		of = save_of;
+		tmp = save_tmp;
+		lbl = save_lbl;
+		clit = save_clit;
+		n->xptr = 1;
+	}
+	diejmp = 0;
+	return n;
+}
+
+/* Work out the value of a sizeof that had to wait for a declaration. */
+static void
+szeval(Node *n)
+{
+	if (n->op == 'N' && n->xptr) {
+		n->xptr = 0;
+		n->u.n = sizeof_expr(n->l);
+	}
 }
 
 Node *
@@ -6682,6 +6901,14 @@ void cival_eval(Node *, struct CIVal *);
 /* File-scope scalar initializer that folded to a symbol address
  * (+addend): `char **environ = __env;`, `int *p = &x;` — the scalar
  * sibling of the aggregate path's `$sym+off` items (§6a). */
+/* A .COM file has no relocations, so no segment can be stored in its data. */
+static void
+nofarsym(unsigned t)
+{
+	if (memmodel == MTiny && KIND(t) == PTR && ISFAR(t))
+		die("address of a far pointer in a static initializer (tiny model)");
+}
+
 void
 emit_global_sym_init(char *sym, long off)
 {
@@ -6690,6 +6917,7 @@ emit_global_sym_init(char *sym, long off)
 		die("invalid void declaration");
 	if (nglo == NGlo)
 		die("too many globals");
+	nofarsym(parsed_type);
 	if (off)
 		sprintf(buf, "{ %c $%s+%ld }", irtyp(parsed_type), sym, off);
 	else
@@ -6698,6 +6926,25 @@ emit_global_sym_init(char *sym, long off)
 	strcpy(ini[nglo], buf);
 	strcpy(gloname[nglo], parsed_ident);
 	varadd(parsed_ident, nglo++, parsed_type, 0);
+}
+
+/* The data of a function pointer with the initializer init (or 0). */
+static void
+fnptr_data(char *buf, unsigned t, Node *init)
+{
+	struct CIVal v;
+
+	if (!init) {
+		emit_zero_init(buf, t);
+		return;
+	}
+	cival_eval(init, &v);
+	if (!v.issym)
+		sprintf(buf, "{ %c %ld }", irtyp(t), v.off);
+	else if (v.off)
+		sprintf(buf, "{ %c $%s+%ld }", irtyp(t), v.sym, v.off);
+	else
+		sprintf(buf, "{ %c $%s }", irtyp(t), v.sym);
 }
 
 /* §9a: file-scope function-pointer VARIABLE definition.
@@ -6719,20 +6966,7 @@ emit_global_fnptr(char *name, unsigned base, Node *fptpar, Node *init, int is_st
 
 	if (nglo == NGlo)
 		die("too many globals");
-	if (init) {
-		struct CIVal v;
-		cival_eval(init, &v);
-		if (v.issym) {
-			if (v.off)
-				sprintf(buf, "{ %c $%s+%ld }", irtyp(fptr_type), v.sym, v.off);
-			else
-				sprintf(buf, "{ %c $%s }", irtyp(fptr_type), v.sym);
-		} else {
-			sprintf(buf, "{ %c %ld }", irtyp(fptr_type), v.off);
-		}
-	} else {
-		emit_zero_init(buf, fptr_type);
-	}
+	fnptr_data(buf, fptr_type, init);
 	ini[nglo] = alloc(strlen(buf) + 1);
 	strcpy(ini[nglo], buf);
 	strcpy(gloname[nglo], name);
@@ -7196,6 +7430,7 @@ cival_eval(Node *n, struct CIVal *o)
 	}
 	switch (n->op) {
 	case 'N':
+		szeval(n);
 		o->off = n->u.n;
 		return;
 	case 'S':
@@ -7418,6 +7653,7 @@ agg_emit_scalar(unsigned ctyp, Node *init, char *buf, int *bl, int *first)
 	}
 	cival_eval(init, &v);
 	if (v.issym) {
+		nofarsym(ctyp);
 		if (v.off)
 			*bl += sprintf(buf + *bl, " %c $%s+%ld", ir, v.sym, v.off);
 		else
@@ -7653,12 +7889,13 @@ agg_emit_value(unsigned ctyp, int cnt, Node *init, char *buf, int *bl, int *firs
 		agg_emit_scalar(ctyp, init, buf, bl, first);
 }
 
-/* `T NAME = { ... };` at file scope.  Emits one `data $NAME = ...`. */
-void
-emit_global_aggregate(unsigned ctyp, char *name, Node *agg)
+/* The data of an object of type ctyp with the braced initializer agg, in a
+ * buffer that the next call reuses. */
+static char *
+aggr_data(unsigned ctyp, Node *agg)
 {
 	static char buf[65536];
-	int bl = 0, first = 1, idx;
+	int bl, first = 1;
 
 	if (ctyp == NIL)
 		die("invalid void declaration");
@@ -7671,6 +7908,23 @@ emit_global_aggregate(unsigned ctyp, char *name, Node *agg)
 	if (first)                             /* nothing emitted: keep block legal */
 		bl += sprintf(buf + bl, " z 1");
 	bl += sprintf(buf + bl, " }");
+	return buf;
+}
+
+/* `T NAME = { ... };` at file scope.  Emits one `data $NAME = ...`. */
+void
+emit_global_aggregate(unsigned ctyp, char *name, Node *agg)
+{
+	char *buf;
+	int bl, idx;
+
+	if (BRACED_ARRAY(ctyp)) {  /* `row_t r = {...};` */
+		parsed_arraydim = 0;
+		emit_global_array(brace_elem, name, brace_dim, agg);
+		return;
+	}
+	buf = aggr_data(ctyp, agg);
+	bl = strlen(buf);
 	/* Reuse an earlier tentative slot if this supersedes a `static const
 	 * T name;` declaration; otherwise allocate a fresh global slot. */
 	idx = glo_redef_index(name);
@@ -7996,6 +8250,23 @@ kr_apply_types(unsigned base, Node *names)
 	}
 }
 
+/* `row_t v = {...};` in a function, row_t being an array typedef: declare v
+ * as an array and give the stores that fill it. */
+static Node *
+local_array_instance(Node *ident, Node *initlist)
+{
+	unsigned elem = brace_elem;
+	int dim = brace_dim, rows;
+	char *v;
+
+	v = block_scope_decl(ident, IDIR(elem), 1);
+	scope_fix(initlist);
+	varadd(v, 0, IDIR(elem), 1);
+	var_set_arraybytes(v, SIZE(elem) * dim);
+	fprintf(of, "\t%%%s =%c alloc%d %d\n", v, ALLOC_T(), iralign(elem), SIZE(elem) * dim);
+	return mk_aoa_array_init(v, mknode(0, mknode('{', initlist, 0), 0), dim, 1, 1, &rows);
+}
+
 /* Emit a local declaration with initializer (used by static-with-init). */
 void
 emit_local_init(unsigned ctyp, Node *ident, Node *initexpr)
@@ -8014,6 +8285,32 @@ emit_local_init(unsigned ctyp, Node *ident, Node *initexpr)
 	if (initexpr) {
 		init_node = mknode('=', ident, initexpr);
 		expr(init_node);
+	}
+}
+
+/* `static struct S name = {...};` inside a function. */
+static void
+emit_static_local_aggr(unsigned ctyp, Node *ident, Node *agg)
+{
+	if (BRACED_ARRAY(ctyp))
+		emit_static_array(brace_elem, ident->u.v, brace_dim, agg);
+	else
+		emit_static_local(ident->u.v, ctyp, 0, aggr_data(ctyp, agg));
+}
+
+/* `static int (*f)(int) = g, (*h)(int);` inside a function. */
+static void
+emit_static_local_fnptrs(unsigned base, Node *list)
+{
+	unsigned t = IDIR(FUNC(base));
+	char buf[NString + 32];
+
+	for (; list; list = list->r) {
+		if (list->op == 'q')
+			die("a function declared static in a block");
+		fnptr_data(buf, t, list->l->r);
+		emit_static_local(list->u.v, t, 0, buf);
+		varsetfpid(scope_to, fpproto_alloc(list->l->l));
 	}
 }
 
@@ -8321,7 +8618,8 @@ emit_global_str_ptr(int strslot)
 		die("invalid void declaration");
 	if (nglo == NGlo)
 		die("too many globals");
-	sprintf(buf, "{ l $glo%d }", strslot);
+	nofarsym(parsed_type);
+	sprintf(buf, "{ %c $glo%d }", irtyp(parsed_type), strslot);
 	ini[nglo] = alloc(strlen(buf) + 1);
 	strcpy(ini[nglo], buf);
 	strcpy(gloname[nglo], parsed_ident);
@@ -8807,7 +9105,7 @@ mkfor(Node *ini, Node *tst, Node *inc, Stmt *s)
 
 %type <u> type
 %type <s> stmt stmts asmstmt
-%type <n> expr exp0 pref post arg0 arg1 par0 par1 fptpar0 fptpar1 initlist inititem generic_list generic_assoc idlist kr_idlist kr_namelist kr_name sm_more_names ext_decllist ext_decl comma_expr comma_exp0 init_decllist init_decl gaggr gilist gitem gival forinit_var gfnptr_decllist gfnptr_decl forinit_ptr forinit_more
+%type <n> unary expr exp0 pref post arg0 arg1 par0 par1 fptpar0 fptpar1 initlist inititem generic_list generic_assoc idlist kr_idlist kr_namelist kr_name sm_more_names ext_decllist ext_decl comma_expr comma_exp0 init_decllist init_decl gaggr gilist gitem gival forinit_var gfnptr_decllist gfnptr_decl forinit_ptr forinit_more
 %type <n> asmoutputs asmoutputlist asmoutput asminputs asminputlist asminput asmclobbers asmclobberlist
 %token <u> TNAME
 
@@ -10254,6 +10552,9 @@ dcls:
 
 	if ($2 == NIL)
 		die("invalid void declaration");
+	if (BRACED_ARRAY($2)) {
+		expr(local_array_instance($3, $6));
+	} else {
 	v = block_scope_decl($3, $2, 0);
 	scope_fix($6);
 	s = SIZE($2);
@@ -10269,6 +10570,7 @@ dcls:
 		clit_node->u.n = (int)$2;
 		init_node = mknode('=', $3, clit_node);
 		expr(init_node);
+	}
 	}
 }
     | dcls type IDENT ',' ext_decllist ';'
@@ -10400,6 +10702,8 @@ dcls:
 	}
 }
     | dcls STATIC type IDENT '=' expr ';' { emit_static_local_init($3, $4, $6); }
+    | dcls STATIC type IDENT '=' gaggr ';' { emit_static_local_aggr($3, $4, $6); }
+    | dcls STATIC type gfnptr_decllist ';' { emit_static_local_fnptrs($3, $4); }
     | dcls STATIC type IDENT '[' ']' '=' gaggr ';'
 {
 	/* Function-local static array with initializer, routed through the
@@ -10614,7 +10918,7 @@ dcls:
 					i = idx + 1;
 				continue;
 			}
-			val = expr(rhs);
+			val = asgconv(rhs, expr(rhs), $2);
 
 			fprintf(of, "\t%%t.%d =w add ", tmp);
 			fprintf(of, "%%%s, %d\n", v, idx * s);
@@ -10706,7 +11010,7 @@ dcls:
 				init = init->r;
 				continue;
 			}
-			val = expr(rhs);
+			val = asgconv(rhs, expr(rhs), $2);
 			fprintf(of, "\t%%t.%d =w add %%%s, %d\n", tmp, v, idx * s);
 			fprintf(of, "\tstore%c ", irtyp($2));
 			psymb(val);
@@ -10870,10 +11174,10 @@ vol_qual: VOLATILE
         ;
 
 type: type TFAR '*'                  { $$ = IDIR_FAR($1); starchain_note($1, $$); g_td_arraydim = 0; g_td_fpid = -1; g_decl_volatile = 0; /* forming a pointer consumes any pending pointee-volatile (now in the type bit via IDIR) so the pointer OBJECT stays non-volatile; the trailing-VOLATILE rule re-sets it for the volatile-pointer case. */ }
-        | type '*' TFAR              { $$ = IDIR_FAR($1); starchain_note($1, $$); g_td_arraydim = 0; g_td_fpid = -1; g_decl_volatile = 0; }
-        | type '*'                   { $$ = PTRTO($1); starchain_note($1, $$); g_td_arraydim = 0; g_td_fpid = -1; g_decl_volatile = 0; }
-        | type '*' CONST             { $$ = PTRTO($1); starchain_note($1, $$); g_td_arraydim = 0; g_td_fpid = -1; g_decl_volatile = 0; }
-        | type '*' VOLATILE          { $$ = PTRTO($1); starchain_note($1, $$); g_td_arraydim = 0; g_td_fpid = -1; g_decl_volatile = 1; }
+        | type '*' TFAR              { $$ = IDIR_FAR($1); starchain_note($1, $$); farstar = $1; farstar_type = $$; g_td_arraydim = 0; g_td_fpid = -1; g_decl_volatile = 0; }
+        | type '*'                   { $$ = starof($1); starchain_note($1, $$); g_td_arraydim = 0; g_td_fpid = -1; g_decl_volatile = 0; }
+        | type '*' CONST             { $$ = starof($1); starchain_note($1, $$); g_td_arraydim = 0; g_td_fpid = -1; g_decl_volatile = 0; }
+        | type '*' VOLATILE          { $$ = starof($1); starchain_note($1, $$); g_td_arraydim = 0; g_td_fpid = -1; g_decl_volatile = 1; }
         | TFAR type                  { $$ = $2 | FAR; }
         | TCHAR                      { $$ = CHR; }
     | TSHORT                     { $$ = INT | SHORT; }
@@ -11090,6 +11394,9 @@ stmt: ';'                            { $$ = 0; }
         Node *clit_node, *init_node;
         if ($1 == NIL)
             die("invalid void declaration");
+        if (BRACED_ARRAY($1)) {
+            $$ = mkstmt(Expr, local_array_instance($2, $5), 0, 0);
+        } else {
         v = block_scope_decl($2, $1, 0);
         scope_fix($5);
         s = SIZE($1);
@@ -11117,6 +11424,7 @@ stmt: ';'                            { $$ = 0; }
             clit_node->u.n = (int)$1;
             init_node = mknode('=', $2, clit_node);
             $$ = mkstmt(Expr, init_node, 0, 0);
+        }
         }
     }
     | type IDENT '[' expr ']' ';'     {
@@ -11317,6 +11625,8 @@ stmt: ';'                            { $$ = 0; }
         emit_static_local_init($2, $3, $5);
         $$ = 0;
     }
+    | STATIC type IDENT '=' gaggr ';' { emit_static_local_aggr($2, $3, $5); $$ = 0; }
+    | STATIC type gfnptr_decllist ';' { emit_static_local_fnptrs($2, $3); $$ = 0; }
     | STATIC type IDENT '[' ']' '=' gaggr ';' {
         /* Statement-scope unsized static array with initializer, via
          * the aggregate machinery into a mangled file-scope data
@@ -11931,14 +12241,7 @@ comma_exp0: comma_expr
           |                     { $$ = 0; }
           ;
 
-pref: post
-    | '-' pref          { $$ = mkneg($2); }
-    | '*' pref          { $$ = mknode('@', $2, 0); }
-    | '&' pref          { $$ = mknode('A', $2, 0); }
-    | '~' pref          { $$ = mknode('~', $2, 0); }
-    | '!' pref          { $$ = mknode('!', $2, 0); }
-    | PP pref           { $$ = mknode('p', $2, 0); }
-    | MM pref           { $$ = mknode('m', $2, 0); }
+pref: unary
     | '(' type ')' pref { $$ = mknode('K', $4, 0); $$->u.n = $2; }
     | '(' type '(' '*' ')' '(' fptpar0 ')' ')' pref {
         /* Cast to a function-pointer type: `(RET (*)(PARAMS)) expr`
@@ -11956,6 +12259,18 @@ pref: post
     }
     ;
 
+/* All but a cast, which sizeof does not take: `sizeof (int) * 2`. */
+unary: post
+    | '-' pref          { $$ = mkneg($2); }
+    | '*' pref          { $$ = mknode('@', $2, 0); }
+    | '&' pref          { $$ = mknode('A', $2, 0); }
+    | '~' pref          { $$ = mknode('~', $2, 0); }
+    | '!' pref          { $$ = mknode('!', $2, 0); }
+    | PP pref           { $$ = mknode('p', $2, 0); }
+    | MM pref           { $$ = mknode('m', $2, 0); }
+    | SIZEOF unary      { $$ = mksizeof($2); }
+    ;
+
 post: NUM
     | FNUM
     | STR
@@ -11969,35 +12284,6 @@ post: NUM
         int dim = constfoldable($5) ? const_eval($5) : 1;
         $$ = mksize();
         $$->u.n = SIZE($3) * dim;
-    }
-    | SIZEOF '(' expr ')' {
-        /* sizeof of an expression: unevaluated; report its type size.
-         * A bare array variable reports its whole-array byte size;
-         * everything else routes through typeof_expr. */
-        int member_array_bytes;
-        Symb *vs;
-        $$ = mksize();
-        if ($3->op == 'V' && var_arraybytes($3->u.v) > 0)
-            $$->u.n = var_arraybytes($3->u.v);
-        else if ($3->op == 'S')
-            $$->u.n = strlit_bytelen($3->u.n);
-        else if ($3->op == 'V' && (vs = varget($3->u.v)) && vs->t != Con
-                 && KIND(vs->ctyp) == CHR)
-            /* a bare char variable: typeof_expr reports the value after
-             * the load's integer promotion (2), not the object (1) */
-            $$->u.n = 1;
-        else if ((member_array_bytes = sizeof_member_array_expr($3)) > 0)
-            $$->u.n = member_array_bytes;
-        else if ($3->op == '+' && $3->l->op == 'V'
-                 && (member_array_bytes = var_aoa_dim($3->l->u.v)) > 0
-                 && $3->r->op == '*' && $3->r->r->op == 'N'
-                 && $3->r->r->u.n == member_array_bytes
-                 && (vs = varget($3->l->u.v)))
-            /* one subscript of a 2-D / array-typedef-row array (mkidx's
-             * aoa row-address shape): the ROW's size, not a pointer's */
-            $$->u.n = member_array_bytes * SIZE(DREF(vs->ctyp));
-        else
-            $$->u.n = SIZE(typeof_expr($3));
     }
     | ALIGNOF '(' type ')' {
         /* _Alignof returns alignment requirement for type */
@@ -12151,6 +12437,14 @@ yylex()
 			pending_static = 1;
 		else if (t == ';')
 			pending_static = 0;   /* end of a static *object* decl / prototype */
+	}
+	/* A type keyword in the initializer clears g_td_arraydim. */
+	if (t == ';')
+		in_brace_init = 0;
+	else if (t == '{' && prevtok == '=' && !in_brace_init) {
+		in_brace_init = 1;
+		brace_dim = g_td_arraydim;
+		brace_elem = g_td_arrayelem;
 	}
 	prevtok = t;
 	return t;
